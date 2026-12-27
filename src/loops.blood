@@ -1,0 +1,496 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Subsystem 1: Durable Cron & Webhook Loops (n8n / Temporal Parity)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct LoopError {
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkflowRecord {
+    pub id: str = ""
+    pub project_id: str = ""
+    pub name: str = ""
+    pub trigger_kind: str = "cron"
+    pub cron_interval_ms: i64 = 60000i64
+    pub webhook_path: str = ""
+    pub step_spec: str = ""
+    pub max_retries: i64 = 3i64
+    pub paused: bool = false
+    pub money_gated: bool = false
+    pub last_run_ms: i64 = 0i64
+    pub next_run_ms: i64 = 0i64
+    pub run_count: i64 = 0i64
+    pub created_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkflowRunRecord {
+    pub id: str = ""
+    pub workflow_id: str = ""
+    pub project_id: str = ""
+    pub idempotency_key: str = ""
+    pub status: str = "queued"
+    pub attempt: i64 = 0i64
+    pub max_retries: i64 = 3i64
+    pub payload_json: str = "{}"
+    pub output_text: str = ""
+    pub error_msg: str = ""
+    pub next_retry_ms: i64 = 0i64
+    pub started_ms: i64 = 0i64
+    pub ended_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeadLetterRecord {
+    pub id: str = ""
+    pub run_id: str = ""
+    pub workflow_id: str = ""
+    pub project_id: str = ""
+    pub payload_json: str = "{}"
+    pub error_msg: str = ""
+    pub replayed: bool = false
+    pub created_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KillSwitchState {
+    pub scope: str = "global"
+    pub active: bool = false
+    pub reason: str = ""
+    pub updated_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LoopTickSummary {
+    pub skipped_kill_switch: bool = false
+    pub cron_triggered: i64 = 0i64
+    pub retries_processed: i64 = 0i64
+    pub succeeded: i64 = 0i64
+    pub failed: i64 = 0i64
+    pub dead_lettered: i64 = 0i64
+    pub ts_ms: i64 = 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Row Hydrators & Deterministic Step Helpers
+// ---------------------------------------------------------------------------
+
+priv fn workflow_from_row(row: bsqlite.OutRow) -> WorkflowRecord {
+    WorkflowRecord {
+        id: row_str(row, 0u64), project_id: row_str(row, 1u64), name: row_str(row, 2u64),
+        trigger_kind: row_str(row, 3u64), cron_interval_ms: row_i64(row, 4u64), webhook_path: row_str(row, 5u64),
+        step_spec: row_str(row, 6u64), max_retries: row_i64(row, 7u64), paused: row_bool(row, 8u64),
+        money_gated: row_bool(row, 9u64), last_run_ms: row_i64(row, 10u64), next_run_ms: row_i64(row, 11u64),
+        run_count: row_i64(row, 12u64), created_ms: row_i64(row, 13u64),
+    }
+}
+
+priv fn run_from_row(row: bsqlite.OutRow) -> WorkflowRunRecord {
+    WorkflowRunRecord {
+        id: row_str(row, 0u64), workflow_id: row_str(row, 1u64), project_id: row_str(row, 2u64),
+        idempotency_key: row_str(row, 3u64), status: row_str(row, 4u64), attempt: row_i64(row, 5u64),
+        max_retries: row_i64(row, 6u64), payload_json: row_str(row, 7u64), output_text: row_str(row, 8u64),
+        error_msg: row_str(row, 9u64), next_retry_ms: row_i64(row, 10u64), started_ms: row_i64(row, 11u64),
+        ended_ms: row_i64(row, 12u64),
+    }
+}
+
+priv fn dlq_from_row(row: bsqlite.OutRow) -> DeadLetterRecord {
+    DeadLetterRecord {
+        id: row_str(row, 0u64), run_id: row_str(row, 1u64), workflow_id: row_str(row, 2u64),
+        project_id: row_str(row, 3u64), payload_json: row_str(row, 4u64), error_msg: row_str(row, 5u64),
+        replayed: row_bool(row, 6u64), created_ms: row_i64(row, 7u64),
+    }
+}
+
+priv fn retry_backoff_ms(attempt: i64) -> i64 {
+    let shift = if attempt < 0i64 { 0i64 } else if attempt > 20i64 { 20i64 } else { attempt }
+    1000i64 << shift
+}
+
+priv fn execute_workflow_step(step_spec: str, clean_payload: str) -> (bool, str, str) {
+    let spec = step_spec.trim()
+    if spec.starts_with("fail:") {
+        let raw_err = spec[5u64..spec.len()].clone().trim()
+        let msg = if raw_err.is_empty() { "step failed" } else { sanitize_text(raw_err, 512u64) }
+        return (false, "", msg)
+    }
+    if spec.starts_with("ok:") {
+        let raw_out = spec[3u64..spec.len()].clone().trim()
+        let out = if raw_out.is_empty() { "ok" } else { sanitize_text(raw_out, 512u64) }
+        return (true, out, "")
+    }
+    if spec.is_empty() || spec == "noop" {
+        return (true, "ok:noop", "")
+    }
+    (true, sanitize_text("ok:${spec} payload=${clean_payload}", 512u64), "")
+}
+
+priv fn tally_run_status(mut summary: LoopTickSummary, status: str) {
+    if status == "succeeded" {
+        summary.succeeded += 1i64
+    } else if status == "dead_letter" {
+        summary.failed += 1i64
+        summary.dead_lettered += 1i64
+    } else {
+        summary.failed += 1i64
+    }
+}
+
+priv fn get_workflow_by_id(mut db: bsqlite.Database, workflow_id: str) -> Option<WorkflowRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(workflow_id)]
+    let rs = db.query_params(
+        "SELECT id, project_id, name, trigger_kind, cron_interval_ms, webhook_path, step_spec, max_retries, paused, money_gated, last_run_ms, next_run_ms, run_count, created_ms FROM fw_workflows WHERE id = ?1 LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(workflow_from_row(rs.rows[0u64])) }
+}
+
+priv fn get_run_by_idem_key(mut db: bsqlite.Database, idem_key: str) -> Option<WorkflowRunRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(idem_key)]
+    let rs = db.query_params(
+        "SELECT id, workflow_id, project_id, idempotency_key, status, attempt, max_retries, payload_json, output_text, error_msg, next_retry_ms, started_ms, ended_ms FROM fw_workflow_runs WHERE idempotency_key = ?1 LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(run_from_row(rs.rows[0u64])) }
+}
+
+priv fn insert_dead_letter(
+    mut db: bsqlite.Database,
+    run_id: str,
+    workflow_id: str,
+    project_id: str,
+    payload_json: str,
+    error_msg: str,
+    now: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let dlq_id = make_id("dlq")
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(dlq_id.clone()), sql_text(run_id), sql_text(workflow_id), sql_text(project_id),
+        sql_text(payload_json), sql_text(error_msg), sql_bool(false), sql_int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_dead_letters (id, run_id, workflow_id, project_id, payload_json, error_msg, replayed, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params.view_of(),
+    )?
+    dlq_id
+}
+
+// ---------------------------------------------------------------------------
+// Kill Switch Controls
+// ---------------------------------------------------------------------------
+
+pub fn set_kill_switch(
+    mut db: bsqlite.Database,
+    scope: str,
+    active: bool,
+    reason: str,
+    now: i64,
+) -> KillSwitchState needs { std.sys.Fs } fails { bsqlite.Error, LoopError } {
+    let clean_scope = scope.trim()
+    if clean_scope != "global" && !is_valid_project_id(clean_scope) {
+        fail LoopError { message: "invalid kill switch scope" }
+    }
+    let clean_reason = sanitize_text(reason, 256u64)
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(clean_scope.clone()), sql_bool(active), sql_text(clean_reason.clone()), sql_int(now)]
+    let _ = db.exec_params(
+        "INSERT INTO fw_control (scope, active, reason, updated_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(scope) DO UPDATE SET active = excluded.active, reason = excluded.reason, updated_ms = excluded.updated_ms",
+        params.view_of(),
+    )?
+    KillSwitchState { scope: clean_scope, active: active, reason: clean_reason, updated_ms: now }
+}
+
+pub fn get_kill_switch(mut db: bsqlite.Database, scope: str) -> KillSwitchState needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean_scope = if scope.trim().is_empty() { "global" } else { scope.trim() }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(clean_scope.clone())]
+    let rs = db.query_params("SELECT scope, active, reason, updated_ms FROM fw_control WHERE scope = ?1 LIMIT 1", params.view_of())?
+    if rs.rows.is_empty() {
+        return KillSwitchState { scope: clean_scope, active: false, reason: "", updated_ms: 0i64 }
+    }
+    let row = rs.rows[0u64]
+    KillSwitchState { scope: row_str(row, 0u64), active: row_bool(row, 1u64), reason: row_str(row, 2u64), updated_ms: row_i64(row, 3u64) }
+}
+
+pub fn is_kill_switch_active(mut db: bsqlite.Database, project_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim())]
+    let rs = db.query_params("SELECT COUNT(*) FROM fw_control WHERE active = 1 AND (scope = 'global' OR scope = ?1)", params.view_of())?
+    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) > 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Workflow Registration, Listing & Pause/Resume
+// ---------------------------------------------------------------------------
+
+pub fn register_workflow(
+    mut db: bsqlite.Database,
+    project_id: str,
+    name: str,
+    trigger_kind: str,
+    cron_interval_ms: i64,
+    webhook_path: str,
+    step_spec: str,
+    max_retries: i64,
+    money_gated: bool,
+) -> WorkflowRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, LoopError } {
+    if !is_valid_project_id(project_id) { fail LoopError { message: "invalid project_id" } }
+    let clean_name = sanitize_text(name, 128u64)
+    if clean_name.is_empty() { fail LoopError { message: "workflow name required" } }
+    let kind = if trigger_kind.trim().is_empty() { "cron" } else { ascii_lower(trigger_kind.trim()) }
+    if kind != "cron" && kind != "webhook" && kind != "manual" { fail LoopError { message: "invalid trigger_kind" } }
+    let clean_hook = sanitize_text(webhook_path, 128u64)
+    if kind == "webhook" && clean_hook.is_empty() { fail LoopError { message: "webhook_path required for webhook workflow" } }
+    let interval = if kind == "cron" {
+        if cron_interval_ms > 0i64 { cron_interval_ms } else { 60000i64 }
+    } else if cron_interval_ms > 0i64 { cron_interval_ms } else { 0i64 }
+    let retries = if max_retries < 1i64 { 1i64 } else if max_retries > 20i64 { 20i64 } else { max_retries }
+    let clean_spec = sanitize_text(step_spec, 512u64)
+    let id = make_id("wf")
+    let created = now_ms()
+    let next_run = if kind == "cron" { created + interval } else { 0i64 }
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(project_id.clone()), sql_text(clean_name.clone()), sql_text(kind.clone()),
+        sql_int(interval), sql_text(clean_hook.clone()), sql_text(clean_spec.clone()), sql_int(retries),
+        sql_bool(false), sql_bool(money_gated), sql_int(0i64), sql_int(next_run), sql_int(0i64), sql_int(created),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_workflows (id, project_id, name, trigger_kind, cron_interval_ms, webhook_path, step_spec, max_retries, paused, money_gated, last_run_ms, next_run_ms, run_count, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params.view_of(),
+    )?
+    WorkflowRecord {
+        id: id, project_id: project_id.clone(), name: clean_name, trigger_kind: kind,
+        cron_interval_ms: interval, webhook_path: clean_hook, step_spec: clean_spec, max_retries: retries,
+        paused: false, money_gated: money_gated, last_run_ms: 0i64, next_run_ms: next_run,
+        run_count: 0i64, created_ms: created,
+    }
+}
+
+pub fn list_workflows(mut db: bsqlite.Database, project_id: str) -> Vec<WorkflowRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if project_id.trim().is_empty() {
+        db.query(
+            "SELECT id, project_id, name, trigger_kind, cron_interval_ms, webhook_path, step_spec, max_retries, paused, money_gated, last_run_ms, next_run_ms, run_count, created_ms FROM fw_workflows ORDER BY created_ms DESC, id ASC",
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim())]
+        db.query_params(
+            "SELECT id, project_id, name, trigger_kind, cron_interval_ms, webhook_path, step_spec, max_retries, paused, money_gated, last_run_ms, next_run_ms, run_count, created_ms FROM fw_workflows WHERE project_id = ?1 ORDER BY created_ms DESC, id ASC",
+            params.view_of(),
+        )?
+    }
+    let out: Vec<WorkflowRecord> = []
+    for row in rs.rows { out.push(workflow_from_row(row)) }
+    out
+}
+
+pub fn set_workflow_paused(mut db: bsqlite.Database, workflow_id: str, paused: bool) -> WorkflowRecord needs { std.sys.Fs } fails { bsqlite.Error, LoopError } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_bool(paused), sql_text(workflow_id.clone())]
+    let _ = db.exec_params("UPDATE fw_workflows SET paused = ?1 WHERE id = ?2", params.view_of())?
+    let .Some(wf) = get_workflow_by_id(mut db, workflow_id)? else {
+        fail LoopError { message: "workflow not found" }
+    }
+    wf
+}
+
+// ---------------------------------------------------------------------------
+// Workflow Triggering, Webhooks & Retries / DLQ
+// ---------------------------------------------------------------------------
+
+priv fn persist_new_run(
+    mut db: bsqlite.Database,
+    wf: WorkflowRecord,
+    idem_key: str,
+    clean_payload: str,
+    now: i64,
+    advance_cron: bool,
+) -> WorkflowRunRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let (ok, output_text, error_msg) = execute_workflow_step(wf.step_spec, clean_payload)
+    let attempt = 1i64
+    let is_dlq = !ok && attempt >= wf.max_retries
+    let status = if ok { "succeeded" } else if is_dlq { "dead_letter" } else { "retry_wait" }
+    let next_retry = if !ok && !is_dlq { now + retry_backoff_ms(attempt) } else { 0i64 }
+    let ended = if ok || is_dlq { now } else { 0i64 }
+    let run_id = make_id("run")
+    let run_params: Vec<bsqlite.OwnedVal> = [
+        sql_text(run_id.clone()), sql_text(wf.id.clone()), sql_text(wf.project_id.clone()), sql_text(idem_key.clone()),
+        sql_text(status.clone()), sql_int(attempt), sql_int(wf.max_retries), sql_text(clean_payload.clone()),
+        sql_text(output_text.clone()), sql_text(error_msg.clone()), sql_int(next_retry), sql_int(now), sql_int(ended),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_workflow_runs (id, workflow_id, project_id, idempotency_key, status, attempt, max_retries, payload_json, output_text, error_msg, next_retry_ms, started_ms, ended_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        run_params.view_of(),
+    )?
+    if is_dlq {
+        let _ = insert_dead_letter(mut db, run_id.clone(), wf.id.clone(), wf.project_id.clone(), clean_payload.clone(), error_msg.clone(), now)?
+    }
+    let next_run = if advance_cron && wf.trigger_kind == "cron" { now + wf.cron_interval_ms } else { wf.next_run_ms }
+    let wf_params: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_int(next_run), sql_text(wf.id.clone())]
+    let _ = db.exec_params("UPDATE fw_workflows SET last_run_ms = ?1, next_run_ms = ?2, run_count = run_count + 1 WHERE id = ?3", wf_params.view_of())?
+    WorkflowRunRecord {
+        id: run_id, workflow_id: wf.id.clone(), project_id: wf.project_id.clone(), idempotency_key: idem_key.clone(),
+        status: status, attempt: attempt, max_retries: wf.max_retries, payload_json: clean_payload.clone(),
+        output_text: output_text, error_msg: error_msg, next_retry_ms: next_retry, started_ms: now, ended_ms: ended,
+    }
+}
+
+pub fn trigger_workflow(
+    mut db: bsqlite.Database,
+    workflow_id: str,
+    idempotency_key: str,
+    payload_json: str,
+    now: i64,
+) -> WorkflowRunRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, LoopError } {
+    let .Some(wf) = get_workflow_by_id(mut db, workflow_id)? else { fail LoopError { message: "workflow not found" } }
+    if is_kill_switch_active(mut db, wf.project_id)? { fail LoopError { message: "kill switch active" } }
+    if wf.paused { fail LoopError { message: "workflow is paused" } }
+    if wf.money_gated {
+        let token = json_get_str(payload_json, "approval_token", "").trim()
+        if token.is_empty() { fail LoopError { message: "money_gated workflow requires non-empty approval_token" } }
+    }
+    let clean_key = sanitize_text(idempotency_key, 128u64)
+    let idem_key = if clean_key.is_empty() { make_id("idem") } else { clean_key }
+    if get_run_by_idem_key(mut db, idem_key.clone())? is .Some(existing) { return existing }
+    let clean_payload = if payload_json.trim().is_empty() { "{}" } else { sanitize_text(payload_json, 4096u64) }
+    persist_new_run(mut db, wf, idem_key, clean_payload, now, false)?
+}
+
+pub fn trigger_webhook(
+    mut db: bsqlite.Database,
+    webhook_path: str,
+    idempotency_key: str,
+    payload_json: str,
+    now: i64,
+) -> WorkflowRunRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, LoopError } {
+    let clean_path = sanitize_text(webhook_path, 128u64)
+    if clean_path.is_empty() { fail LoopError { message: "webhook_path required" } }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(clean_path)]
+    let rs = db.query_params("SELECT id FROM fw_workflows WHERE webhook_path = ?1 LIMIT 1", params.view_of())?
+    if rs.rows.is_empty() { fail LoopError { message: "webhook workflow not found" } }
+    trigger_workflow(mut db, row_str(rs.rows[0u64], 0u64), idempotency_key, payload_json, now)?
+}
+
+priv fn process_due_retry(
+    mut db: bsqlite.Database,
+    run: WorkflowRunRecord,
+    now: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let .Some(wf) = get_workflow_by_id(mut db, run.workflow_id)? else { return .None }
+    if wf.paused || is_kill_switch_active(mut db, wf.project_id)? { return .None }
+    let (ok, output_text, error_msg) = execute_workflow_step(wf.step_spec, run.payload_json)
+    let next_attempt = run.attempt + 1i64
+    let is_dlq = !ok && next_attempt >= run.max_retries
+    let status = if ok { "succeeded" } else if is_dlq { "dead_letter" } else { "retry_wait" }
+    let next_retry = if !ok && !is_dlq { now + retry_backoff_ms(next_attempt) } else { 0i64 }
+    let ended = if ok || is_dlq { now } else { 0i64 }
+    let upd: Vec<bsqlite.OwnedVal> = [
+        sql_text(status.clone()), sql_int(next_attempt), sql_text(output_text),
+        sql_text(error_msg.clone()), sql_int(next_retry), sql_int(ended), sql_text(run.id.clone()),
+    ]
+    let _ = db.exec_params(
+        "UPDATE fw_workflow_runs SET status = ?1, attempt = ?2, output_text = ?3, error_msg = ?4, next_retry_ms = ?5, ended_ms = ?6 WHERE id = ?7",
+        upd.view_of(),
+    )?
+    if is_dlq {
+        let _ = insert_dead_letter(mut db, run.id.clone(), run.workflow_id.clone(), run.project_id.clone(), run.payload_json.clone(), error_msg, now)?
+    }
+    .Some(status)
+}
+
+pub fn tick_due_workflows(
+    mut db: bsqlite.Database,
+    now: i64,
+) -> LoopTickSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if is_kill_switch_active(mut db, "global")? {
+        return LoopTickSummary { skipped_kill_switch: true, ts_ms: now }
+    }
+    let summary = LoopTickSummary { skipped_kill_switch: false, ts_ms: now }
+    let cron_params: Vec<bsqlite.OwnedVal> = [sql_int(now)]
+    let due_cron = db.query_params(
+        "SELECT id, project_id, name, trigger_kind, cron_interval_ms, webhook_path, step_spec, max_retries, paused, money_gated, last_run_ms, next_run_ms, run_count, created_ms FROM fw_workflows WHERE trigger_kind = 'cron' AND paused = 0 AND next_run_ms <= ?1 ORDER BY next_run_ms ASC",
+        cron_params.view_of(),
+    )?
+    for row in due_cron.rows {
+        let wf = workflow_from_row(row)
+        if wf.money_gated || is_kill_switch_active(mut db, wf.project_id)? { continue }
+        let base_key = "cron:${wf.id}:${wf.next_run_ms}"
+        let idem_key = if get_run_by_idem_key(mut db, base_key.clone())? is .Some(_) {
+            "cron:${wf.id}:${now}:${make_id("ck")}"
+        } else { base_key }
+        let run = persist_new_run(mut db, wf, idem_key, "{}", now, true)?
+        summary.cron_triggered += 1i64
+        tally_run_status(mut summary, run.status)
+    }
+    let retry_params: Vec<bsqlite.OwnedVal> = [sql_int(now)]
+    let due_retries = db.query_params(
+        "SELECT id, workflow_id, project_id, idempotency_key, status, attempt, max_retries, payload_json, output_text, error_msg, next_retry_ms, started_ms, ended_ms FROM fw_workflow_runs WHERE status = 'retry_wait' AND next_retry_ms <= ?1 ORDER BY next_retry_ms ASC",
+        retry_params.view_of(),
+    )?
+    for row in due_retries.rows {
+        if process_due_retry(mut db, run_from_row(row), now)? is .Some(st) {
+            summary.retries_processed += 1i64
+            tally_run_status(mut summary, st)
+        }
+    }
+    summary
+}
+
+pub fn list_dead_letters(mut db: bsqlite.Database, project_id: str) -> Vec<DeadLetterRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if project_id.trim().is_empty() {
+        db.query("SELECT id, run_id, workflow_id, project_id, payload_json, error_msg, replayed, created_ms FROM fw_dead_letters ORDER BY created_ms DESC, id ASC")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim())]
+        db.query_params(
+            "SELECT id, run_id, workflow_id, project_id, payload_json, error_msg, replayed, created_ms FROM fw_dead_letters WHERE project_id = ?1 ORDER BY created_ms DESC, id ASC",
+            params.view_of(),
+        )?
+    }
+    let out: Vec<DeadLetterRecord> = []
+    for row in rs.rows { out.push(dlq_from_row(row)) }
+    out
+}
+
+pub fn replay_dead_letter(
+    mut db: bsqlite.Database,
+    dlq_id: str,
+    now: i64,
+) -> WorkflowRunRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, LoopError } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(dlq_id.clone())]
+    let rs = db.query_params(
+        "SELECT id, run_id, workflow_id, project_id, payload_json, error_msg, replayed, created_ms FROM fw_dead_letters WHERE id = ?1 LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { fail LoopError { message: "dead letter not found" } }
+    let dlq = dlq_from_row(rs.rows[0u64])
+    if dlq.replayed { fail LoopError { message: "dead letter already replayed" } }
+    let replay_key = "replay:${dlq.id}:${make_id("rp")}"
+    let run = trigger_workflow(mut db, dlq.workflow_id, replay_key, dlq.payload_json, now)?
+    let upd: Vec<bsqlite.OwnedVal> = [sql_text(dlq.id)]
+    let _ = db.exec_params("UPDATE fw_dead_letters SET replayed = 1 WHERE id = ?1", upd.view_of())?
+    run
+}
+
+pub fn list_workflow_runs(
+    mut db: bsqlite.Database,
+    workflow_id: str,
+    limit: i64,
+) -> Vec<WorkflowRunRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 500i64 { 500i64 } else { limit }
+    let rs = if workflow_id.trim().is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_int(lim)]
+        db.query_params(
+            "SELECT id, workflow_id, project_id, idempotency_key, status, attempt, max_retries, payload_json, output_text, error_msg, next_retry_ms, started_ms, ended_ms FROM fw_workflow_runs ORDER BY started_ms DESC, id ASC LIMIT ?1",
+            params.view_of(),
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(workflow_id.trim()), sql_int(lim)]
+        db.query_params(
+            "SELECT id, workflow_id, project_id, idempotency_key, status, attempt, max_retries, payload_json, output_text, error_msg, next_retry_ms, started_ms, ended_ms FROM fw_workflow_runs WHERE workflow_id = ?1 ORDER BY started_ms DESC, id ASC LIMIT ?2",
+            params.view_of(),
+        )?
+    }
+    let out: Vec<WorkflowRunRecord> = []
+    for row in rs.rows { out.push(run_from_row(row)) }
+    out
+}

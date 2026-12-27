@@ -1,0 +1,182 @@
+namespace freewill
+
+test "loops: workflow registration, validation, and project isolation" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let bad_proj = try { let _ = register_workflow(mut db, "BAD SPACE", "job", "cron", 5000i64, "", "noop", 3i64, false)?; false } catch { LoopError { .. } => true, _ => false }
+        assert bad_proj
+
+        let bad_kind = try { let _ = register_workflow(mut db, "eddy", "job", "invalid", 5000i64, "", "noop", 3i64, false)?; false } catch { LoopError { .. } => true, _ => false }
+        assert bad_kind
+
+        let bad_hook = try { let _ = register_workflow(mut db, "eddy", "hook", "webhook", 0i64, "", "noop", 3i64, false)?; false } catch { LoopError { .. } => true, _ => false }
+        assert bad_hook
+
+        let bad_ks = try { let _ = set_kill_switch(mut db, "BAD SCOPE", true, "x", 100i64)?; false } catch { LoopError { .. } => true, _ => false }
+        assert bad_ks
+
+        let missing_pause = try { let _ = set_workflow_paused(mut db, "wf_missing", true)?; false } catch { LoopError { .. } => true, _ => false }
+        assert missing_pause
+
+        let w1 = register_workflow(mut db, "eddy", "sync-users", "cron", 10000i64, "", "ok:synced", 3i64, false)?
+        let w2 = register_workflow(mut db, "stucky", "hook-ev", "webhook", 0i64, "/hooks/stucky", "ok:handled", 2i64, false)?
+        assert w1.id.starts_with("wf_")
+        assert w2.webhook_path == "/hooks/stucky"
+
+        let eddy_list = list_workflows(mut db, "eddy")?
+        let all_list = list_workflows(mut db, "")?
+        assert eddy_list.len() == 1u64
+        assert eddy_list[0u64].id == w1.id
+        assert all_list.len() == 2u64
+    }
+}
+
+test "loops: idempotent trigger, payload redaction, and webhook dispatch" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let wf = register_workflow(mut db, "eddy", "order-hook", "webhook", 0i64, "/hooks/order", "ok:processed", 3i64, false)?
+        let r1 = trigger_webhook(mut db, "/hooks/order", "idem-001", "{\"token\":\"sk_live_secret123\"}", 1000i64)?
+        assert r1.status == "succeeded"
+        assert r1.output_text == "processed"
+        assert r1.payload_json == "[REDACTED]"
+
+        let r2 = trigger_webhook(mut db, "/hooks/order", "idem-001", "{\"other\":1}", 2000i64)?
+        assert r2.id == r1.id
+
+        let runs = list_workflow_runs(mut db, wf.id, 10i64)?
+        assert runs.len() == 1u64
+
+        let missing = try { let _ = trigger_webhook(mut db, "/hooks/missing", "idem-x", "{}", 2000i64)?; false } catch { LoopError { .. } => true, _ => false }
+        assert missing
+    }
+}
+
+test "loops: exponential retry backoff, dead letter queue, and replay" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let wf = register_workflow(mut db, "eddy", "flaky-sync", "manual", 0i64, "", "fail:upstream timeout", 3i64, false)?
+        let r1 = trigger_workflow(mut db, wf.id, "retry-key-1", "{\"batch\":7}", 10000i64)?
+        assert r1.status == "retry_wait"
+        assert r1.attempt == 1i64
+        assert r1.next_retry_ms == 12000i64
+
+        // Before backoff deadline: nothing processed.
+        let s0 = tick_due_workflows(mut db, 11500i64)?
+        assert s0.retries_processed == 0i64
+
+        // First retry at t=12000 -> attempt 2, next backoff = 1000 << 2 = 4000 => 16000.
+        let s1 = tick_due_workflows(mut db, 12000i64)?
+        assert s1.retries_processed == 1i64
+        assert s1.failed == 1i64
+        assert s1.dead_lettered == 0i64
+        let runs1 = list_workflow_runs(mut db, wf.id, 5i64)?
+        assert runs1[0u64].attempt == 2i64
+        assert runs1[0u64].next_retry_ms == 16000i64
+
+        // Second retry at t=16000 -> attempt 3 == max_retries -> dead_letter!
+        let s2 = tick_due_workflows(mut db, 16000i64)?
+        assert s2.retries_processed == 1i64
+        assert s2.dead_lettered == 1i64
+
+        let dlqs = list_dead_letters(mut db, "eddy")?
+        assert dlqs.len() == 1u64
+        assert !dlqs[0u64].replayed
+        assert dlqs[0u64].error_msg == "upstream timeout"
+
+        let replayed_run = replay_dead_letter(mut db, dlqs[0u64].id, 20000i64)?
+        assert replayed_run.id != r1.id
+        assert replayed_run.idempotency_key != r1.idempotency_key
+
+        let dlqs_after = list_dead_letters(mut db, "eddy")?
+        assert dlqs_after[0u64].replayed
+
+        let dup_replay = try { let _ = replay_dead_letter(mut db, dlqs[0u64].id, 21000i64)?; false } catch { LoopError { .. } => true, _ => false }
+        assert dup_replay
+    }
+}
+
+test "loops: cron tick, pause/resume, and kill switch blocking" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let wf = register_workflow(mut db, "scaly", "nightly-clean", "cron", 5000i64, "", "ok:cleaned", 2i64, false)?
+        let early = tick_due_workflows(mut db, wf.next_run_ms - 1i64)?
+        assert early.cron_triggered == 0i64
+
+        let due_ts = wf.next_run_ms
+        let due = tick_due_workflows(mut db, due_ts)?
+        assert due.cron_triggered == 1i64
+        assert due.succeeded == 1i64
+
+        let wfs = list_workflows(mut db, "scaly")?
+        assert wfs[0u64].run_count == 1i64
+        assert wfs[0u64].last_run_ms == due_ts
+        assert wfs[0u64].next_run_ms == due_ts + 5000i64
+
+        // Pause blocks manual trigger and cron tick.
+        let paused = set_workflow_paused(mut db, wf.id, true)?
+        assert paused.paused
+        let blocked_pause = try { let _ = trigger_workflow(mut db, wf.id, "k-pause", "{}", due_ts + 100i64)?; false } catch { LoopError { .. } => true, _ => false }
+        assert blocked_pause
+        let skipped_pause = tick_due_workflows(mut db, due_ts + 10000i64)?
+        assert skipped_pause.cron_triggered == 0i64
+
+        // Resume restores trigger.
+        let resumed = set_workflow_paused(mut db, wf.id, false)?
+        assert !resumed.paused
+
+        // Project kill switch blocks scaly but not eddy.
+        let ks = set_kill_switch(mut db, "scaly", true, "incident freeze", due_ts + 200i64)?
+        assert ks.active
+        assert is_kill_switch_active(mut db, "scaly")?
+        assert !is_kill_switch_active(mut db, "eddy")?
+        let blocked_proj = try { let _ = trigger_workflow(mut db, wf.id, "k-proj-ks", "{}", due_ts + 250i64)?; false } catch { LoopError { .. } => true, _ => false }
+        assert blocked_proj
+
+        // Global kill switch short-circuits tick_due_workflows.
+        let gks = set_kill_switch(mut db, "global", true, "emergency stop", due_ts + 300i64)?
+        assert gks.active
+        let got = get_kill_switch(mut db, "global")?
+        assert got.reason == "emergency stop"
+        let ticked = tick_due_workflows(mut db, due_ts + 50000i64)?
+        assert ticked.skipped_kill_switch
+        assert ticked.cron_triggered == 0i64
+
+        let _ = set_kill_switch(mut db, "global", false, "cleared", due_ts + 400i64)?
+        let _ = set_kill_switch(mut db, "scaly", false, "cleared", due_ts + 400i64)?
+        let ok_after = trigger_workflow(mut db, wf.id, "k-resumed", "{}", due_ts + 500i64)?
+        assert ok_after.status == "succeeded"
+    }
+}
+
+test "loops: security negative test - money_gated workflow refuses auto-execution without approval_token" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let wf = register_workflow(mut db, "yaptocash", "payout-batch", "cron", 1000i64, "", "ok:paid", 2i64, true)?
+
+        // Cron tick must never auto-execute money_gated workflow.
+        let tick = tick_due_workflows(mut db, wf.next_run_ms + 5000i64)?
+        assert tick.cron_triggered == 0i64
+
+        // Trigger without approval_token must fail.
+        let no_tok = try { let _ = trigger_workflow(mut db, wf.id, "pay-1", "{\"amount\":500}", 5000i64)?; false } catch { LoopError { .. } => true, _ => false }
+        assert no_tok
+
+        // Empty approval_token must also fail.
+        let empty_tok = try { let _ = trigger_workflow(mut db, wf.id, "pay-2", "{\"approval_token\":\"   \"}", 5000i64)?; false } catch { LoopError { .. } => true, _ => false }
+        assert empty_tok
+
+        // Explicit non-empty human approval_token succeeds.
+        let approved = trigger_workflow(mut db, wf.id, "pay-3", "{\"approval_token\":\"human_appr_01\"}", 5000i64)?
+        assert approved.status == "succeeded"
+    }
+}

@@ -1,0 +1,601 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Subsystem 6: Health Watch, SLO Hysteresis & Non-Money Auto-Rollback
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct HealthError {
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HealthProbeRecord {
+    pub id: str = ""
+    pub project_id: str = ""
+    pub name: str = ""
+    pub kind: str = "http"
+    pub target: str = ""
+    pub slo_latency_ms: i64 = 500i64
+    pub fail_threshold: i64 = 2i64
+    pub consecutive_fails: i64 = 0i64
+    pub money_gated: bool = false
+    pub rollback_cmd: str = ""
+    pub last_status: str = "unknown"
+    pub last_latency_ms: i64 = 0i64
+    pub last_checked_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HealthIncidentRecord {
+    pub id: str = ""
+    pub probe_id: str = ""
+    pub project_id: str = ""
+    pub severity: str = "degraded"
+    pub status: str = "open"
+    pub message: str = ""
+    pub rollback_status: str = "none"
+    pub created_ms: i64 = 0i64
+    pub resolved_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RollbackRecord {
+    pub id: str = ""
+    pub probe_id: str = ""
+    pub incident_id: str = ""
+    pub project_id: str = ""
+    pub command: str = ""
+    pub allowed: bool = false
+    pub status: str = "blocked"
+    pub output_text: str = ""
+    pub ts_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProbeCheckResult {
+    pub probe_id: str = ""
+    pub healthy: bool = false
+    pub slo_breached: bool = false
+    pub status: str = "unknown"
+    pub latency_ms: i64 = 0i64
+    pub consecutive_fails: i64 = 0i64
+    pub detail: str = ""
+    pub incident_id: str = ""
+    pub rollback_status: str = "none"
+}
+
+// ---------------------------------------------------------------------------
+// Row Hydrators & Four-Stops Safety Guard
+// ---------------------------------------------------------------------------
+
+priv fn probe_from_row(row: bsqlite.OutRow) -> HealthProbeRecord {
+    HealthProbeRecord {
+        id: row_str(row, 0u64),
+        project_id: row_str(row, 1u64),
+        name: row_str(row, 2u64),
+        kind: row_str(row, 3u64),
+        target: row_str(row, 4u64),
+        slo_latency_ms: row_i64(row, 5u64),
+        fail_threshold: row_i64(row, 6u64),
+        consecutive_fails: row_i64(row, 7u64),
+        money_gated: row_bool(row, 8u64),
+        rollback_cmd: row_str(row, 9u64),
+        last_status: row_str(row, 10u64),
+        last_latency_ms: row_i64(row, 11u64),
+        last_checked_ms: row_i64(row, 12u64),
+    }
+}
+
+priv fn incident_from_row(row: bsqlite.OutRow) -> HealthIncidentRecord {
+    HealthIncidentRecord {
+        id: row_str(row, 0u64),
+        probe_id: row_str(row, 1u64),
+        project_id: row_str(row, 2u64),
+        severity: row_str(row, 3u64),
+        status: row_str(row, 4u64),
+        message: row_str(row, 5u64),
+        rollback_status: row_str(row, 6u64),
+        created_ms: row_i64(row, 7u64),
+        resolved_ms: row_i64(row, 8u64),
+    }
+}
+
+priv fn rollback_from_row(row: bsqlite.OutRow) -> RollbackRecord {
+    RollbackRecord {
+        id: row_str(row, 0u64),
+        probe_id: row_str(row, 1u64),
+        incident_id: row_str(row, 2u64),
+        project_id: row_str(row, 3u64),
+        command: row_str(row, 4u64),
+        allowed: row_bool(row, 5u64),
+        status: row_str(row, 6u64),
+        output_text: row_str(row, 7u64),
+        ts_ms: row_i64(row, 8u64),
+    }
+}
+
+priv fn has_alpha_token(lower: str, needle: str) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= lower.len() {
+        let is_sep = if i == lower.len() {
+            true
+        } else {
+            let b = lower.byte(i)
+            !(b >= 'a' && b <= 'z')
+        }
+        if is_sep {
+            if i > start && lower[start..i].clone() == needle {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_rollback_money_blocked(money_gated: bool, rollback_cmd: str) -> bool {
+    if money_gated { return true }
+    let lower = ascii_lower(rollback_cmd)
+    if lower.contains("payment") || lower.contains("refund") || lower.contains("price") {
+        return true
+    }
+    if lower.contains("payout") || lower.contains("billing") {
+        return true
+    }
+    has_alpha_token(lower, "ad") || has_alpha_token(lower, "ads")
+}
+
+// ---------------------------------------------------------------------------
+// Target Execution (HTTP Loopback, Process & Deterministic Mocks)
+// ---------------------------------------------------------------------------
+
+priv fn parse_local_http_target(target: str) -> Option<(u16, str)> {
+    let rest = if target.starts_with("http://127.0.0.1:") {
+        target[17u64..target.len()].clone()
+    } else if target.starts_with("http://localhost:") {
+        target[17u64..target.len()].clone()
+    } else {
+        return .None
+    }
+    let slash_idx = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let port_str = rest[0u64..slash_idx].clone()
+    let path = if slash_idx < rest.len() { rest[slash_idx..rest.len()].clone() } else { "/" }
+    let port_u64 = try { std.num.parse_u64(port_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        return .None
+    }
+    .Some((port_u64.to_u16(), path))
+}
+
+priv fn http_status_ok(resp: str) -> bool {
+    if !resp.starts_with("HTTP/1.") { return false }
+    let sp = try { resp.find(" ")? } catch { std.NotFound { .. } => 0u64 }
+    if sp == 0u64 || sp + 3u64 >= resp.len() { return false }
+    let c = resp.byte(sp + 1u64)
+    c == '2' || c == '3'
+}
+
+priv fn run_local_http_probe(target: str) -> (bool, i64, str) needs { std.sys.Clock, std.sys.Net } {
+    let .Some((port, path)) = parse_local_http_target(target) else {
+        return (false, 0i64, "unsupported http target")
+    }
+    let t0 = now_ms()
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: port }
+    let timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    match move try std.sys.Net.connect(addr, .Some(timeout)) {
+        .Ok(fd) => {
+            let req = "GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            let req_bytes = std.bytes.of_str(req)
+            let buf = std.bytes.Bytes.with_capacity(512u64)
+            let io_res = try {
+                std.sys.Net.send(fd, req_bytes.view_of())?
+                let _ = std.sys.Net.recv_upto(fd, mut buf, 512u64)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = try std.sys.Net.close(move fd)
+            let elapsed = now_ms() - t0
+            let lat = if elapsed < 0i64 { 0i64 } else { elapsed }
+            if !io_res {
+                return (false, lat, "http io error")
+            }
+            let txt = std.text.from_utf8_lossy(buf.view_of())
+            let ok = http_status_ok(txt)
+            let line_end = try { txt.find("\r\n")? } catch { std.NotFound { .. } => txt.len() }
+            let summary = sanitize_text(txt[0u64..line_end].clone(), 120u64)
+            (ok, lat, if summary.is_empty() { "empty http response" } else { summary })
+        }
+        .Err(_) => {
+            let elapsed = now_ms() - t0
+            (false, if elapsed < 0i64 { 0i64 } else { elapsed }, "http connect failed")
+        }
+    }
+}
+
+priv fn split_command_tokens(cmdline: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in cmdline.trim().split(" ") {
+        let p = part.trim()
+        if !p.is_empty() {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn run_process_command(cmdline: str, timeout_ns: u64) -> (bool, i64, str) needs { std.sys.Clock, std.sys.Process } {
+    let tokens = split_command_tokens(cmdline)
+    if tokens.is_empty() {
+        return (false, 0i64, "empty command")
+    }
+    let cmd = std.sys.command(tokens[0u64].clone())
+    let i: u64 = 1u64
+    while i < tokens.len() {
+        cmd.args.push(tokens[i].clone())
+        i += 1u64
+    }
+    cmd.timeout_ns = timeout_ns
+    let t0 = now_ms()
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let elapsed = now_ms() - t0
+        let lat = if elapsed < 0i64 { 0i64 } else { elapsed }
+        let ok = match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        let raw_msg = if !out.stdout.trim().is_empty() { out.stdout } else { out.stderr }
+        let msg = sanitize_text(raw_msg, 256u64)
+        (ok, lat, if msg.is_empty() { if ok { "process ok" } else { "process nonzero" } } else { msg })
+    } catch {
+        std.sys.IoError { .. } => {
+            let elapsed = now_ms() - t0
+            (false, if elapsed < 0i64 { 0i64 } else { elapsed }, "process exec failed")
+        }
+    }
+}
+
+pub fn execute_probe_target(kind: str, target: str) -> (bool, i64, str) needs { std.sys.Clock, std.sys.Net, std.sys.Process } {
+    let t = target.trim()
+    if t == "mock://ok" {
+        return (true, 12i64, "mock ok")
+    }
+    if t == "mock://fail" {
+        return (false, 5i64, "mock failure")
+    }
+    if t.starts_with("mock://slow:") {
+        let raw_ms = t[12u64..t.len()].clone().trim()
+        let ms = try { std.num.parse_i64(raw_ms)? } catch { std.Malformed { .. } | std.Overflow { .. } => 1000i64 }
+        let safe_ms = if ms < 0i64 { 0i64 } else { ms }
+        return (true, safe_ms, "mock slow ${safe_ms}ms")
+    }
+    if ascii_lower(kind.trim()) == "process" {
+        return run_process_command(t, 3_000_000_000u64)
+    }
+    run_local_http_probe(t)
+}
+
+// ---------------------------------------------------------------------------
+// Probe Registration, Listing & Execution
+// ---------------------------------------------------------------------------
+
+pub fn register_health_probe(
+    mut db: bsqlite.Database,
+    project_id: str,
+    name: str,
+    kind: str,
+    target: str,
+    slo_latency_ms: i64,
+    fail_threshold: i64,
+    money_gated: bool,
+    rollback_cmd: str,
+) -> HealthProbeRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, HealthError } {
+    if !is_valid_project_id(project_id) {
+        fail HealthError { message: "invalid project_id" }
+    }
+    let clean_name = sanitize_text(name, 128u64)
+    let clean_target = sanitize_text(target, 256u64)
+    if clean_name.is_empty() || clean_target.is_empty() {
+        fail HealthError { message: "probe name and target required" }
+    }
+    let clean_kind = if kind.trim().is_empty() { "http" } else { ascii_lower(kind.trim()) }
+    if clean_kind != "http" && clean_kind != "process" {
+        fail HealthError { message: "invalid probe kind" }
+    }
+    let slo = if slo_latency_ms > 0i64 { slo_latency_ms } else { 500i64 }
+    let thresh = if fail_threshold > 0i64 { fail_threshold } else { 2i64 }
+    let clean_rb = sanitize_text(rollback_cmd, 256u64)
+    let id = make_id("prb")
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()),
+        sql_text(project_id.clone()),
+        sql_text(clean_name.clone()),
+        sql_text(clean_kind.clone()),
+        sql_text(clean_target.clone()),
+        sql_int(slo),
+        sql_int(thresh),
+        sql_int(0i64),
+        sql_bool(money_gated),
+        sql_text(clean_rb.clone()),
+        sql_text("unknown"),
+        sql_int(0i64),
+        sql_int(0i64),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_health_probes (id, project_id, name, kind, target, slo_latency_ms, fail_threshold, consecutive_fails, money_gated, rollback_cmd, last_status, last_latency_ms, last_checked_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params.view_of(),
+    )?
+    HealthProbeRecord {
+        id: id,
+        project_id: project_id.clone(),
+        name: clean_name,
+        kind: clean_kind,
+        target: clean_target,
+        slo_latency_ms: slo,
+        fail_threshold: thresh,
+        consecutive_fails: 0i64,
+        money_gated: money_gated,
+        rollback_cmd: clean_rb,
+        last_status: "unknown",
+        last_latency_ms: 0i64,
+        last_checked_ms: 0i64,
+    }
+}
+
+pub fn list_health_probes(mut db: bsqlite.Database, project_id: str) -> Vec<HealthProbeRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if project_id.trim().is_empty() {
+        db.query(
+            "SELECT id, project_id, name, kind, target, slo_latency_ms, fail_threshold, consecutive_fails, money_gated, rollback_cmd, last_status, last_latency_ms, last_checked_ms FROM fw_health_probes ORDER BY id ASC",
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim())]
+        db.query_params(
+            "SELECT id, project_id, name, kind, target, slo_latency_ms, fail_threshold, consecutive_fails, money_gated, rollback_cmd, last_status, last_latency_ms, last_checked_ms FROM fw_health_probes WHERE project_id = ?1 ORDER BY id ASC",
+            params.view_of(),
+        )?
+    }
+    let out: Vec<HealthProbeRecord> = []
+    for row in rs.rows {
+        out.push(probe_from_row(row))
+    }
+    out
+}
+
+pub fn list_health_incidents(
+    mut db: bsqlite.Database,
+    project_id: str,
+    only_open: bool,
+) -> Vec<HealthIncidentRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let proj = project_id.trim()
+    let rs = if proj.is_empty() && only_open {
+        db.query(
+            "SELECT id, probe_id, project_id, severity, status, message, rollback_status, created_ms, resolved_ms FROM fw_health_incidents WHERE status = 'open' ORDER BY created_ms DESC, id ASC",
+        )?
+    } else if proj.is_empty() {
+        db.query(
+            "SELECT id, probe_id, project_id, severity, status, message, rollback_status, created_ms, resolved_ms FROM fw_health_incidents ORDER BY created_ms DESC, id ASC",
+        )?
+    } else if only_open {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
+        db.query_params(
+            "SELECT id, probe_id, project_id, severity, status, message, rollback_status, created_ms, resolved_ms FROM fw_health_incidents WHERE project_id = ?1 AND status = 'open' ORDER BY created_ms DESC, id ASC",
+            params.view_of(),
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
+        db.query_params(
+            "SELECT id, probe_id, project_id, severity, status, message, rollback_status, created_ms, resolved_ms FROM fw_health_incidents WHERE project_id = ?1 ORDER BY created_ms DESC, id ASC",
+            params.view_of(),
+        )?
+    }
+    let out: Vec<HealthIncidentRecord> = []
+    for row in rs.rows {
+        out.push(incident_from_row(row))
+    }
+    out
+}
+
+priv fn get_probe_by_id(mut db: bsqlite.Database, probe_id: str) -> Option<HealthProbeRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(probe_id)]
+    let rs = db.query_params(
+        "SELECT id, project_id, name, kind, target, slo_latency_ms, fail_threshold, consecutive_fails, money_gated, rollback_cmd, last_status, last_latency_ms, last_checked_ms FROM fw_health_probes WHERE id = ?1 LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(probe_from_row(rs.rows[0u64])) }
+}
+
+priv fn upsert_open_incident(
+    mut db: bsqlite.Database,
+    probe: HealthProbeRecord,
+    severity: str,
+    message: str,
+    now: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let q_params: Vec<bsqlite.OwnedVal> = [sql_text(probe.id.clone())]
+    let existing = db.query_params(
+        "SELECT id FROM fw_health_incidents WHERE probe_id = ?1 AND status = 'open' ORDER BY created_ms DESC LIMIT 1",
+        q_params.view_of(),
+    )?
+    if !existing.rows.is_empty() {
+        let inc_id = row_str(existing.rows[0u64], 0u64)
+        let u_params: Vec<bsqlite.OwnedVal> = [sql_text(severity), sql_text(message), sql_text(inc_id.clone())]
+        let _ = db.exec_params(
+            "UPDATE fw_health_incidents SET severity = ?1, message = ?2 WHERE id = ?3",
+            u_params.view_of(),
+        )?
+        return inc_id
+    }
+    let inc_id = make_id("inc")
+    let i_params: Vec<bsqlite.OwnedVal> = [
+        sql_text(inc_id.clone()),
+        sql_text(probe.id.clone()),
+        sql_text(probe.project_id.clone()),
+        sql_text(severity),
+        sql_text("open"),
+        sql_text(message),
+        sql_text("none"),
+        sql_int(now),
+        sql_int(0i64),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_health_incidents (id, probe_id, project_id, severity, status, message, rollback_status, created_ms, resolved_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        i_params.view_of(),
+    )?
+    inc_id
+}
+
+priv fn maybe_run_rollback(
+    mut db: bsqlite.Database,
+    probe: HealthProbeRecord,
+    incident_id: str,
+    now: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+    let cmd = probe.rollback_cmd.trim()
+    if cmd.is_empty() {
+        return "none"
+    }
+    let rb_id = make_id("rbk")
+    let (allowed, rb_status, rb_out) = if is_rollback_money_blocked(probe.money_gated, cmd) {
+        (false, "blocked_four_stops", "blocked by Four-Stops money lock")
+    } else if cmd == "rollback:mock-ok" {
+        (true, "executed", "mock rollback executed")
+    } else {
+        let (ok, _, out_txt) = run_process_command(cmd, 5_000_000_000u64)
+        (true, if ok { "executed" } else { "failed" }, out_txt)
+    }
+    let ins: Vec<bsqlite.OwnedVal> = [
+        sql_text(rb_id),
+        sql_text(probe.id.clone()),
+        sql_text(incident_id.clone()),
+        sql_text(probe.project_id.clone()),
+        sql_text(cmd),
+        sql_bool(allowed),
+        sql_text(rb_status.clone()),
+        sql_text(sanitize_text(rb_out, 512u64)),
+        sql_int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_rollbacks (id, probe_id, incident_id, project_id, command, allowed, status, output_text, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        ins.view_of(),
+    )?
+    let upd: Vec<bsqlite.OwnedVal> = [sql_text(rb_status.clone()), sql_text(incident_id)]
+    let _ = db.exec_params("UPDATE fw_health_incidents SET rollback_status = ?1 WHERE id = ?2", upd.view_of())?
+    rb_status
+}
+
+pub fn run_health_probe(
+    mut db: bsqlite.Database,
+    probe_id: str,
+    now: i64,
+) -> ProbeCheckResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } fails { bsqlite.Error, HealthError } {
+    let .Some(probe) = get_probe_by_id(mut db, probe_id)? else {
+        fail HealthError { message: "health probe not found" }
+    }
+    let (target_ok, latency_ms, raw_detail) = execute_probe_target(probe.kind, probe.target)
+    let detail = sanitize_text(raw_detail, 256u64)
+    let slo_breached = !target_ok || latency_ms > probe.slo_latency_ms
+    if !slo_breached {
+        let upd: Vec<bsqlite.OwnedVal> = [sql_int(latency_ms), sql_int(now), sql_text(probe.id.clone())]
+        let _ = db.exec_params(
+            "UPDATE fw_health_probes SET consecutive_fails = 0, last_status = 'healthy', last_latency_ms = ?1, last_checked_ms = ?2 WHERE id = ?3",
+            upd.view_of(),
+        )?
+        let res_params: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_text(probe.id.clone())]
+        let _ = db.exec_params(
+            "UPDATE fw_health_incidents SET status = 'resolved', resolved_ms = ?1 WHERE probe_id = ?2 AND status = 'open'",
+            res_params.view_of(),
+        )?
+        return ProbeCheckResult {
+            probe_id: probe.id,
+            healthy: true,
+            slo_breached: false,
+            status: "healthy",
+            latency_ms: latency_ms,
+            consecutive_fails: 0i64,
+            detail: detail,
+            incident_id: "",
+            rollback_status: "none",
+        }
+    }
+    let new_fails = probe.consecutive_fails + 1i64
+    let triggered = new_fails >= probe.fail_threshold
+    let new_status = if triggered { "unhealthy" } else { "degraded" }
+    let upd: Vec<bsqlite.OwnedVal> = [sql_int(new_fails), sql_text(new_status.clone()), sql_int(latency_ms), sql_int(now), sql_text(probe.id.clone())]
+    let _ = db.exec_params(
+        "UPDATE fw_health_probes SET consecutive_fails = ?1, last_status = ?2, last_latency_ms = ?3, last_checked_ms = ?4 WHERE id = ?5",
+        upd.view_of(),
+    )?
+    if !triggered {
+        return ProbeCheckResult {
+            probe_id: probe.id,
+            healthy: false,
+            slo_breached: true,
+            status: new_status,
+            latency_ms: latency_ms,
+            consecutive_fails: new_fails,
+            detail: detail,
+            incident_id: "",
+            rollback_status: "none",
+        }
+    }
+    let severity = if !target_ok { "critical" } else { "degraded" }
+    let msg = if !target_ok {
+        sanitize_text("probe failed: ${detail}", 256u64)
+    } else {
+        sanitize_text("SLO latency breach: ${latency_ms}ms > ${probe.slo_latency_ms}ms (${detail})", 256u64)
+    }
+    let inc_id = upsert_open_incident(mut db, probe.clone(), severity, msg, now)?
+    let rb_status = maybe_run_rollback(mut db, probe.clone(), inc_id.clone(), now)?
+    ProbeCheckResult {
+        probe_id: probe.id,
+        healthy: false,
+        slo_breached: true,
+        status: new_status,
+        latency_ms: latency_ms,
+        consecutive_fails: new_fails,
+        detail: detail,
+        incident_id: inc_id,
+        rollback_status: rb_status,
+    }
+}
+
+pub fn list_rollbacks(mut db: bsqlite.Database, project_id: str) -> Vec<RollbackRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if project_id.trim().is_empty() {
+        db.query(
+            "SELECT id, probe_id, incident_id, project_id, command, allowed, status, output_text, ts_ms FROM fw_rollbacks ORDER BY ts_ms DESC, id ASC",
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim())]
+        db.query_params(
+            "SELECT id, probe_id, incident_id, project_id, command, allowed, status, output_text, ts_ms FROM fw_rollbacks WHERE project_id = ?1 ORDER BY ts_ms DESC, id ASC",
+            params.view_of(),
+        )?
+    }
+    let out: Vec<RollbackRecord> = []
+    for row in rs.rows {
+        out.push(rollback_from_row(row))
+    }
+    out
+}
+
+pub fn resolve_incident(
+    mut db: bsqlite.Database,
+    incident_id: str,
+    now: i64,
+) -> HealthIncidentRecord needs { std.sys.Fs } fails { bsqlite.Error, HealthError } {
+    let upd: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_text(incident_id.clone())]
+    let _ = db.exec_params("UPDATE fw_health_incidents SET status = 'resolved', resolved_ms = ?1 WHERE id = ?2", upd.view_of())?
+    let q: Vec<bsqlite.OwnedVal> = [sql_text(incident_id)]
+    let rs = db.query_params(
+        "SELECT id, probe_id, project_id, severity, status, message, rollback_status, created_ms, resolved_ms FROM fw_health_incidents WHERE id = ?1 LIMIT 1",
+        q.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        fail HealthError { message: "incident not found" }
+    }
+    incident_from_row(rs.rows[0u64])
+}

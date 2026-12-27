@@ -1,0 +1,163 @@
+namespace freewill
+
+test "health: probe registration, validation, listing, and mock target execution" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let bad_proj = try { let _ = register_health_probe(mut db, "INVALID!", "api", "http", "mock://ok", 500i64, 2i64, false, "")?; false } catch { HealthError { .. } => true, _ => false }
+        assert bad_proj
+
+        let bad_kind = try { let _ = register_health_probe(mut db, "eddy", "api", "ftp", "mock://ok", 500i64, 2i64, false, "")?; false } catch { HealthError { .. } => true, _ => false }
+        assert bad_kind
+
+        let p1 = register_health_probe(mut db, "eddy", "api-ping", "http", "mock://ok", 500i64, 2i64, false, "")?
+        let p2 = register_health_probe(mut db, "stucky", "worker-proc", "process", "echo healthy", 1000i64, 2i64, false, "")?
+        assert p1.id.starts_with("prb_")
+        assert p2.kind == "process"
+
+        let eddy_probes = list_health_probes(mut db, "eddy")?
+        let all_probes = list_health_probes(mut db, "")?
+        assert eddy_probes.len() == 1u64
+        assert all_probes.len() == 2u64
+
+        let (ok_m, lat_m, _) = execute_probe_target("http", "mock://ok")
+        assert ok_m && lat_m == 12i64
+        let (ok_f, _, _) = execute_probe_target("http", "mock://fail")
+        assert !ok_f
+        let (ok_s, lat_s, _) = execute_probe_target("http", "mock://slow:750")
+        assert ok_s && lat_s == 750i64
+        let (ok_p, _, det_p) = execute_probe_target("process", "echo healthy")
+        assert ok_p && det_p.contains("healthy")
+        let (ok_bad_http, _, det_bad) = execute_probe_target("http", "https://example.com/health")
+        assert !ok_bad_http && det_bad.contains("unsupported")
+        let (ok_conn, _, _) = execute_probe_target("http", "http://127.0.0.1:1/health")
+        assert !ok_conn
+
+        let missing_inc = try { let _ = resolve_incident(mut db, "inc_missing", 1000i64)?; false } catch { HealthError { .. } => true, _ => false }
+        assert missing_inc
+
+        let r1 = run_health_probe(mut db, p1.id, 1000i64)?
+        assert r1.healthy && !r1.slo_breached && r1.status == "healthy"
+    }
+}
+
+test "health: SLO latency hysteresis, incident open, manual resolve, and healthy auto-resolve" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let p = register_health_probe(mut db, "eddy", "slow-api", "http", "mock://slow:900", 500i64, 2i64, false, "")?
+
+        // First breach: hysteresis increments consecutive_fails=1, no incident yet.
+        let r1 = run_health_probe(mut db, p.id, 1000i64)?
+        assert !r1.healthy
+        assert r1.slo_breached
+        assert r1.consecutive_fails == 1i64
+        assert r1.incident_id.is_empty()
+        let open1 = list_health_incidents(mut db, "eddy", true)?
+        assert open1.is_empty()
+
+        // Second consecutive breach reaches threshold=2 -> opens degraded incident.
+        let r2 = run_health_probe(mut db, p.id, 2000i64)?
+        assert !r2.healthy
+        assert r2.consecutive_fails == 2i64
+        assert r2.status == "unhealthy"
+        assert !r2.incident_id.is_empty()
+        let open2 = list_health_incidents(mut db, "eddy", true)?
+        assert open2.len() == 1u64
+        assert open2[0u64].severity == "degraded"
+        assert open2[0u64].status == "open"
+
+        // Manual resolve closes incident.
+        let resolved = resolve_incident(mut db, r2.incident_id, 3000i64)?
+        assert resolved.status == "resolved"
+        assert resolved.resolved_ms == 3000i64
+        assert list_health_incidents(mut db, "eddy", true)?.is_empty()
+
+        // Re-open incident via another breach, then heal probe target to verify auto-resolve.
+        let r3 = run_health_probe(mut db, p.id, 4000i64)?
+        assert !r3.incident_id.is_empty()
+        assert list_health_incidents(mut db, "eddy", true)?.len() == 1u64
+
+        let upd: Vec<bsqlite.OwnedVal> = [sql_text("mock://ok"), sql_text(p.id.clone())]
+        let _ = db.exec_params("UPDATE fw_health_probes SET target = ?1 WHERE id = ?2", upd.view_of())?
+        let r4 = run_health_probe(mut db, p.id, 5000i64)?
+        assert r4.healthy
+        assert r4.consecutive_fails == 0i64
+        assert list_health_incidents(mut db, "eddy", true)?.is_empty()
+        let all_inc = list_health_incidents(mut db, "eddy", false)?
+        assert all_inc.len() == 2u64
+    }
+}
+
+test "health: non-money probe triggers safe auto-rollback" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let p = register_health_probe(mut db, "scaly", "cache-worker", "http", "mock://fail", 500i64, 1i64, false, "rollback:mock-ok")?
+        let res = run_health_probe(mut db, p.id, 1000i64)?
+        assert !res.healthy
+        assert res.status == "unhealthy"
+        assert res.rollback_status == "executed"
+        assert !res.incident_id.is_empty()
+
+        let incs = list_health_incidents(mut db, "scaly", true)?
+        assert incs.len() == 1u64
+        assert incs[0u64].severity == "critical"
+        assert incs[0u64].rollback_status == "executed"
+
+        let rbs = list_rollbacks(mut db, "scaly")?
+        assert rbs.len() == 1u64
+        assert rbs[0u64].allowed
+        assert rbs[0u64].status == "executed"
+
+        // Safe non-money local command containing "reload" (not standalone "ad") is allowed.
+        let p2 = register_health_probe(mut db, "scaly", "reload-svc", "http", "mock://fail", 500i64, 1i64, false, "echo reload-ok")?
+        let res2 = run_health_probe(mut db, p2.id, 2000i64)?
+        assert res2.rollback_status == "executed"
+    }
+}
+
+test "health: security negative test - Four-Stops blocks money_gated and money-keyword rollbacks" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        // 1. Probe flagged money_gated=true with benign-looking rollback command -> BLOCKED.
+        let p_money = register_health_probe(mut db, "yaptocash", "checkout-api", "http", "mock://fail", 500i64, 1i64, true, "rollback:mock-ok")?
+        let r_money = run_health_probe(mut db, p_money.id, 1000i64)?
+        assert r_money.rollback_status == "blocked_four_stops"
+
+        // 2. Non-money probe whose rollback command mentions payment/refund/price/ad/payout/billing -> BLOCKED.
+        let cmds: Vec<str> = [
+            "rollback:reset-payment-gateway",
+            "rollback:issue-refund",
+            "rollback:revert-price-tier",
+            "rollback:pause-ad-campaign",
+            "rollback:retry-payout",
+            "rollback:billing-sync",
+        ]
+        let idx: u64 = 0u64
+        while idx < cmds.len() {
+            let p = register_health_probe(mut db, "yaptocash", "guard-${idx}", "http", "mock://fail", 500i64, 1i64, false, cmds[idx].clone())?
+            let res = run_health_probe(mut db, p.id, 2000i64 + idx.to_i64())?
+            assert res.rollback_status == "blocked_four_stops"
+            idx += 1u64
+        }
+
+        let rbs = list_rollbacks(mut db, "yaptocash")?
+        assert rbs.len() == 7u64
+        for rb in rbs {
+            assert !rb.allowed
+            assert rb.status == "blocked_four_stops"
+        }
+
+        let incs = list_health_incidents(mut db, "yaptocash", true)?
+        assert incs.len() == 7u64
+        for inc in incs {
+            assert inc.rollback_status == "blocked_four_stops"
+        }
+    }
+}

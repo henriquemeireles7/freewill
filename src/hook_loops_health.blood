@@ -1,10 +1,220 @@
 namespace freewill
 
+// ---------------------------------------------------------------------------
+// CLI Hook Dispatch for Subsystem 1 (Loops) & Subsystem 6 (Health Watch)
+// ---------------------------------------------------------------------------
+
+priv fn arg_or(args: [str], idx: u64, fallback: str) -> str {
+    if idx < args.len() { args[idx].clone() } else { fallback.clone() }
+}
+
+priv fn arg_i64(args: [str], idx: u64, fallback: i64) -> i64 {
+    if idx >= args.len() { return fallback }
+    try { std.num.parse_i64(args[idx])? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+priv fn arg_bool(args: [str], idx: u64) -> bool {
+    if idx >= args.len() { return false }
+    let v = ascii_lower(args[idx].trim())
+    v == "1" || v == "true" || v == "yes"
+}
+
+priv fn err_json(msg: str) -> str {
+    std.json.encode(ErrorPayload { ok: false, error: msg.clone() })
+}
+
+priv fn dispatch_loops_a(
+    mut db: bsqlite.Database,
+    cmd: str,
+    args: [str],
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if cmd == "kill-switch-set" {
+        let out = try {
+            std.json.encode(set_kill_switch(mut db, arg_or(args, 0u64, "global"), arg_bool(args, 1u64), arg_or(args, 2u64, ""), now_ms())?)
+        } catch {
+            LoopError { message } => err_json(message)
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "kill-switch-get" {
+        let scope = arg_or(args, 0u64, "global")
+        let out = try {
+            let st = get_kill_switch(mut db, scope.clone())?
+            let active = is_kill_switch_active(mut db, scope)?
+            std.json.encode(KillSwitchState { scope: st.scope, active: active, reason: st.reason, updated_ms: st.updated_ms })
+        } catch {
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "workflow-register" {
+        let out = try {
+            let wf = register_workflow(
+                mut db,
+                arg_or(args, 0u64, "freewill"),
+                arg_or(args, 1u64, "default"),
+                arg_or(args, 2u64, "cron"),
+                arg_i64(args, 3u64, 60000i64),
+                arg_or(args, 4u64, ""),
+                arg_or(args, 5u64, "noop"),
+                arg_i64(args, 6u64, 3i64),
+                arg_bool(args, 7u64),
+            )?
+            std.json.encode(wf)
+        } catch {
+            LoopError { message } => err_json(message)
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "workflow-list" {
+        let out = try {
+            std.json.encode(list_workflows(mut db, arg_or(args, 0u64, ""))?)
+        } catch {
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "workflow-pause" {
+        let out = try {
+            std.json.encode(set_workflow_paused(mut db, arg_or(args, 0u64, ""), arg_bool(args, 1u64))?)
+        } catch {
+            LoopError { message } => err_json(message)
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn dispatch_loops_b(
+    mut db: bsqlite.Database,
+    cmd: str,
+    args: [str],
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if cmd == "workflow-trigger" {
+        let out = try {
+            std.json.encode(trigger_workflow(mut db, arg_or(args, 0u64, ""), arg_or(args, 1u64, ""), arg_or(args, 2u64, "{}"), now_ms())?)
+        } catch {
+            LoopError { message } => err_json(message)
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "webhook-trigger" {
+        let out = try {
+            std.json.encode(trigger_webhook(mut db, arg_or(args, 0u64, ""), arg_or(args, 1u64, ""), arg_or(args, 2u64, "{}"), now_ms())?)
+        } catch {
+            LoopError { message } => err_json(message)
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "tick" {
+        let out = try {
+            std.json.encode(tick_due_workflows(mut db, now_ms())?)
+        } catch {
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "dlq-list" {
+        let out = try {
+            std.json.encode(list_dead_letters(mut db, arg_or(args, 0u64, ""))?)
+        } catch {
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "dlq-replay" {
+        let out = try {
+            std.json.encode(replay_dead_letter(mut db, arg_or(args, 0u64, ""), now_ms())?)
+        } catch {
+            LoopError { message } => err_json(message)
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "workflow-runs" {
+        let out = try {
+            std.json.encode(list_workflow_runs(mut db, arg_or(args, 0u64, ""), arg_i64(args, 1u64, 50i64))?)
+        } catch {
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn dispatch_health(
+    mut db: bsqlite.Database,
+    cmd: str,
+    args: [str],
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
+    if cmd == "probe-register" {
+        let out = try {
+            let p = register_health_probe(
+                mut db,
+                arg_or(args, 0u64, "freewill"),
+                arg_or(args, 1u64, "probe"),
+                arg_or(args, 2u64, "http"),
+                arg_or(args, 3u64, "mock://ok"),
+                arg_i64(args, 4u64, 500i64),
+                arg_i64(args, 5u64, 2i64),
+                arg_bool(args, 6u64),
+                arg_or(args, 7u64, ""),
+            )?
+            std.json.encode(p)
+        } catch {
+            HealthError { message } => err_json(message)
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "probe-list" {
+        let out = try { std.json.encode(list_health_probes(mut db, arg_or(args, 0u64, ""))?) } catch { e => err_json("${e}") }
+        return .Some(out)
+    }
+    if cmd == "probe-run" {
+        let out = try {
+            std.json.encode(run_health_probe(mut db, arg_or(args, 0u64, ""), now_ms())?)
+        } catch {
+            HealthError { message } => err_json(message)
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "incident-list" {
+        let out = try { std.json.encode(list_health_incidents(mut db, arg_or(args, 0u64, ""), arg_bool(args, 1u64))?) } catch { e => err_json("${e}") }
+        return .Some(out)
+    }
+    if cmd == "incident-resolve" {
+        let out = try {
+            std.json.encode(resolve_incident(mut db, arg_or(args, 0u64, ""), now_ms())?)
+        } catch {
+            HealthError { message } => err_json(message)
+            e => err_json("${e}")
+        }
+        return .Some(out)
+    }
+    if cmd == "rollback-list" {
+        let out = try { std.json.encode(list_rollbacks(mut db, arg_or(args, 0u64, ""))?) } catch { e => err_json("${e}") }
+        return .Some(out)
+    }
+    .None
+}
+
 pub fn dispatch_loops_health(
     mut db: bsqlite.Database,
     cmd: str,
     args: [str],
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
-    let _ = (db.changes(), cmd.len(), args.len())
-    .None
+    if dispatch_loops_a(mut db, cmd, args) is .Some(res) {
+        return .Some(res)
+    }
+    if dispatch_loops_b(mut db, cmd, args) is .Some(res) {
+        return .Some(res)
+    }
+    dispatch_health(mut db, cmd, args)
 }
