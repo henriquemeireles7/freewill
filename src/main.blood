@@ -8,10 +8,22 @@ pub fn doctor_json() -> str {
     "{\"ok\":true,\"name\":\"freewill\",\"version\":\"0.1.0\",\"four_stops_locked\":true}"
 }
 
+pub fn probe_sqlite_memory() -> bool needs { std.sys.Fs } {
+    let opened = try bsqlite.Database.open_rw(":memory:")
+    match opened {
+        .Ok(db) => {
+            bsqlite.Database.close(move db)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let out = if args.len() > 1 && args[1] == "doctor" {
+        let is_doctor = args.len() > 0 && args[0] == "doctor"
+        let out = if is_doctor {
             "${doctor_json()}\n"
         } else {
             "${version_str()}\n"
@@ -29,4 +41,10 @@ test "doctor json asserts four stops locked" {
     let d = doctor_json()
     assert d.contains("\"ok\":true")
     assert d.contains("\"four_stops_locked\":true")
+}
+
+test "bsqlite in-memory probe succeeds" {
+    provide { std.sys.Host } {
+        assert probe_sqlite_memory()
+    }
 }
