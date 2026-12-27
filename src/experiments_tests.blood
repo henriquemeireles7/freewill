@@ -1,0 +1,95 @@
+namespace freewill
+
+test "experiments deterministic bucketing and feature flags" {
+    let b1 = bucket_unit("eddy", "exp-paywall", "pricing", "user-42", 50i64, 50i64, "v1")?
+    let b2 = bucket_unit("eddy", "exp-paywall", "pricing", "user-42", 50i64, 50i64, "v1")?
+    assert b1 == b2
+    assert b1.arm == "control" || b1.arm == "treatment"
+    let b_other = bucket_unit("stucky", "exp-paywall", "pricing", "user-42", 50i64, 50i64, "v1")?
+    assert b_other.roll != b1.roll
+    let f_on = eval_feature_flag("eddy", "new-editor", "user-42", true, 10000i64, "v1")?
+    assert f_on.enabled
+    assert f_on.bucket_bps >= 0i64 && f_on.bucket_bps < 10000i64
+    let f_off = eval_feature_flag("eddy", "new-editor", "user-42", false, 10000i64, "v1")?
+    assert !f_off.enabled
+    let f_zero = eval_feature_flag("eddy", "new-editor", "user-42", true, 0i64, "v1")?
+    assert !f_zero.enabled
+}
+
+test "experiments explicit-assignment SRM detection never fabricates counts" {
+    let zero = evaluate_srm(0i64, 0i64, 50i64, 50i64)
+    assert zero.status == "zero_traffic"
+    let missing = evaluate_srm(500i64, 500i64, 0i64, 50i64)
+    assert missing.status == "missing_expected_split"
+    let ok = evaluate_srm(505i64, 495i64, 50i64, 50i64)
+    assert ok.status == "ok"
+    assert ok.p_value > 0.05
+    let bad = evaluate_srm(700i64, 300i64, 50i64, 50i64)
+    assert bad.status == "mismatch"
+    assert bad.p_value < 0.001
+}
+
+test "experiments sequential stopping winner waiting srm and guardrail halts" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_700_000_000_000i64
+        let exp = create_experiment(mut db, "eddy", "Hero CTA", "landing", "signup", 0.05, 100i64, 2000i64, 50i64, 50i64, now)?
+        let _ = record_experiment_obs(mut db, exp.id, "eddy", "control", 1000i64, 1000i64, 100i64, 0i64, now)?
+        let _ = record_experiment_obs(mut db, exp.id, "eddy", "treatment", 1000i64, 1000i64, 175i64, 0i64, now)?
+        let guard = evaluate_experiment(mut db, exp.id, 10i64, true)?
+        assert guard.status == "halted_guardrail"
+        let early = evaluate_experiment(mut db, exp.id, 3i64, false)?
+        assert early.status == "inconclusive"
+        let win = evaluate_experiment(mut db, exp.id, 10i64, false)?
+        assert win.status == "winner"
+        assert win.winner == "treatment"
+        assert win.posterior_win_prob > 0.99
+        let listed = list_experiments(mut db, "eddy")?
+        assert listed.len() == 1u64
+        assert listed[0u64].status == "winner"
+        assert listed[0u64].winner == "treatment"
+
+        let srm_exp = create_experiment(mut db, "eddy", "Skewed Split", "paywall", "paid", 0.05, 100i64, 2000i64, 50i64, 50i64, now)?
+        let _ = record_experiment_obs(mut db, srm_exp.id, "eddy", "control", 800i64, 800i64, 80i64, 0i64, now)?
+        let _ = record_experiment_obs(mut db, srm_exp.id, "eddy", "treatment", 200i64, 200i64, 40i64, 0i64, now)?
+        let srm_v = evaluate_experiment(mut db, srm_exp.id, 10i64, false)?
+        assert srm_v.status == "halted_srm"
+    }
+}
+
+test "bayesian axiom engine priors decay promotion disproof and ranking" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let t0 = 1_700_000_000_000i64
+        let ax1 = create_axiom(mut db, "scaly", "funnel", "Social proof above fold lifts conversion", 500.0, 3i64, 100_000i64, t0)?
+        let _r0 = record_axiom_evidence(mut db, ax1.id, "ev-ext-1", "E1", "", "industry meta-study", t0)?
+        let r1 = record_axiom_evidence(mut db, ax1.id, "ev-ext-2", "E1", "", "second meta-study", t0)?
+        assert f64_abs(r1.external_prior - MAX_EXTERNAL_PRIOR) < 1.0e-6
+        let r_idem = record_axiom_evidence(mut db, ax1.id, "ev-ext-2", "E1", "", "duplicate", t0)?
+        assert f64_abs(r_idem.confidence - r1.confidence) < 1.0e-6
+        let r2 = record_axiom_evidence(mut db, ax1.id, "ev-int-1", "I1", "eddy", "won +18%", t0)?
+        assert r2.status == "proven_1app"
+        assert r2.proven_apps == 1i64
+        let r3 = record_axiom_evidence(mut db, ax1.id, "ev-int-2", "I1", "stucky", "won +14%", t0)?
+        assert r3.status == "playbook_2apps"
+        assert r3.proven_apps == 2i64
+        assert r3.confidence >= PLAYBOOK_CONFIDENCE_FLOOR
+
+        let ax2 = create_axiom(mut db, "scaly", "funnel", "Fake countdown timer lifts sales", 200.0, 1i64, 150_000i64, t0)?
+        let _d1 = record_axiom_evidence(mut db, ax2.id, "ev-dis-1", "E3", "", "blog post", t0)?
+        let d2 = record_axiom_evidence(mut db, ax2.id, "ev-dis-2", "DISPROOF", "eddy", "hurt trust", t0)?
+        assert d2.status == "disproven"
+
+        let ranked = rank_axioms(mut db, "scaly", "funnel", true, t0)?
+        assert ranked.len() == 1u64
+        assert ranked[0u64].id == ax1.id
+
+        let later = t0 + 180i64 * 86_400_000i64
+        let decayed = rank_axioms(mut db, "scaly", "funnel", false, later)?
+        assert decayed.len() == 2u64
+        assert decayed[0u64].decay_factor < 0.75
+        assert decayed[0u64].status == "decaying"
+    }
+}

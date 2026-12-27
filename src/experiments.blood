@@ -1,0 +1,566 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Subsystem 4: Sequential A/B Experiments (Statsig) + Bayesian Axiom Engine
+// ---------------------------------------------------------------------------
+
+pub const MAX_EXTERNAL_PRIOR: f64 = 0.55
+pub const PLAYBOOK_CONFIDENCE_FLOOR: f64 = 0.85
+
+const AXIOM_MONTH_MS: f64 = 2_592_000_000.0
+const AXIOM_MONTHLY_DECAY: f64 = 0.05
+const SRM_P_THRESHOLD: f64 = 0.001
+
+@derive(Eq, Show)
+pub struct ExperimentError {
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExperimentRecord {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub surface: str
+    pub metric: str = "conversion"
+    pub alpha: f64 = 0.05
+    pub min_per_arm: i64 = 100i64
+    pub max_visitors: i64 = 5000i64
+    pub control_weight: i64 = 50i64
+    pub treatment_weight: i64 = 50i64
+    pub status: str = "running"
+    pub winner: str = ""
+    pub created_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BucketResult {
+    pub project_id: str
+    pub experiment_id: str
+    pub surface: str
+    pub unit_id: str
+    pub arm: str
+    pub roll: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FeatureFlagEval {
+    pub project_id: str
+    pub flag_key: str
+    pub unit_id: str
+    pub enabled: bool
+    pub bucket_bps: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SrmCheckResult {
+    pub status: str
+    pub control_assigned: i64
+    pub treatment_assigned: i64
+    pub expected_control_ratio: f64
+    pub chi2: f64
+    pub p_value: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SequentialVerdict {
+    pub experiment_id: str
+    pub status: str
+    pub winner: str = ""
+    pub control_visitors: i64 = 0i64
+    pub control_conversions: i64 = 0i64
+    pub treatment_visitors: i64 = 0i64
+    pub treatment_conversions: i64 = 0i64
+    pub control_rate: f64 = 0.0
+    pub treatment_rate: f64 = 0.0
+    pub lift_rel: f64 = 0.0
+    pub z_score: f64 = 0.0
+    pub obf_bound: f64 = 0.0
+    pub posterior_win_prob: f64 = 0.5
+    pub srm_status: str = "ok"
+    pub srm_p_value: f64 = 1.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AxiomRecord {
+    pub id: str
+    pub project_id: str
+    pub domain: str
+    pub statement: str
+    pub expected_lift_usd: f64 = 100.0
+    pub apps_applicable: i64 = 1i64
+    pub test_token_cost: i64 = 150_000i64
+    pub status: str = "candidate"
+    pub last_tested_ms: i64 = 0i64
+    pub external_prior: f64 = 0.0
+    pub internal_delta: f64 = 0.0
+    pub decay_factor: f64 = 1.0
+    pub confidence: f64 = 0.0
+    pub proven_apps: i64 = 0i64
+    pub rank_score: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AxiomEvidenceRecord {
+    pub id: str
+    pub axiom_id: str
+    pub tier: str
+    pub app_id: str = ""
+    pub note: str = ""
+    pub ts_ms: i64 = 0i64
+}
+
+priv struct ArmTotals {
+    pub assigned: i64 = 0i64
+    pub visitors: i64 = 0i64
+    pub conversions: i64 = 0i64
+}
+
+priv struct EvidenceSummary {
+    pub external_prior: f64 = 0.0
+    pub internal_pos: f64 = 0.0
+    pub disproof_penalty: f64 = 0.0
+    pub internal_delta: f64 = 0.0
+    pub proven_apps: i64 = 0i64
+    pub disproofs: i64 = 0i64
+}
+
+priv fn validate_exp_project(project_id: str) fails { ExperimentError } {
+    if !is_valid_project_id(project_id) { fail ExperimentError { message: "invalid project_id" } }
+}
+
+priv fn probit_tail(p: f64) -> f64 {
+    let q = f64_sqrt(-2.0 * std.f64.ln(p))
+    let num = (((((-7.784894002430293e-03 * q - 3.223964580411365e-01) * q - 2.400758277161838) * q - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783)
+    let den = ((((7.784695709041462e-03 * q + 3.224671290700398e-01) * q + 2.445134137142996) * q + 3.754408661907416) * q + 1.0)
+    num / den
+}
+
+/// Acklam rational approximation of inverse standard normal CDF (error < 1.15e-9).
+priv fn probit_approx(p_in: f64) -> f64 {
+    let p = std.f64.clamp(p_in, 1.0e-12, 1.0 - 1.0e-12)
+    if p < 0.02425 { return probit_tail(p) }
+    if p > 0.97575 { return 0.0 - probit_tail(1.0 - p) }
+    let q = p - 0.5
+    let r = q * q
+    let num = (((((-3.969683028665376e+01 * r + 2.209460984245205e+02) * r - 2.759285104469687e+02) * r + 1.383577518672690e+02) * r - 3.066479806614716e+01) * r + 2.506628277459239) * q
+    let den = (((((-5.447609879822406e+01 * r + 1.615858368580409e+02) * r - 1.556989798598866e+02) * r + 6.680131188771972e+01) * r - 1.328068155288572e+01) * r + 1.0)
+    num / den
+}
+
+pub fn bucket_unit(
+    project_id: str, experiment_id: str, surface: str, unit_id: str,
+    control_weight: i64, treatment_weight: i64, salt: str,
+) -> BucketResult fails { ExperimentError } {
+    validate_exp_project(project_id)?
+    if experiment_id.trim().is_empty() || unit_id.trim().is_empty() {
+        fail ExperimentError { message: "experiment_id and unit_id are required" }
+    }
+    if control_weight <= 0i64 || treatment_weight <= 0i64 {
+        fail ExperimentError { message: "control and treatment weights must be positive" }
+    }
+    let roll = sha256_roll_52("${project_id}|${experiment_id}|${surface}|${salt}|${unit_id}")
+    let cutoff = control_weight.to_f64() / (control_weight + treatment_weight).to_f64()
+    BucketResult {
+        project_id: project_id.clone(), experiment_id: experiment_id.clone(),
+        surface: surface.clone(), unit_id: unit_id.clone(),
+        arm: if roll < cutoff { "control" } else { "treatment" }, roll: round4(roll),
+    }
+}
+
+pub fn eval_feature_flag(
+    project_id: str, flag_key: str, unit_id: str, enabled: bool, rollout_bps: i64, salt: str,
+) -> FeatureFlagEval fails { ExperimentError } {
+    validate_exp_project(project_id)?
+    if flag_key.trim().is_empty() || unit_id.trim().is_empty() {
+        fail ExperimentError { message: "flag_key and unit_id are required" }
+    }
+    let roll = sha256_roll_52("${project_id}|flag|${flag_key}|${salt}|${unit_id}")
+    let raw_bps = (roll * 10000.0).to_i64()
+    let bps = if raw_bps < 0i64 { 0i64 } else if raw_bps > 9999i64 { 9999i64 } else { raw_bps }
+    let target = if rollout_bps < 0i64 { 0i64 } else if rollout_bps > 10000i64 { 10000i64 } else { rollout_bps }
+    FeatureFlagEval {
+        project_id: project_id.clone(), flag_key: flag_key.clone(),
+        unit_id: unit_id.clone(), enabled: enabled && bps < target, bucket_bps: bps,
+    }
+}
+
+pub fn evaluate_srm(
+    control_assigned: i64, treatment_assigned: i64, expected_control_w: i64, expected_treatment_w: i64,
+) -> SrmCheckResult {
+    if expected_control_w <= 0i64 || expected_treatment_w <= 0i64 {
+        return SrmCheckResult {
+            status: "missing_expected_split", control_assigned: control_assigned,
+            treatment_assigned: treatment_assigned, expected_control_ratio: 0.0, chi2: 0.0, p_value: 1.0,
+        }
+    }
+    let ratio = expected_control_w.to_f64() / (expected_control_w + expected_treatment_w).to_f64()
+    if control_assigned <= 0i64 && treatment_assigned <= 0i64 {
+        return SrmCheckResult {
+            status: "zero_traffic", control_assigned: control_assigned,
+            treatment_assigned: treatment_assigned, expected_control_ratio: round4(ratio), chi2: 0.0, p_value: 1.0,
+        }
+    }
+    let n = (control_assigned + treatment_assigned).to_f64()
+    let e1 = n * ratio
+    let e2 = n * (1.0 - ratio)
+    let d1 = control_assigned.to_f64() - e1
+    let d2 = treatment_assigned.to_f64() - e2
+    let chi2 = (d1 * d1) / e1 + (d2 * d2) / e2
+    let p_val = std.f64.erfc(f64_sqrt(chi2 / 2.0))
+    SrmCheckResult {
+        status: if p_val < SRM_P_THRESHOLD { "mismatch" } else { "ok" },
+        control_assigned: control_assigned, treatment_assigned: treatment_assigned,
+        expected_control_ratio: round4(ratio), chi2: round4(chi2), p_value: round4(p_val),
+    }
+}
+
+pub fn create_experiment(
+    mut db: bsqlite.Database, project_id: str, name: str, surface: str, metric: str,
+    alpha: f64, min_per_arm: i64, max_visitors: i64, control_weight: i64, treatment_weight: i64, now: i64,
+) -> ExperimentRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, ExperimentError } {
+    validate_exp_project(project_id)?
+    let clean_name = sanitize_text(name, 160u64)
+    let clean_surface = sanitize_text(surface, 128u64)
+    let clean_metric = if metric.trim().is_empty() { "conversion" } else { sanitize_text(metric, 64u64) }
+    if clean_name.is_empty() || clean_surface.is_empty() {
+        fail ExperimentError { message: "experiment name and surface are required" }
+    }
+    if control_weight <= 0i64 || treatment_weight <= 0i64 {
+        fail ExperimentError { message: "experiment weights must be positive" }
+    }
+    let safe_alpha = if std.f64.is_finite(alpha) && alpha > 0.0001 && alpha < 0.5 { alpha } else { 0.05 }
+    let safe_min = if min_per_arm > 0i64 { min_per_arm } else { 100i64 }
+    let safe_max = if max_visitors > safe_min * 2i64 { max_visitors } else { safe_min * 10i64 }
+    let id = make_id("exp")
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(project_id.clone()), sql_text(clean_name.clone()),
+        sql_text(clean_surface.clone()), sql_text(clean_metric.clone()), sql_real(safe_alpha),
+        sql_int(safe_min), sql_int(safe_max), sql_int(control_weight), sql_int(treatment_weight),
+        sql_text("running"), sql_text(""), sql_int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_experiments (id, project_id, name, surface, metric, alpha, min_per_arm, max_visitors, control_weight, treatment_weight, status, winner, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params.view_of(),
+    )?
+    ExperimentRecord {
+        id: id, project_id: project_id.clone(), name: clean_name, surface: clean_surface,
+        metric: clean_metric, alpha: safe_alpha, min_per_arm: safe_min, max_visitors: safe_max,
+        control_weight: control_weight, treatment_weight: treatment_weight, status: "running", winner: "", created_ms: now,
+    }
+}
+
+priv fn row_to_experiment(row: bsqlite.OutRow) -> ExperimentRecord {
+    ExperimentRecord {
+        id: row_str(row, 0u64), project_id: row_str(row, 1u64), name: row_str(row, 2u64),
+        surface: row_str(row, 3u64), metric: row_str(row, 4u64), alpha: row_f64(row, 5u64),
+        min_per_arm: row_i64(row, 6u64), max_visitors: row_i64(row, 7u64),
+        control_weight: row_i64(row, 8u64), treatment_weight: row_i64(row, 9u64),
+        status: row_str(row, 10u64), winner: row_str(row, 11u64), created_ms: row_i64(row, 12u64),
+    }
+}
+
+pub fn list_experiments(
+    mut db: bsqlite.Database, project_id: str,
+) -> Vec<ExperimentRecord> needs { std.sys.Fs } fails { bsqlite.Error, ExperimentError } {
+    validate_exp_project(project_id)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone())]
+    let rs = db.query_params(
+        "SELECT id, project_id, name, surface, metric, alpha, min_per_arm, max_visitors, control_weight, treatment_weight, status, winner, created_ms FROM fw_experiments WHERE project_id = ?1 ORDER BY created_ms DESC",
+        p.view_of(),
+    )?
+    let out: Vec<ExperimentRecord> = []
+    for row in rs.rows { out.push(row_to_experiment(row)) }
+    out
+}
+
+pub fn record_experiment_obs(
+    mut db: bsqlite.Database, experiment_id: str, project_id: str, arm: str,
+    assigned: i64, visitors: i64, conversions: i64, revenue_cents: i64, now: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, ExperimentError } {
+    validate_exp_project(project_id)?
+    let clean_arm = ascii_lower(arm.trim())
+    if clean_arm != "control" && clean_arm != "treatment" {
+        fail ExperimentError { message: "arm must be control or treatment" }
+    }
+    if assigned < 0i64 || visitors < 0i64 || conversions < 0i64 || conversions > visitors {
+        fail ExperimentError { message: "invalid observation counts" }
+    }
+    let id = make_id("obs")
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(experiment_id.clone()), sql_text(project_id.clone()),
+        sql_text(clean_arm), sql_int(assigned), sql_int(visitors),
+        sql_int(conversions), sql_int(revenue_cents), sql_int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_exp_observations (id, experiment_id, project_id, arm, assigned, visitors, conversions, revenue_cents, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params.view_of(),
+    )?
+    id
+}
+
+priv fn load_arm_totals(mut db: bsqlite.Database, experiment_id: str, arm: str) -> ArmTotals needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(experiment_id.clone()), sql_text(arm.clone())]
+    let rs = db.query_params(
+        "SELECT COALESCE(SUM(assigned), 0), COALESCE(SUM(visitors), 0), COALESCE(SUM(conversions), 0) FROM fw_exp_observations WHERE experiment_id = ?1 AND arm = ?2",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { return ArmTotals {} }
+    let r = rs.rows[0u64]
+    ArmTotals { assigned: row_i64(r, 0u64), visitors: row_i64(r, 1u64), conversions: row_i64(r, 2u64) }
+}
+
+priv fn beta_win_prob(c_vis: i64, c_conv: i64, t_vis: i64, t_conv: i64) -> f64 {
+    let a1 = 1.0 + c_conv.to_f64()
+    let b1 = 1.0 + std.f64.max(0.0, (c_vis - c_conv).to_f64())
+    let a2 = 1.0 + t_conv.to_f64()
+    let b2 = 1.0 + std.f64.max(0.0, (t_vis - t_conv).to_f64())
+    let s1 = a1 + b1
+    let s2 = a2 + b2
+    let sd = f64_sqrt((a1 * b1) / (s1 * s1 * (s1 + 1.0)) + (a2 * b2) / (s2 * s2 * (s2 + 1.0)))
+    if sd <= 0.0 { return 0.5 }
+    round4(0.5 * std.f64.erfc(((a1 / s1) - (a2 / s2)) / (sd * f64_sqrt(2.0))))
+}
+
+priv fn two_prop_z(c_vis: i64, c_conv: i64, t_vis: i64, t_conv: i64) -> f64 {
+    if c_vis <= 0i64 || t_vis <= 0i64 { return 0.0 }
+    let n1 = c_vis.to_f64()
+    let n2 = t_vis.to_f64()
+    let pool = (c_conv + t_conv).to_f64() / (n1 + n2)
+    let se = f64_sqrt(pool * (1.0 - pool) * (1.0 / n1 + 1.0 / n2))
+    if se <= 0.0 { 0.0 } else { (t_conv.to_f64() / n2 - c_conv.to_f64() / n1) / se }
+}
+
+priv fn resolve_sequential_decision(
+    exp: ExperimentRecord, ctrl: ArmTotals, trt: ArmTotals,
+    srm_status: str, z: f64, bound: f64, elapsed_days: i64, guardrail_breached: bool,
+) -> (str, str) {
+    if guardrail_breached { return ("halted_guardrail", "") }
+    if srm_status == "mismatch" { return ("halted_srm", "") }
+    let total_vis = ctrl.visitors + trt.visitors
+    if ctrl.visitors < exp.min_per_arm || trt.visitors < exp.min_per_arm || elapsed_days < 7i64 {
+        return if total_vis >= exp.max_visitors { ("inconclusive", "") } else { ("waiting", "") }
+    }
+    if f64_abs(z) >= bound { return ("winner", if z > 0.0 { "treatment" } else { "control" }) }
+    if total_vis >= exp.max_visitors { return ("inconclusive", "") }
+    ("waiting", "")
+}
+
+pub fn evaluate_experiment(
+    mut db: bsqlite.Database, experiment_id: str, elapsed_days: i64, guardrail_breached: bool,
+) -> SequentialVerdict needs { std.sys.Fs } fails { bsqlite.Error, ExperimentError } {
+    let ep: Vec<bsqlite.OwnedVal> = [sql_text(experiment_id.clone())]
+    let rs = db.query_params(
+        "SELECT id, project_id, name, surface, metric, alpha, min_per_arm, max_visitors, control_weight, treatment_weight, status, winner, created_ms FROM fw_experiments WHERE id = ?1",
+        ep.view_of(),
+    )?
+    if rs.rows.is_empty() { fail ExperimentError { message: "experiment not found" } }
+    let exp = row_to_experiment(rs.rows[0u64])
+    let ctrl = load_arm_totals(mut db, experiment_id, "control")?
+    let trt = load_arm_totals(mut db, experiment_id, "treatment")?
+    let srm = evaluate_srm(ctrl.assigned, trt.assigned, exp.control_weight, exp.treatment_weight)
+    let c_rate = if ctrl.visitors > 0i64 { ctrl.conversions.to_f64() / ctrl.visitors.to_f64() } else { 0.0 }
+    let t_rate = if trt.visitors > 0i64 { trt.conversions.to_f64() / trt.visitors.to_f64() } else { 0.0 }
+    let lift_rel = if c_rate > 0.0 { (t_rate - c_rate) / c_rate } else { 0.0 }
+    let z = two_prop_z(ctrl.visitors, ctrl.conversions, trt.visitors, trt.conversions)
+    let done_clamped = std.f64.clamp((ctrl.visitors + trt.visitors).to_f64() / std.f64.max(1.0, exp.max_visitors.to_f64()), 0.05, 1.0)
+    let bound = probit_approx(1.0 - exp.alpha / 4.0) / f64_sqrt(done_clamped)
+    let (status, winner) = resolve_sequential_decision(exp, ctrl, trt, srm.status, z, bound, elapsed_days, guardrail_breached)
+    if status != "waiting" {
+        let up: Vec<bsqlite.OwnedVal> = [sql_text(status.clone()), sql_text(winner.clone()), sql_text(experiment_id.clone())]
+        let _ = db.exec_params("UPDATE fw_experiments SET status = ?1, winner = ?2 WHERE id = ?3", up.view_of())?
+    }
+    SequentialVerdict {
+        experiment_id: experiment_id.clone(), status: status, winner: winner,
+        control_visitors: ctrl.visitors, control_conversions: ctrl.conversions,
+        treatment_visitors: trt.visitors, treatment_conversions: trt.conversions,
+        control_rate: round4(c_rate), treatment_rate: round4(t_rate), lift_rel: round4(lift_rel),
+        z_score: round4(z), obf_bound: round4(bound),
+        posterior_win_prob: beta_win_prob(ctrl.visitors, ctrl.conversions, trt.visitors, trt.conversions),
+        srm_status: srm.status, srm_p_value: srm.p_value,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bayesian Axiom Engine (Cherry-picked from Shared/factory axiom-engine)
+// ---------------------------------------------------------------------------
+
+priv fn evidence_tier_weight(tier: str) -> f64 fails { ExperimentError } {
+    if tier == "E1" { return 0.35 }
+    if tier == "E2" { return 0.20 }
+    if tier == "E3" { return 0.08 }
+    if tier == "I1" { return 0.50 }
+    if tier == "I2" { return 0.25 }
+    if tier == "I3" { return 0.10 }
+    if tier == "DISPROOF" { return -0.30 }
+    fail ExperimentError { message: "unsupported axiom evidence tier" }
+}
+
+priv fn compute_freshness(last_tested_ms: i64, now_ms: i64) -> f64 {
+    if last_tested_ms <= 0i64 || last_tested_ms >= now_ms { return 1.0 }
+    let months = (now_ms - last_tested_ms).to_f64() / AXIOM_MONTH_MS
+    round4(std.f64.clamp(std.f64.pow(1.0 - AXIOM_MONTHLY_DECAY, months), 0.25, 1.0))
+}
+
+priv fn exp_vec_contains_str(items: [str], needle: str) -> bool {
+    for item in items { if item == needle { return true } }
+    false
+}
+
+priv fn summarize_axiom_evidence(rows: [AxiomEvidenceRecord]) -> EvidenceSummary {
+    let ext_raw: f64 = 0.0
+    let int_pos: f64 = 0.0
+    let dis_pen: f64 = 0.0
+    let disproofs: i64 = 0i64
+    let proven: Vec<str> = []
+    for ev in rows {
+        let w = try { evidence_tier_weight(ev.tier)? } catch { ExperimentError { .. } => 0.0 }
+        if ev.tier == "E1" || ev.tier == "E2" || ev.tier == "E3" {
+            ext_raw += w
+        } else if ev.tier == "DISPROOF" {
+            dis_pen += f64_abs(w)
+            disproofs += 1i64
+        } else {
+            int_pos += w
+            if ev.tier == "I1" && !ev.app_id.trim().is_empty() && !exp_vec_contains_str(proven.view_of(), ev.app_id) {
+                proven.push(ev.app_id.clone())
+            }
+        }
+    }
+    EvidenceSummary {
+        external_prior: round4(std.f64.min(MAX_EXTERNAL_PRIOR, ext_raw)),
+        internal_pos: round4(int_pos), disproof_penalty: round4(dis_pen),
+        internal_delta: round4(int_pos - dis_pen), proven_apps: proven.len().to_i64(), disproofs: disproofs,
+    }
+}
+
+priv fn derive_axiom_status(confidence: f64, proven_apps: i64, freshness: f64, disproofs: i64) -> str {
+    if confidence <= 0.15 && disproofs > 0i64 { return "disproven" }
+    if proven_apps >= 2i64 && confidence >= PLAYBOOK_CONFIDENCE_FLOOR && freshness >= 0.8 { return "playbook_2apps" }
+    if proven_apps == 1i64 && confidence >= 0.55 && freshness >= 0.8 { return "proven_1app" }
+    if freshness < 0.75 || (proven_apps >= 1i64 && freshness < 0.8) { return "decaying" }
+    "candidate"
+}
+
+priv fn load_axiom_evidence(mut db: bsqlite.Database, axiom_id: str) -> Vec<AxiomEvidenceRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(axiom_id.clone())]
+    let rs = db.query_params("SELECT id, axiom_id, tier, app_id, note, ts_ms FROM fw_axiom_evidence WHERE axiom_id = ?1 ORDER BY ts_ms ASC", p.view_of())?
+    let out: Vec<AxiomEvidenceRecord> = []
+    for row in rs.rows {
+        out.push(AxiomEvidenceRecord {
+            id: row_str(row, 0u64), axiom_id: row_str(row, 1u64), tier: row_str(row, 2u64),
+            app_id: row_str(row, 3u64), note: row_str(row, 4u64), ts_ms: row_i64(row, 5u64),
+        })
+    }
+    out
+}
+
+priv fn evaluate_axiom_row(mut db: bsqlite.Database, row: bsqlite.OutRow, now_ms: i64) -> AxiomRecord needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = row_str(row, 0u64)
+    let lift_raw = row_f64(row, 4u64)
+    let apps_raw = row_i64(row, 5u64)
+    let cost_raw = row_i64(row, 6u64)
+    let last_tested = row_i64(row, 8u64)
+    let ev_rows = load_axiom_evidence(mut db, id)?
+    let ev = summarize_axiom_evidence(ev_rows.view_of())
+    let freshness = compute_freshness(last_tested, now_ms)
+    let raw_conf = std.f64.clamp(std.f64.min(1.0, ev.external_prior + ev.internal_pos) - ev.disproof_penalty, 0.0, 1.0)
+    let confidence = round4(std.f64.clamp(raw_conf * freshness, 0.0, 1.0))
+    let lift = if std.f64.is_finite(lift_raw) && lift_raw > 0.0 { lift_raw } else { 1.0 }
+    let apps = if apps_raw > 0i64 { apps_raw } else { 1i64 }
+    let cost = if cost_raw > 0i64 { cost_raw } else { 150_000i64 }
+    let rank_score = round4((confidence * lift * apps.to_f64() * freshness) / std.f64.max(0.01, cost.to_f64() / 1_000_000.0))
+    AxiomRecord {
+        id: id, project_id: row_str(row, 1u64), domain: row_str(row, 2u64), statement: row_str(row, 3u64),
+        expected_lift_usd: lift, apps_applicable: apps, test_token_cost: cost,
+        status: derive_axiom_status(confidence, ev.proven_apps, freshness, ev.disproofs), last_tested_ms: last_tested,
+        external_prior: ev.external_prior, internal_delta: ev.internal_delta, decay_factor: freshness,
+        confidence: confidence, proven_apps: ev.proven_apps, rank_score: rank_score,
+    }
+}
+
+pub fn create_axiom(
+    mut db: bsqlite.Database, project_id: str, domain: str, statement: str,
+    expected_lift_usd: f64, apps_applicable: i64, test_token_cost: i64, now: i64,
+) -> AxiomRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, ExperimentError } {
+    validate_exp_project(project_id)?
+    let clean_dom = sanitize_text(domain, 64u64)
+    let clean_stmt = sanitize_text(statement, 512u64)
+    if clean_dom.is_empty() || clean_stmt.is_empty() { fail ExperimentError { message: "axiom domain and statement are required" } }
+    let lift = if std.f64.is_finite(expected_lift_usd) && expected_lift_usd > 0.0 { expected_lift_usd } else { 100.0 }
+    let apps = if apps_applicable > 0i64 { apps_applicable } else { 1i64 }
+    let cost = if test_token_cost > 0i64 { test_token_cost } else { 150_000i64 }
+    let id = make_id("axm")
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(project_id.clone()), sql_text(clean_dom.clone()),
+        sql_text(clean_stmt.clone()), sql_real(lift), sql_int(apps), sql_int(cost), sql_text("candidate"), sql_int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_axioms (id, project_id, domain, statement, expected_lift_usd, apps_applicable, test_token_cost, status, last_tested_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params.view_of(),
+    )?
+    AxiomRecord {
+        id: id, project_id: project_id.clone(), domain: clean_dom, statement: clean_stmt,
+        expected_lift_usd: lift, apps_applicable: apps, test_token_cost: cost, status: "candidate", last_tested_ms: now,
+    }
+}
+
+pub fn record_axiom_evidence(
+    mut db: bsqlite.Database, axiom_id: str, evidence_id: str, tier: str, app_id: str, note: str, now: i64,
+) -> AxiomRecord needs { std.sys.Fs } fails { bsqlite.Error, ExperimentError } {
+    let _w = evidence_tier_weight(tier)?
+    let clean_ev_id = sanitize_text(evidence_id, 128u64)
+    if clean_ev_id.is_empty() { fail ExperimentError { message: "evidence_id is required" } }
+    let ax_p: Vec<bsqlite.OwnedVal> = [sql_text(axiom_id.clone())]
+    let ax_rs = db.query_params("SELECT id FROM fw_axioms WHERE id = ?1", ax_p.view_of())?
+    if ax_rs.rows.is_empty() { fail ExperimentError { message: "axiom not found" } }
+    let dup_p: Vec<bsqlite.OwnedVal> = [sql_text(clean_ev_id.clone())]
+    let dup = db.query_params("SELECT id FROM fw_axiom_evidence WHERE id = ?1", dup_p.view_of())?
+    if dup.rows.is_empty() {
+        let ins: Vec<bsqlite.OwnedVal> = [
+            sql_text(clean_ev_id), sql_text(axiom_id.clone()), sql_text(tier.clone()),
+            sql_text(sanitize_text(app_id, 64u64)), sql_text(sanitize_text(note, 512u64)), sql_int(now),
+        ]
+        let _ = db.exec_params("INSERT INTO fw_axiom_evidence (id, axiom_id, tier, app_id, note, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", ins.view_of())?
+        let ts_p: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_text(axiom_id.clone())]
+        let _ = db.exec_params("UPDATE fw_axioms SET last_tested_ms = ?1 WHERE id = ?2", ts_p.view_of())?
+    }
+    let fresh_rs = db.query_params(
+        "SELECT id, project_id, domain, statement, expected_lift_usd, apps_applicable, test_token_cost, status, last_tested_ms FROM fw_axioms WHERE id = ?1",
+        ax_p.view_of(),
+    )?
+    let evaluated = evaluate_axiom_row(mut db, fresh_rs.rows[0u64], now)?
+    let st_p: Vec<bsqlite.OwnedVal> = [sql_text(evaluated.status.clone()), sql_text(axiom_id.clone())]
+    let _ = db.exec_params("UPDATE fw_axioms SET status = ?1 WHERE id = ?2", st_p.view_of())?
+    evaluated
+}
+
+priv fn cmp_axiom_rank_desc(a: AxiomRecord, b: AxiomRecord) -> std.Ordering {
+    if a.rank_score > b.rank_score { return .Less }
+    if a.rank_score < b.rank_score { return .Greater }
+    if a.confidence > b.confidence { return .Less }
+    if a.confidence < b.confidence { return .Greater }
+    if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+}
+
+pub fn rank_axioms(
+    mut db: bsqlite.Database, project_id: str, domain: str, exclude_disproven: bool, now: i64,
+) -> Vec<AxiomRecord> needs { std.sys.Fs } fails { bsqlite.Error, ExperimentError } {
+    validate_exp_project(project_id)?
+    let dom = domain.trim()
+    let rs = if dom.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone())]
+        db.query_params("SELECT id, project_id, domain, statement, expected_lift_usd, apps_applicable, test_token_cost, status, last_tested_ms FROM fw_axioms WHERE project_id = ?1", p.view_of())?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(dom)]
+        db.query_params("SELECT id, project_id, domain, statement, expected_lift_usd, apps_applicable, test_token_cost, status, last_tested_ms FROM fw_axioms WHERE project_id = ?1 AND domain = ?2", p.view_of())?
+    }
+    let out: Vec<AxiomRecord> = []
+    for row in rs.rows {
+        let ax = evaluate_axiom_row(mut db, row, now)?
+        if exclude_disproven && ax.status == "disproven" { continue }
+        out.push(ax)
+    }
+    out.sort_by(cmp_axiom_rank_desc)
+    out
+}

@@ -1,0 +1,99 @@
+namespace freewill
+
+test "otel span and metric ingest with redaction and project isolation" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_700_000_000_000i64
+        let sp = ingest_span(mut db, "eddy", "trc-1", "", "api", "GET /clips", "ok", 42.5, "token sk_live_abc12345", now)?
+        assert sp.project_id == "eddy"
+        assert sp.attrs_json == "[REDACTED]"
+        let _sp2 = ingest_span(mut db, "stucky", "trc-2", "", "api", "GET /habits", "error", 99.0, "{}", now + 10i64)?
+        let eddy_spans = list_recent_spans(mut db, "eddy", 10i64)?
+        assert eddy_spans.len() == 1u64
+        assert eddy_spans[0u64].id == sp.id
+        let m = ingest_metric(mut db, "eddy", "api", "http_latency", 12.25, "ms", "{\"env\":\"prod\"}", now)?
+        assert m.name == "http_latency"
+        let _m2 = ingest_metric(mut db, "stucky", "api", "http_latency", 88.0, "ms", "{}", now)?
+        let eddy_metrics = list_recent_metrics(mut db, "eddy", "http_latency", 10i64)?
+        assert eddy_metrics.len() == 1u64
+        assert f64_abs(eddy_metrics[0u64].value - 12.25) < 1.0e-9
+    }
+}
+
+test "otel error grouping spike detection and 15m window reset" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let t0 = 1_700_000_000_000i64
+        let e1 = ingest_error(mut db, "scaly", "worker", "TimeoutError", "db pool exhausted sk_test_demo999", t0)?
+        assert e1.fingerprint.starts_with("err_")
+        assert e1.message == "[REDACTED]"
+        assert e1.count == 1i64
+        assert !e1.spike_alert
+        let e2 = ingest_error(mut db, "scaly", "worker", "TimeoutError", "db pool exhausted sk_test_demo999", t0 + 10_000i64)?
+        let e3 = ingest_error(mut db, "scaly", "worker", "TimeoutError", "db pool exhausted sk_test_demo999", t0 + 20_000i64)?
+        let e4 = ingest_error(mut db, "scaly", "worker", "TimeoutError", "db pool exhausted sk_test_demo999", t0 + 30_000i64)?
+        assert e2.fingerprint == e1.fingerprint
+        assert e3.count == 3i64
+        assert !e4.spike_alert
+        let e5 = ingest_error(mut db, "scaly", "worker", "TimeoutError", "db pool exhausted sk_test_demo999", t0 + 40_000i64)?
+        assert e5.count == 5i64
+        assert e5.recent_15m == 5i64
+        assert e5.spike_alert
+        let spikes = list_error_groups(mut db, "scaly", true)?
+        assert spikes.len() == 1u64
+        let other = list_error_groups(mut db, "eddy", false)?
+        assert other.is_empty()
+        let e6 = ingest_error(mut db, "scaly", "worker", "TimeoutError", "db pool exhausted sk_test_demo999", t0 + 1_000_000i64)?
+        assert e6.count == 6i64
+        assert e6.recent_15m == 1i64
+        assert !e6.spike_alert
+    }
+}
+
+test "otel jsonl ingestion enforces project isolation and rejects bad lines" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_700_000_100_000i64
+        let body = """
+{"kind":"span","service":"web","name":"render","status":"ok","duration_ms":15.0}
+{"kind":"metric","service":"web","name":"rps","value":42.5,"unit":"req/s"}
+{"kind":"error","service":"web","error_type":"NullRef","message":"missing item"}
+{"kind":"span","project_id":"other-proj","service":"web","name":"leak","duration_ms":5.0}
+{"kind":"unknown","service":"web"}
+"""
+        let res = ingest_otel_jsonl(mut db, body, "yaptocash", now)?
+        assert res.spans == 1i64
+        assert res.metrics == 1i64
+        assert res.errors == 1i64
+        assert res.rejected == 2i64
+        let leaked = list_recent_spans(mut db, "other-proj", 10i64)?
+        assert leaked.is_empty()
+    }
+}
+
+test "otel latency rollups compute exact p50 p95 p99 avg and error counts" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let t0 = 1_700_000_200_000i64
+        let durs: Vec<f64> = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0]
+        let i: u64 = 0u64
+        while i < durs.len() {
+            let st = if i == 9u64 { "error" } else { "ok" }
+            let _ = ingest_span(mut db, "freewill", "trc", "", "gateway", "req", st, durs[i], "{}", t0 + i.to_i64())?
+            i += 1u64
+        }
+        let rollups = query_latency_rollups(mut db, "freewill", "gateway")?
+        assert rollups.len() == 1u64
+        let r = rollups[0u64]
+        assert r.span_count == 10i64
+        assert r.error_count == 1i64
+        assert f64_abs(r.p50_ms - 55.0) < 1.0e-6
+        assert f64_abs(r.p95_ms - 95.5) < 1.0e-6
+        assert f64_abs(r.p99_ms - 99.1) < 1.0e-6
+        assert f64_abs(r.avg_ms - 55.0) < 1.0e-6
+    }
+}

@@ -1,0 +1,189 @@
+namespace freewill
+
+test "gen3 security: every four-stops action locks money_gated and never auto-heals" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_700_000_000_000i64
+        let actions: Vec<str> = [
+            "payment",
+            "refund",
+            "budget_increase",
+            "live_price_change",
+            "payout",
+            "locked_gate_edit",
+        ]
+        for action in actions {
+            assert is_four_stops_action(action)
+            let dec = route_gen3_finding(
+                mut db,
+                "scaly",
+                "core-worker",
+                "Attempted ${action}",
+                3i64,
+                true,
+                action,
+                "restart_and_retry_auto_heal",
+                false,
+                "operator detail for ${action}",
+                now,
+            )?
+            assert dec.money_gated
+            assert !dec.auto_heal_allowed
+            assert dec.state == "suppressed_four_stops"
+            assert dec.state != "healed_at_zero"
+            assert dec.tier_used == "four_stops_gate"
+            assert !dec.approval_id.is_empty()
+            assert dec.context_packet_json.contains("Q0:")
+            assert dec.context_packet_json.contains("Q4:")
+        }
+        let pending = list_approvals(mut db, "scaly", true)?
+        assert pending.len() == 6u64
+
+        let sys_dec = route_gen3_finding(
+            mut db,
+            "scaly",
+            "revenue-paid-experiments",
+            "Budget drift detected",
+            3i64,
+            false,
+            "",
+            "auto_rebalance_budget",
+            false,
+            "budget variance",
+            now,
+        )?
+        assert is_money_gated_system("revenue-paid-experiments")
+        assert sys_dec.money_gated
+        assert !sys_dec.auto_heal_allowed
+        assert sys_dec.state == "suppressed_four_stops"
+    }
+}
+
+test "gen3 security: decide_approval rejects empty or short approval_token" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_700_000_000_000i64
+        let dec = route_gen3_finding(
+            mut db,
+            "yaptocash",
+            "payout-service",
+            "Creator payout batch",
+            4i64,
+            true,
+            "payout",
+            "auto_send_payout",
+            false,
+            "batch #42",
+            now,
+        )?
+        let empty_rejected: bool = try {
+            let _ = decide_approval(mut db, dec.approval_id, "approved", "", "founder", now + 1000i64)?
+            false
+        } catch {
+            Gen3Error { .. } => true
+            _ => ?
+        }
+        assert empty_rejected
+
+        let short_rejected: bool = try {
+            let _ = decide_approval(mut db, dec.approval_id, "approved", "short", "founder", now + 1000i64)?
+            false
+        } catch {
+            Gen3Error { .. } => true
+            _ => ?
+        }
+        assert short_rejected
+
+        let still_pending = list_approvals(mut db, "yaptocash", true)?
+        assert still_pending.len() == 1u64
+
+        let approved = decide_approval(mut db, dec.approval_id, "approved", "founder-ok-2026", "founder", now + 2000i64)?
+        assert approved.status == "approved"
+        assert approved.decided_by == "founder"
+        let none_pending = list_approvals(mut db, "yaptocash", true)?
+        assert none_pending.is_empty()
+    }
+}
+
+test "gen3 security: secrets in raw_detail and meta-review are redacted and block propagation" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_700_000_000_000i64
+        let dec = route_gen3_finding(
+            mut db,
+            "eddy",
+            "render-pipeline",
+            "FFmpeg worker stalled",
+            3i64,
+            false,
+            "",
+            "",
+            false,
+            "auth header Bearer demo_secret_tok_99 failed",
+            now,
+        )?
+        assert dec.state == "woken"
+        assert !dec.context_packet_json.contains("demo_secret_tok_99")
+        assert dec.context_packet_json.contains("[REDACTED]")
+
+        let mrv = record_meta_review(
+            mut db,
+            dec.finding_id,
+            "eddy",
+            "drop key sk_live_demo12345 from worker env",
+            "add preflight check",
+            4i64,
+            "restart worker",
+            true,
+            now + 5000i64,
+        )?
+        assert !mrv.q4_propagate
+        assert mrv.q0_eliminate == "[REDACTED]"
+        assert mrv.outcome_state == "meta_reviewed"
+    }
+}
+
+test "gen3 ladder: triage heal circuit-breaker cooldown wake and clean meta-review" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let t0 = 1_700_000_000_000i64
+        let spec = describe_gen3_system("render-worker")
+        assert !spec.money_gated
+        assert spec.auto_heal_allowed
+
+        let noise = route_gen3_finding(mut db, "eddy", "render-worker", "Transient blip", 1i64, false, "", "restart", true, "ok", t0)?
+        assert noise.state == "suppressed_triaged"
+        assert noise.tier_used == "small_ai_triage"
+
+        let healed = route_gen3_finding(mut db, "eddy", "render-worker", "Stuck queue", 2i64, false, "", "flush_queue", false, "queue depth 90", t0)?
+        assert healed.state == "healed_at_zero"
+        assert healed.tier_used == "l0_heal"
+        assert healed.auto_heal_allowed
+
+        let _f1 = record_heal_failure(mut db, "eddy", "render-worker", healed.fingerprint, "fail 1", t0 + 1000i64)?
+        let _f2 = record_heal_failure(mut db, "eddy", "render-worker", healed.fingerprint, "fail 2", t0 + 2000i64)?
+        let _f3 = record_heal_failure(mut db, "eddy", "render-worker", healed.fingerprint, "fail 3", t0 + 3000i64)?
+
+        let woken = route_gen3_finding(mut db, "eddy", "render-worker", "Stuck queue", 2i64, false, "", "flush_queue", false, "still stuck", t0 + 4000i64)?
+        assert woken.state == "woken"
+        assert woken.tier_used == "strong_ai_wake"
+
+        let cooled = route_gen3_finding(mut db, "eddy", "render-worker", "Stuck queue", 2i64, false, "", "flush_queue", false, "repeat", t0 + 5000i64)?
+        assert cooled.state == "suppressed_cooldown"
+        assert cooled.tier_used == "l0_check"
+
+        let sales_bypass = route_gen3_finding(mut db, "eddy", "render-worker", "Stuck queue", 2i64, true, "", "flush_queue", false, "blocks sales", t0 + 6000i64)?
+        assert sales_bypass.state == "woken"
+
+        let prop = record_meta_review(mut db, woken.finding_id, "eddy", "bound queue size", "check depth at $0", 5i64, "flush_queue", true, t0 + 7000i64)?
+        assert prop.q4_propagate
+        assert prop.outcome_state == "propagated"
+
+        let findings = list_gen3_findings(mut db, "eddy", 20i64)?
+        assert findings.len() == 5u64
+    }
+}

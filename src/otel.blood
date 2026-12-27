@@ -1,0 +1,540 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Subsystem 3: OTel Telemetry & Error Ingestion (PostHog / Sentry Parity)
+// ---------------------------------------------------------------------------
+
+const SPIKE_WINDOW_MS: i64 = 900_000i64
+const SPIKE_THRESHOLD: i64 = 5i64
+
+@derive(Eq, Show)
+pub struct OtelError {
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelSpan {
+    pub id: str
+    pub project_id: str
+    pub trace_id: str
+    pub parent_span_id: str = ""
+    pub service: str
+    pub name: str
+    pub status: str = "ok"
+    pub duration_ms: f64 = 0.0
+    pub attrs_json: str = "{}"
+    pub ts_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelMetric {
+    pub id: str
+    pub project_id: str
+    pub service: str
+    pub name: str
+    pub value: f64 = 0.0
+    pub unit: str = ""
+    pub labels_json: str = "{}"
+    pub ts_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelErrorGroup {
+    pub fingerprint: str
+    pub project_id: str
+    pub service: str
+    pub error_type: str
+    pub message: str
+    pub count: i64 = 1i64
+    pub recent_15m: i64 = 1i64
+    pub spike_alert: bool = false
+    pub first_seen_ms: i64 = 0i64
+    pub last_seen_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LatencyRollup {
+    pub project_id: str
+    pub service: str
+    pub span_count: i64 = 0i64
+    pub error_count: i64 = 0i64
+    pub p50_ms: f64 = 0.0
+    pub p95_ms: f64 = 0.0
+    pub p99_ms: f64 = 0.0
+    pub avg_ms: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelIngestResult {
+    pub spans: i64 = 0i64
+    pub metrics: i64 = 0i64
+    pub errors: i64 = 0i64
+    pub rejected: i64 = 0i64
+}
+
+priv fn validate_otel_project(project_id: str) fails { OtelError } {
+    if !is_valid_project_id(project_id) {
+        fail OtelError { message: "invalid project_id" }
+    }
+}
+
+priv fn otel_clamp_limit(limit: i64) -> i64 {
+    if limit <= 0i64 { 50i64 } else if limit > 500i64 { 500i64 } else { limit }
+}
+
+priv fn cmp_f64_asc(a: f64, b: f64) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn percentile_sorted(xs: [f64], p: f64) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    if xs.len() == 1u64 { return round4(xs[0u64]) }
+    let last = (xs.len() - 1u64).to_f64()
+    let pos = std.f64.clamp(p, 0.0, 1.0) * last
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = std.f64.ceil(pos).to_u64()
+    if lo == hi || hi >= xs.len() {
+        return round4(xs[lo])
+    }
+    let frac = pos - lo.to_f64()
+    round4(xs[lo] + frac * (xs[hi] - xs[lo]))
+}
+
+pub fn ingest_span(
+    mut db: bsqlite.Database,
+    project_id: str,
+    trace_id: str,
+    parent_span_id: str,
+    service: str,
+    name: str,
+    status: str,
+    duration_ms: f64,
+    attrs_json: str,
+    ts_ms: i64,
+) -> OtelSpan needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
+    validate_otel_project(project_id)?
+    let clean_svc = sanitize_text(service, 128u64)
+    let clean_name = sanitize_text(name, 256u64)
+    if clean_svc.is_empty() || clean_name.is_empty() {
+        fail OtelError { message: "span service and name are required" }
+    }
+    let clean_trace = if trace_id.trim().is_empty() { make_id("trc") } else { sanitize_text(trace_id, 128u64) }
+    let clean_parent = sanitize_text(parent_span_id, 128u64)
+    let clean_status = if status.trim().is_empty() { "ok" } else { ascii_lower(sanitize_text(status, 32u64)) }
+    let safe_dur = if std.f64.is_finite(duration_ms) && duration_ms >= 0.0 { round4(duration_ms) } else { 0.0 }
+    let clean_attrs = if attrs_json.trim().is_empty() { "{}" } else { sanitize_text(attrs_json, 2048u64) }
+    let id = make_id("spn")
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()),
+        sql_text(project_id.clone()),
+        sql_text(clean_trace.clone()),
+        sql_text(clean_parent.clone()),
+        sql_text(clean_svc.clone()),
+        sql_text(clean_name.clone()),
+        sql_text(clean_status.clone()),
+        sql_real(safe_dur),
+        sql_text(clean_attrs.clone()),
+        sql_int(ts_ms),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_otel_spans (id, project_id, trace_id, parent_span_id, service, name, status, duration_ms, attrs_json, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params.view_of(),
+    )?
+    OtelSpan {
+        id: id,
+        project_id: project_id.clone(),
+        trace_id: clean_trace,
+        parent_span_id: clean_parent,
+        service: clean_svc,
+        name: clean_name,
+        status: clean_status,
+        duration_ms: safe_dur,
+        attrs_json: clean_attrs,
+        ts_ms: ts_ms,
+    }
+}
+
+pub fn ingest_metric(
+    mut db: bsqlite.Database,
+    project_id: str,
+    service: str,
+    name: str,
+    value: f64,
+    unit: str,
+    labels_json: str,
+    ts_ms: i64,
+) -> OtelMetric needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
+    validate_otel_project(project_id)?
+    let clean_svc = sanitize_text(service, 128u64)
+    let clean_name = sanitize_text(name, 256u64)
+    if clean_svc.is_empty() || clean_name.is_empty() {
+        fail OtelError { message: "metric service and name are required" }
+    }
+    if !std.f64.is_finite(value) {
+        fail OtelError { message: "metric value must be finite" }
+    }
+    let clean_unit = sanitize_text(unit, 32u64)
+    let clean_labels = if labels_json.trim().is_empty() { "{}" } else { sanitize_text(labels_json, 2048u64) }
+    let id = make_id("met")
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()),
+        sql_text(project_id.clone()),
+        sql_text(clean_svc.clone()),
+        sql_text(clean_name.clone()),
+        sql_real(value),
+        sql_text(clean_unit.clone()),
+        sql_text(clean_labels.clone()),
+        sql_int(ts_ms),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_otel_metrics (id, project_id, service, name, value, unit, labels_json, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params.view_of(),
+    )?
+    OtelMetric {
+        id: id,
+        project_id: project_id.clone(),
+        service: clean_svc,
+        name: clean_name,
+        value: value,
+        unit: clean_unit,
+        labels_json: clean_labels,
+        ts_ms: ts_ms,
+    }
+}
+
+pub fn ingest_error(
+    mut db: bsqlite.Database,
+    project_id: str,
+    service: str,
+    error_type: str,
+    message: str,
+    ts_ms: i64,
+) -> OtelErrorGroup needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
+    validate_otel_project(project_id)?
+    let clean_svc = sanitize_text(service, 128u64)
+    let clean_type = sanitize_text(error_type, 128u64)
+    let clean_msg = sanitize_text(message, 512u64)
+    if clean_svc.is_empty() || clean_type.is_empty() {
+        fail OtelError { message: "error service and error_type are required" }
+    }
+    let fp = "err_${sha256_short("${project_id}|${clean_svc}|${clean_type}|${clean_msg}", 16u64)}"
+    let q_params: Vec<bsqlite.OwnedVal> = [sql_text(fp.clone()), sql_text(project_id.clone())]
+    let existing = db.query_params(
+        "SELECT count, recent_15m, first_seen_ms, last_seen_ms FROM fw_otel_errors WHERE fingerprint = ?1 AND project_id = ?2",
+        q_params.view_of(),
+    )?
+    if !existing.rows.is_empty() {
+        let row = existing.rows[0u64]
+        let prev_count = row_i64(row, 0u64)
+        let prev_recent = row_i64(row, 1u64)
+        let first_seen = row_i64(row, 2u64)
+        let prev_last = row_i64(row, 3u64)
+        let next_count = prev_count + 1i64
+        let next_recent = if ts_ms - prev_last > SPIKE_WINDOW_MS { 1i64 } else { prev_recent + 1i64 }
+        let spike = next_recent >= SPIKE_THRESHOLD
+        let next_last = if ts_ms > prev_last { ts_ms } else { prev_last }
+        let u_params: Vec<bsqlite.OwnedVal> = [
+            sql_int(next_count),
+            sql_int(next_recent),
+            sql_bool(spike),
+            sql_int(next_last),
+            sql_text(fp.clone()),
+            sql_text(project_id.clone()),
+        ]
+        let _ = db.exec_params(
+            "UPDATE fw_otel_errors SET count = ?1, recent_15m = ?2, spike_alert = ?3, last_seen_ms = ?4 WHERE fingerprint = ?5 AND project_id = ?6",
+            u_params.view_of(),
+        )?
+        return OtelErrorGroup {
+            fingerprint: fp,
+            project_id: project_id.clone(),
+            service: clean_svc,
+            error_type: clean_type,
+            message: clean_msg,
+            count: next_count,
+            recent_15m: next_recent,
+            spike_alert: spike,
+            first_seen_ms: first_seen,
+            last_seen_ms: next_last,
+        }
+    }
+    let i_params: Vec<bsqlite.OwnedVal> = [
+        sql_text(fp.clone()),
+        sql_text(project_id.clone()),
+        sql_text(clean_svc.clone()),
+        sql_text(clean_type.clone()),
+        sql_text(clean_msg.clone()),
+        sql_int(1i64),
+        sql_int(1i64),
+        sql_bool(false),
+        sql_int(ts_ms),
+        sql_int(ts_ms),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_otel_errors (fingerprint, project_id, service, error_type, message, count, recent_15m, spike_alert, first_seen_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        i_params.view_of(),
+    )?
+    OtelErrorGroup {
+        fingerprint: fp,
+        project_id: project_id.clone(),
+        service: clean_svc,
+        error_type: clean_type,
+        message: clean_msg,
+        count: 1i64,
+        recent_15m: 1i64,
+        spike_alert: false,
+        first_seen_ms: ts_ms,
+        last_seen_ms: ts_ms,
+    }
+}
+
+priv fn resolve_jsonl_project(line: str, default_project_id: str) -> str fails { OtelError } {
+    let raw_proj = json_get_str(line, "project_id", "").trim()
+    let def_proj = default_project_id.trim()
+    if !def_proj.is_empty() && !raw_proj.is_empty() && raw_proj != def_proj {
+        fail OtelError { message: "cross-project record rejected" }
+    }
+    let proj = if raw_proj.is_empty() { def_proj } else { raw_proj }
+    validate_otel_project(proj)?
+    proj
+}
+
+priv fn ingest_jsonl_line(
+    mut db: bsqlite.Database,
+    line: str,
+    default_project_id: str,
+    now: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
+    let proj = resolve_jsonl_project(line, default_project_id)?
+    let kind = ascii_lower(json_get_str(line, "kind", json_get_str(line, "type", "")).trim())
+    let raw_ts = json_get_i64(line, "ts_ms", now)
+    let ts_ms = if raw_ts > 0i64 { raw_ts } else { now }
+    let svc = json_get_str(line, "service", json_get_str(line, "service_name", ""))
+    if kind == "span" {
+        let trace_id = json_get_str(line, "trace_id", "")
+        let parent_id = json_get_str(line, "parent_span_id", "")
+        let name = json_get_str(line, "name", json_get_str(line, "operation", ""))
+        let status = json_get_str(line, "status", "ok")
+        let dur = json_get_f64(line, "duration_ms", 0.0)
+        let attrs = json_get_str(line, "attrs_json", "{}")
+        let _ = ingest_span(mut db, proj, trace_id, parent_id, svc, name, status, dur, attrs, ts_ms)?
+        return "span"
+    }
+    if kind == "metric" {
+        let name = json_get_str(line, "name", "")
+        let val = json_get_f64(line, "value", 0.0)
+        let unit = json_get_str(line, "unit", "")
+        let labels = json_get_str(line, "labels_json", "{}")
+        let _ = ingest_metric(mut db, proj, svc, name, val, unit, labels, ts_ms)?
+        return "metric"
+    }
+    if kind == "error" {
+        let err_type = json_get_str(line, "error_type", "Error")
+        let msg = json_get_str(line, "message", "")
+        let _ = ingest_error(mut db, proj, svc, err_type, msg, ts_ms)?
+        return "error"
+    }
+    fail OtelError { message: "unsupported otel record kind" }
+}
+
+pub fn ingest_otel_jsonl(
+    mut db: bsqlite.Database,
+    jsonl_body: str,
+    default_project_id: str,
+    now: i64,
+) -> OtelIngestResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let spans: i64 = 0i64
+    let metrics: i64 = 0i64
+    let errors: i64 = 0i64
+    let rejected: i64 = 0i64
+    for raw_line in jsonl_body.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let kind: str = try {
+            ingest_jsonl_line(mut db, line, default_project_id, now)?
+        } catch {
+            OtelError { .. } => "rejected"
+            _ => ?
+        }
+        if kind == "span" {
+            spans += 1i64
+        } else if kind == "metric" {
+            metrics += 1i64
+        } else if kind == "error" {
+            errors += 1i64
+        } else {
+            rejected += 1i64
+        }
+    }
+    OtelIngestResult { spans: spans, metrics: metrics, errors: errors, rejected: rejected }
+}
+
+priv fn compute_service_rollup(
+    mut db: bsqlite.Database,
+    project_id: str,
+    service: str,
+) -> Option<LatencyRollup> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(service.clone())]
+    let rs = db.query_params(
+        "SELECT status, duration_ms FROM fw_otel_spans WHERE project_id = ?1 AND service = ?2",
+        params.view_of(),
+    )?
+    if rs.rows.is_empty() { return .None }
+    let durs: Vec<f64> = []
+    let sum: f64 = 0.0
+    let err_count: i64 = 0i64
+    for row in rs.rows {
+        let st = ascii_lower(row_str(row, 0u64))
+        let d = row_f64(row, 1u64)
+        if st == "error" || st == "err" {
+            err_count += 1i64
+        }
+        durs.push(d)
+        sum += d
+    }
+    durs.sort_by(cmp_f64_asc)
+    let count = durs.len().to_i64()
+    .Some(LatencyRollup {
+        project_id: project_id.clone(),
+        service: service.clone(),
+        span_count: count,
+        error_count: err_count,
+        p50_ms: percentile_sorted(durs.view_of(), 0.50),
+        p95_ms: percentile_sorted(durs.view_of(), 0.95),
+        p99_ms: percentile_sorted(durs.view_of(), 0.99),
+        avg_ms: round4(sum / count.to_f64()),
+    })
+}
+
+pub fn query_latency_rollups(
+    mut db: bsqlite.Database,
+    project_id: str,
+    service: str,
+) -> Vec<LatencyRollup> needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
+    validate_otel_project(project_id)?
+    let out: Vec<LatencyRollup> = []
+    let svc_trim = service.trim()
+    if !svc_trim.is_empty() {
+        if compute_service_rollup(mut db, project_id, svc_trim)? is .Some(r) {
+            out.push(r)
+        }
+        return out
+    }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone())]
+    let rs = db.query_params(
+        "SELECT DISTINCT service FROM fw_otel_spans WHERE project_id = ?1 ORDER BY service ASC",
+        p.view_of(),
+    )?
+    for row in rs.rows {
+        let svc = row_str(row, 0u64)
+        if compute_service_rollup(mut db, project_id, svc)? is .Some(r) {
+            out.push(r)
+        }
+    }
+    out
+}
+
+pub fn list_error_groups(
+    mut db: bsqlite.Database,
+    project_id: str,
+    spikes_only: bool,
+) -> Vec<OtelErrorGroup> needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
+    validate_otel_project(project_id)?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone())]
+    let sql = if spikes_only {
+        "SELECT fingerprint, project_id, service, error_type, message, count, recent_15m, spike_alert, first_seen_ms, last_seen_ms FROM fw_otel_errors WHERE project_id = ?1 AND spike_alert = 1 ORDER BY last_seen_ms DESC"
+    } else {
+        "SELECT fingerprint, project_id, service, error_type, message, count, recent_15m, spike_alert, first_seen_ms, last_seen_ms FROM fw_otel_errors WHERE project_id = ?1 ORDER BY spike_alert DESC, last_seen_ms DESC"
+    }
+    let rs = db.query_params(sql, params.view_of())?
+    let out: Vec<OtelErrorGroup> = []
+    for row in rs.rows {
+        out.push(OtelErrorGroup {
+            fingerprint: row_str(row, 0u64),
+            project_id: row_str(row, 1u64),
+            service: row_str(row, 2u64),
+            error_type: row_str(row, 3u64),
+            message: row_str(row, 4u64),
+            count: row_i64(row, 5u64),
+            recent_15m: row_i64(row, 6u64),
+            spike_alert: row_bool(row, 7u64),
+            first_seen_ms: row_i64(row, 8u64),
+            last_seen_ms: row_i64(row, 9u64),
+        })
+    }
+    out
+}
+
+pub fn list_recent_spans(
+    mut db: bsqlite.Database,
+    project_id: str,
+    limit: i64,
+) -> Vec<OtelSpan> needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
+    validate_otel_project(project_id)?
+    let lim = otel_clamp_limit(limit)
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_int(lim)]
+    let rs = db.query_params(
+        "SELECT id, project_id, trace_id, parent_span_id, service, name, status, duration_ms, attrs_json, ts_ms FROM fw_otel_spans WHERE project_id = ?1 ORDER BY ts_ms DESC LIMIT ?2",
+        params.view_of(),
+    )?
+    let out: Vec<OtelSpan> = []
+    for row in rs.rows {
+        out.push(OtelSpan {
+            id: row_str(row, 0u64),
+            project_id: row_str(row, 1u64),
+            trace_id: row_str(row, 2u64),
+            parent_span_id: row_str(row, 3u64),
+            service: row_str(row, 4u64),
+            name: row_str(row, 5u64),
+            status: row_str(row, 6u64),
+            duration_ms: row_f64(row, 7u64),
+            attrs_json: row_str(row, 8u64),
+            ts_ms: row_i64(row, 9u64),
+        })
+    }
+    out
+}
+
+pub fn list_recent_metrics(
+    mut db: bsqlite.Database,
+    project_id: str,
+    name: str,
+    limit: i64,
+) -> Vec<OtelMetric> needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
+    validate_otel_project(project_id)?
+    let lim = otel_clamp_limit(limit)
+    let clean_name = name.trim()
+    let rs = if clean_name.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_int(lim)]
+        db.query_params(
+            "SELECT id, project_id, service, name, value, unit, labels_json, ts_ms FROM fw_otel_metrics WHERE project_id = ?1 ORDER BY ts_ms DESC LIMIT ?2",
+            p.view_of(),
+        )?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(clean_name), sql_int(lim)]
+        db.query_params(
+            "SELECT id, project_id, service, name, value, unit, labels_json, ts_ms FROM fw_otel_metrics WHERE project_id = ?1 AND name = ?2 ORDER BY ts_ms DESC LIMIT ?3",
+            p.view_of(),
+        )?
+    }
+    let out: Vec<OtelMetric> = []
+    for row in rs.rows {
+        out.push(OtelMetric {
+            id: row_str(row, 0u64),
+            project_id: row_str(row, 1u64),
+            service: row_str(row, 2u64),
+            name: row_str(row, 3u64),
+            value: row_f64(row, 4u64),
+            unit: row_str(row, 5u64),
+            labels_json: row_str(row, 6u64),
+            ts_ms: row_i64(row, 7u64),
+        })
+    }
+    out
+}
