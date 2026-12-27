@@ -1,0 +1,474 @@
+(() => {
+  "use strict";
+
+  const state = { view: "overview", pulse: null, tasks: [], activity: [], connected: false };
+  const $ = (id) => document.getElementById(id);
+
+  function esc(val) {
+    return String(val == null ? "" : val).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function pickList(data, keys) {
+    if (Array.isArray(data)) return data;
+    if (!data || typeof data !== "object") return [];
+    for (const k of keys) { if (Array.isArray(data[k])) return data[k]; }
+    return [];
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return "--";
+    const d = new Date(Number(ms));
+    return Number.isNaN(d.getTime()) ? String(ms) : d.toLocaleTimeString();
+  }
+
+  function fmtNum(v, digits = 1) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n.toFixed(digits) : "0.0";
+  }
+
+  function showToast(msg, isError = false) {
+    const el = $("toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.className = isError ? "toast is-error" : "toast";
+    el.hidden = false;
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => { el.hidden = true; }, 4500);
+  }
+
+  function pushActivity(summary) {
+    state.activity.unshift({ ts: new Date().toLocaleTimeString(), summary });
+    if (state.activity.length > 12) state.activity.pop();
+    const list = $("activity-log");
+    if (list) list.innerHTML = state.activity.map((a) => `<li><span>${esc(a.summary)}</span><span class="mono muted">${esc(a.ts)}</span></li>`).join("");
+  }
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+    let body = opts.body;
+    if (body && typeof body === "object" && !(body instanceof FormData)) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(body);
+    }
+    const res = await fetch(path, { method: opts.method || "GET", headers, body });
+    const text = await res.text();
+    let parsed = {};
+    try { parsed = text ? JSON.parse(text) : {}; } catch (_) { parsed = { raw: text }; }
+    if (!res.ok) throw new Error(parsed.error || `${res.status} ${res.statusText}`);
+    return parsed;
+  }
+
+  function setStatus(ok) {
+    state.connected = ok;
+    const pill = $("status-pill"), label = $("status-text");
+    if (!pill || !label) return;
+    pill.className = ok ? "pill pill-connected" : "pill pill-offline";
+    label.textContent = ok ? "Connected" : "Offline";
+  }
+
+  function applyTheme(theme) {
+    const next = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("freewill_theme", next); } catch (err) { state.storageWarning = String(err); }
+    const lbl = $("theme-label");
+    if (lbl) lbl.textContent = next === "dark" ? "Light Mode" : "Dark Mode";
+  }
+
+  function renderPulse(p) {
+    state.pulse = p;
+    $("kpi-loops").textContent = `${p.workflows_active || 0} / ${p.dlq_open || 0}`;
+    $("kpi-board").textContent = `${p.board_open || 0} / ${p.board_in_progress || 0} / ${p.active_locks || 0}`;
+    $("kpi-otel").textContent = `${p.otel_spans || 0} / ${p.otel_errors_open || 0}`;
+    $("kpi-exp").textContent = `${p.experiments_active || 0} / ${p.axioms_playbook || 0}`;
+    $("kpi-gen3").textContent = `${p.gen3_healed_zero || 0} / ${p.approvals_pending || 0}`;
+    $("kpi-health").textContent = `${p.probes_unhealthy || 0} / ${p.incidents_open || 0}`;
+    $("meta-version").textContent = `freewill ${p.version || "0.1.0"}`;
+    $("meta-sync").textContent = fmtTime(p.ts_ms || Date.now());
+    $("ov-counts").textContent = `${p.board_done || 0} done / ${p.workflows_total || 0} loops`;
+
+    const active = Boolean(p.kill_switch_active);
+    $("btn-kill-switch").setAttribute("aria-pressed", String(active));
+    $("kill-switch-label").textContent = active ? "Kill Switch: ON" : "Kill Switch: Off";
+    const ksBadge = $("ks-state-badge");
+    ksBadge.textContent = active ? "ENGAGED" : "DISENGAGED";
+    ksBadge.className = active ? "badge badge-terracotta" : "badge badge-teal";
+    if (p.kill_switch_reason && !$("ks-reason").value) $("ks-reason").value = p.kill_switch_reason;
+  }
+
+  async function loadPulse() {
+    try { const p = await api("/api/pulse"); setStatus(true); renderPulse(p); }
+    catch (_) { setStatus(false); }
+  }
+
+  async function loadApprovals() {
+    const box = $("approvals-container");
+    try {
+      const items = pickList(await api("/api/approvals"), ["approvals", "items", "data"]).filter((a) => !a.status || a.status === "pending");
+      if (!items.length) {
+        box.innerHTML = `<div class="empty-state">No pending Four-Stops approvals. Money-gated actions pause here until a human submits an explicit approval token.</div>`;
+        return;
+      }
+      box.innerHTML = items.map((a) => `
+        <div class="item-card" data-approval-id="${esc(a.id)}">
+          <div class="item-meta">
+            <div class="item-title">${esc(a.title || a.action_kind || a.id)}</div>
+            <div class="item-sub mono"><span>${esc(a.id)}</span><span>project=${esc(a.project_id || "freewill")}</span><span>action=${esc(a.action_kind || "money_gated")}</span></div>
+          </div>
+          <div class="item-actions">
+            <input type="text" class="approval-token-input" placeholder="Approval token" aria-label="Approval token for ${esc(a.id)}">
+            <button type="button" class="btn btn-primary btn-sm" data-decide="approved" data-id="${esc(a.id)}">Approve</button>
+            <button type="button" class="btn btn-danger-outline btn-sm" data-decide="rejected" data-id="${esc(a.id)}">Reject</button>
+          </div>
+        </div>`).join("");
+    } catch (_) {
+      box.innerHTML = `<div class="empty-state">Approvals endpoint unreachable. Start freewill serve to review pending Four-Stops tokens.</div>`;
+    }
+  }
+
+  async function toggleKillSwitch(reasonText) {
+    const nextActive = !(state.pulse && state.pulse.kill_switch_active);
+    const reason = reasonText || (nextActive ? "operator-halt" : "operator-resume");
+    try {
+      await api("/api/workflows/kill-switch", { method: "POST", body: { active: nextActive, reason } });
+      pushActivity(`Kill switch ${nextActive ? "ENGAGED" : "DISENGAGED"} (${reason})`);
+      showToast(`Global kill switch ${nextActive ? "engaged" : "disengaged"}.`);
+      await loadPulse();
+    } catch (err) { showToast(`Kill switch failed: ${err.message}`, true); }
+  }
+
+  async function loadLoops() {
+    const wfBody = $("workflows-tbody"), dlqBody = $("dlq-tbody");
+    try {
+      const [wfData, dlqData] = await Promise.all([api("/api/workflows"), api("/api/workflows/dlq")]);
+      const wfs = pickList(wfData, ["workflows", "items", "data"]);
+      wfBody.innerHTML = wfs.length ? wfs.map((w) => {
+        const paused = Boolean(w.paused);
+        return `<tr>
+          <td><strong>${esc(w.name || w.id)}</strong><div class="mono muted">${esc(w.id)}</div></td>
+          <td class="mono">${esc(w.project_id || "freewill")}</td>
+          <td class="mono">${esc(w.trigger_kind || "cron")} ${w.webhook_path ? esc(w.webhook_path) : `${w.cron_interval_ms || 0}ms`}</td>
+          <td><span class="badge ${paused ? "badge-amber" : "badge-teal"}">${paused ? "PAUSED" : "ACTIVE"}</span> ${w.money_gated ? `<span class="badge badge-terracotta">MONEY</span>` : ""}</td>
+          <td class="mono">${esc(w.run_count ?? 0)}</td>
+          <td class="row-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-wf-pause="${esc(w.id)}" data-paused="${paused ? "1" : "0"}">${paused ? "Resume" : "Pause"}</button>
+            <button type="button" class="btn btn-primary btn-sm" data-wf-trigger="${esc(w.id)}">Trigger</button>
+          </td></tr>`;
+      }).join("") : `<tr><td colspan="6" class="empty-cell">No workflows registered yet.</td></tr>`;
+
+      const dlqs = pickList(dlqData, ["dlq", "dead_letters", "items", "data"]);
+      dlqBody.innerHTML = dlqs.length ? dlqs.map((d) => `<tr>
+        <td class="mono">${esc(d.id)}</td><td class="mono">${esc(d.workflow_id || "--")}</td>
+        <td>${esc(d.error_msg || "execution error")}</td>
+        <td><span class="badge ${d.replayed ? "badge-teal" : "badge-terracotta"}">${d.replayed ? "REPLAYED" : "OPEN"}</span></td>
+        <td>${d.replayed ? "--" : `<button type="button" class="btn btn-secondary btn-sm" data-dlq-replay="${esc(d.id)}">Replay</button>`}</td></tr>`).join("")
+        : `<tr><td colspan="5" class="empty-cell">Dead-letter queue is clear.</td></tr>`;
+    } catch (_) {
+      wfBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load workflows from /api/workflows.</td></tr>`;
+      dlqBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load dead-letter queue.</td></tr>`;
+    }
+  }
+
+  function renderTasks() {
+    const q = ($("board-search").value || "").trim().toLowerCase();
+    const st = $("board-status").value;
+    const tag = ($("board-tag").value || "").trim().toLowerCase();
+    const list = $("board-tasks-list");
+    const filtered = state.tasks.filter((t) => {
+      if (st && t.status !== st) return false;
+      if (tag && !String(t.tags_csv || "").toLowerCase().includes(tag)) return false;
+      if (q && !`${t.id} ${t.title} ${t.owner} ${t.surface} ${t.tags_csv}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    if (!filtered.length) { list.innerHTML = `<div class="empty-state">No tasks match the active filter.</div>`; return; }
+    list.innerHTML = filtered.map((t) => {
+      const cls = t.status === "done" ? "badge-teal" : t.status === "in_progress" ? "badge-cobalt" : "badge-neutral";
+      return `<div class="item-card" data-task-id="${esc(t.id)}">
+        <div class="item-meta">
+          <div class="item-title"><span class="badge ${cls}">${esc(t.status || "open")}</span> ${esc(t.title)}</div>
+          <div class="item-sub mono">
+            <span>${esc(t.id)}</span><span>p=${esc(t.priority ?? 50)}</span>
+            ${t.owner ? `<span>owner=${esc(t.owner)}</span>` : ""}
+            ${t.surface ? `<span>surface=${esc(t.surface)}</span>` : ""}
+            ${t.tags_csv ? `<span>tags=${esc(t.tags_csv)}</span>` : ""}
+            ${t.proof_sha ? `<span class="text-teal">proof=${esc(t.proof_sha)}</span>` : ""}
+          </div>
+        </div>
+        <div class="item-actions">
+          ${t.status === "open" ? `<button type="button" class="btn btn-secondary btn-sm" data-task-claim="${esc(t.id)}">Claim</button>` : ""}
+          ${t.status !== "done" ? `<input type="text" class="proof-sha-input mono" placeholder="proof SHA" aria-label="Proof SHA for ${esc(t.id)}"><button type="button" class="btn btn-primary btn-sm" data-task-done="${esc(t.id)}">Complete</button>` : ""}
+        </div></div>`;
+    }).join("");
+  }
+
+  async function loadBoard() {
+    const locksBody = $("locks-tbody");
+    try {
+      const [tasksData, locksData] = await Promise.all([api("/api/board/tasks"), api("/api/board/locks")]);
+      state.tasks = pickList(tasksData, ["tasks", "items", "data"]);
+      renderTasks();
+      const locks = pickList(locksData, ["locks", "items", "data"]);
+      locksBody.innerHTML = locks.length ? locks.map((l) => `<tr>
+        <td class="mono">${esc(l.surface_key || l.surface)}</td><td class="mono">${esc(l.project_id || "freewill")}</td>
+        <td class="mono">${esc(l.task_id || "--")}</td><td class="mono">${esc(l.owner || "--")}</td><td class="mono">${esc(fmtTime(l.expires_ms))}</td></tr>`).join("")
+        : `<tr><td colspan="5" class="empty-cell">No active surface collision locks.</td></tr>`;
+    } catch (_) {
+      state.tasks = []; renderTasks();
+      locksBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load surface locks.</td></tr>`;
+    }
+  }
+
+  async function loadOtel() {
+    const rBody = $("rollups-tbody"), eBody = $("errors-tbody");
+    try {
+      const [rData, eData] = await Promise.all([api("/api/otel/rollups"), api("/api/otel/errors")]);
+      const rollups = pickList(rData, ["rollups", "items", "data"]);
+      rBody.innerHTML = rollups.length ? rollups.map((r) => `<tr>
+        <td class="mono">${esc(r.service || "--")}</td><td class="mono">${esc(r.name || r.operation || "*")}</td>
+        <td class="mono">${esc(r.count ?? 0)}</td><td class="mono">${fmtNum(r.avg_ms)}</td>
+        <td class="mono">${fmtNum(r.p50_ms)}</td><td class="mono">${fmtNum(r.p95_ms)}</td><td class="mono">${fmtNum(r.p99_ms)}</td></tr>`).join("")
+        : `<tr><td colspan="7" class="empty-cell">No latency rollups yet.</td></tr>`;
+
+      const errs = pickList(eData, ["errors", "items", "data"]);
+      eBody.innerHTML = errs.length ? errs.map((e) => `<tr>
+        <td class="mono">${esc(e.service || "--")}</td><td><strong>${esc(e.error_type || "Error")}</strong>: ${esc(e.message || "")}</td>
+        <td class="mono">${esc(e.count ?? 1)}</td><td class="mono">${esc(e.recent_15m ?? 0)}</td>
+        <td><span class="badge ${e.spike_alert ? "badge-terracotta" : "badge-neutral"}">${e.spike_alert ? "SPIKE" : "NORMAL"}</span></td></tr>`).join("")
+        : `<tr><td colspan="5" class="empty-cell">No grouped errors recorded.</td></tr>`;
+    } catch (_) {
+      rBody.innerHTML = `<tr><td colspan="7" class="empty-cell">Unable to load OTel rollups.</td></tr>`;
+      eBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load grouped errors.</td></tr>`;
+    }
+  }
+
+  async function loadExperiments() {
+    const expBody = $("experiments-tbody"), axBody = $("axioms-tbody");
+    try {
+      const [expData, axData] = await Promise.all([api("/api/experiments"), api("/api/axioms")]);
+      const exps = pickList(expData, ["experiments", "items", "data"]);
+      expBody.innerHTML = exps.length ? exps.map((e) => {
+        const srmBad = Boolean(e.srm_detected || e.srm_alert);
+        return `<tr>
+          <td><strong>${esc(e.name || e.id)}</strong><div class="mono muted">${esc(e.id)}</div></td>
+          <td class="mono">${esc(e.surface || "--")}</td>
+          <td class="mono">${esc(e.control_weight ?? 50)} / ${esc(e.treatment_weight ?? 50)}</td>
+          <td><span class="badge ${srmBad ? "badge-terracotta" : "badge-teal"}">${srmBad ? "SRM ALERT" : "SRM OK"}</span></td>
+          <td><span class="badge badge-cobalt">${esc(e.status || "running")}</span> ${e.winner ? `<span class="mono">${esc(e.winner)}</span>` : ""}</td>
+          <td><button type="button" class="btn btn-secondary btn-sm" data-exp-eval="${esc(e.id)}">Evaluate</button></td></tr>`;
+      }).join("") : `<tr><td colspan="6" class="empty-cell">No experiments configured yet.</td></tr>`;
+
+      const axioms = pickList(axData, ["axioms", "items", "data"]);
+      axBody.innerHTML = axioms.length ? axioms.map((a) => {
+        const pct = Math.round(Math.max(0, Math.min(1, Number(a.confidence ?? a.posterior ?? 0.5))) * 100);
+        const prior = Math.min(0.55, Number(a.prior ?? 0.55));
+        return `<tr>
+          <td><strong>${esc(a.domain || "core")}</strong>: ${esc(a.statement || a.id)}</td>
+          <td class="mono">&lt;= ${fmtNum(prior, 2)}</td>
+          <td class="mono"><span class="conf-bar"><span class="conf-fill" style="width:${pct}%"></span></span>${pct}%</td>
+          <td class="mono">${esc(a.proven_apps ?? a.apps_applicable ?? 0)}</td>
+          <td><span class="badge ${a.status === "playbook_2apps" ? "badge-teal" : "badge-neutral"}">${esc(a.status || "candidate")}</span></td></tr>`;
+      }).join("") : `<tr><td colspan="5" class="empty-cell">No Bayesian axioms registered yet.</td></tr>`;
+    } catch (_) {
+      expBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load experiments.</td></tr>`;
+      axBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load axioms.</td></tr>`;
+    }
+  }
+
+  function tierBadge(tier) {
+    if (tier === "l0_heal" || tier === "l0") return "badge-teal";
+    if (tier === "suppressed_four_stops") return "badge-terracotta";
+    if (tier === "strong_ai_wake") return "badge-amber";
+    return "badge-cobalt";
+  }
+
+  async function loadGen3Health() {
+    const fBody = $("findings-tbody"), pBody = $("probes-tbody"), iBody = $("incidents-tbody"), rBody = $("rollbacks-tbody");
+    try {
+      const [fData, pData, iData, rData] = await Promise.all([
+        api("/api/gen3/findings"), api("/api/health/probes"), api("/api/health/incidents"), api("/api/health/rollbacks"),
+      ]);
+      const findings = pickList(fData, ["findings", "items", "data"]);
+      fBody.innerHTML = findings.length ? findings.map((f) => `<tr>
+        <td><strong>${esc(f.title || f.fingerprint || f.id)}</strong><div class="mono muted">${esc(f.id)}</div></td>
+        <td class="mono">${esc(f.system_id || "--")}</td>
+        <td><span class="badge ${tierBadge(f.tier_used)}">${esc(f.tier_used || "l0")}</span></td>
+        <td class="mono">${esc(f.state || "detected")}</td>
+        <td>${f.four_stops_action ? `<span class="badge badge-terracotta">LOCKED: ${esc(f.four_stops_action)}</span>` : `<span class="badge badge-neutral">Non-money</span>`}</td></tr>`).join("")
+        : `<tr><td colspan="5" class="empty-cell">No Gen 3 findings recorded.</td></tr>`;
+
+      const probes = pickList(pData, ["probes", "items", "data"]);
+      pBody.innerHTML = probes.length ? probes.map((p) => `<tr>
+        <td><strong>${esc(p.name || p.id)}</strong></td><td class="mono">${esc(p.target || "--")}</td>
+        <td class="mono">${esc(p.last_latency_ms ?? 0)}ms / ${esc(p.slo_latency_ms ?? 500)}ms</td>
+        <td><span class="badge ${p.last_status === "healthy" ? "badge-teal" : p.last_status === "unhealthy" ? "badge-terracotta" : "badge-neutral"}">${esc(p.last_status || "unknown")}</span></td>
+        <td>${p.money_gated ? `<span class="badge badge-terracotta">MONEY LOCK</span>` : `<span class="badge badge-neutral">AUTO</span>`}</td>
+        <td><button type="button" class="btn btn-secondary btn-sm" data-probe-run="${esc(p.id)}">Run Probe</button></td></tr>`).join("")
+        : `<tr><td colspan="6" class="empty-cell">No health probes configured.</td></tr>`;
+
+      const incs = pickList(iData, ["incidents", "items", "data"]);
+      iBody.innerHTML = incs.length ? incs.map((inc) => `<tr>
+        <td><strong>${esc(inc.message || inc.id)}</strong><div class="mono muted">${esc(inc.probe_id || "")}</div></td>
+        <td><span class="badge badge-terracotta">${esc(inc.severity || "degraded")}</span></td>
+        <td class="mono">${esc(inc.rollback_status || "none")}</td></tr>`).join("")
+        : `<tr><td colspan="3" class="empty-cell">No open incidents.</td></tr>`;
+
+      const rbs = pickList(rData, ["rollbacks", "items", "data"]);
+      rBody.innerHTML = rbs.length ? rbs.map((rb) => `<tr>
+        <td class="mono">${esc(rb.probe_id || "--")}</td><td class="mono">${esc(rb.command || "--")}</td>
+        <td><span class="badge ${rb.status === "succeeded" ? "badge-teal" : "badge-amber"}">${esc(rb.status || "blocked")}</span></td></tr>`).join("")
+        : `<tr><td colspan="3" class="empty-cell">No rollback hooks executed.</td></tr>`;
+    } catch (_) {
+      fBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load Gen 3 findings.</td></tr>`;
+      pBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load health probes.</td></tr>`;
+      iBody.innerHTML = `<tr><td colspan="3" class="empty-cell">Unable to load incidents.</td></tr>`;
+      rBody.innerHTML = `<tr><td colspan="3" class="empty-cell">Unable to load rollbacks.</td></tr>`;
+    }
+  }
+
+  async function syncActiveView() {
+    await loadPulse();
+    if (state.view === "overview") await loadApprovals();
+    else if (state.view === "loops") await loadLoops();
+    else if (state.view === "board") await loadBoard();
+    else if (state.view === "otel") await loadOtel();
+    else if (state.view === "experiments") await loadExperiments();
+    else if (state.view === "gen3") await loadGen3Health();
+  }
+
+  function switchView(nextView) {
+    state.view = nextView;
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      const active = btn.dataset.view === nextView;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-current", active ? "page" : "false");
+    });
+    document.querySelectorAll(".view").forEach((sec) => {
+      const active = sec.id === `view-${nextView}`;
+      sec.hidden = !active;
+      sec.classList.toggle("is-active", active);
+    });
+    const nav = $("sidebar-nav");
+    if (nav && nav.classList.contains("is-open")) {
+      nav.classList.remove("is-open");
+      $("btn-nav-toggle").setAttribute("aria-expanded", "false");
+    }
+    syncActiveView();
+  }
+
+  function bindEvents() {
+    $("btn-theme").addEventListener("click", () => {
+      applyTheme((document.documentElement.getAttribute("data-theme") || "dark") === "dark" ? "light" : "dark");
+    });
+    $("btn-nav-toggle").addEventListener("click", () => {
+      const open = $("sidebar-nav").classList.toggle("is-open");
+      $("btn-nav-toggle").setAttribute("aria-expanded", String(open));
+    });
+    $("btn-refresh").addEventListener("click", async () => { await syncActiveView(); pushActivity(`Refreshed ${state.view} view`); });
+    $("btn-kill-switch").addEventListener("click", () => toggleKillSwitch($("ks-reason").value.trim()));
+    $("form-kill-switch").addEventListener("submit", (e) => { e.preventDefault(); toggleKillSwitch($("ks-reason").value.trim()); });
+    document.querySelectorAll(".nav-item").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
+
+    $("btn-tick-due").addEventListener("click", async () => {
+      try { await api("/api/workflows/tick", { method: "POST", body: {} }); pushActivity("Ticked due workflows"); showToast("Due workflows ticked."); await syncActiveView(); }
+      catch (err) { showToast(`Tick failed: ${err.message}`, true); }
+    });
+
+    $("form-workflow").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/api/workflows", { method: "POST", body: {
+          project_id: fd.get("project_id"), name: fd.get("name"), trigger_kind: fd.get("trigger_kind"),
+          cron_interval_ms: Number(fd.get("cron_interval_ms") || 60000), webhook_path: fd.get("webhook_path") || "",
+          step_spec: fd.get("step_spec"), max_retries: Number(fd.get("max_retries") || 3), money_gated: fd.get("money_gated") === "on",
+        } });
+        e.target.reset(); pushActivity("Registered workflow"); showToast("Workflow registered."); await syncActiveView();
+      } catch (err) { showToast(`Register failed: ${err.message}`, true); }
+    });
+
+    $("form-task").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/api/board/tasks", { method: "POST", body: {
+          project_id: fd.get("project_id"), title: fd.get("title"), priority: Number(fd.get("priority") || 50),
+          tags_csv: fd.get("tags_csv") || "", surface: fd.get("surface") || "", why: fd.get("why") || "",
+        } });
+        e.target.reset(); pushActivity("Created board task"); showToast("Task created."); await syncActiveView();
+      } catch (err) { showToast(`Create task failed: ${err.message}`, true); }
+    });
+
+    ["board-search", "board-status", "board-tag"].forEach((id) => {
+      $(id).addEventListener("input", renderTasks);
+      $(id).addEventListener("change", renderTasks);
+    });
+
+    $("btn-ingest-test").addEventListener("click", async () => {
+      const now = Date.now();
+      const lines = [
+        JSON.stringify({ kind: "span", project_id: "freewill", service: "mission-control", name: "ui.smoke", duration_ms: 14.2, status: "ok", ts_ms: now }),
+        JSON.stringify({ kind: "error", project_id: "freewill", service: "mission-control", error_type: "SmokeCheck", message: "operator test signal", ts_ms: now }),
+      ].join("\n");
+      try {
+        await api("/v1/otel/jsonl", { method: "POST", headers: { "Content-Type": "application/x-ndjson" }, body: lines });
+        pushActivity("Ingested test OTel span + error"); showToast("Test OTel signals ingested."); await syncActiveView();
+      } catch (err) { showToast(`OTel ingest failed: ${err.message}`, true); }
+    });
+
+    $("form-bucket").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await api("/api/experiments/bucket", { method: "POST", body: {
+          project_id: fd.get("project_id"), experiment_id: fd.get("experiment_id"), surface: fd.get("surface"), user_id: fd.get("user_id"),
+        } });
+        const box = $("bucket-result");
+        box.textContent = `Assigned arm=${res.arm || "control"} | roll=${res.roll ?? "--"} | subject=${fd.get("user_id")}`;
+        box.hidden = false;
+      } catch (err) { showToast(`Bucketer failed: ${err.message}`, true); }
+    });
+
+    document.addEventListener("click", async (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      try {
+        if (btn.dataset.decide) {
+          const card = btn.closest(".item-card");
+          const token = card ? card.querySelector(".approval-token-input").value.trim() : "";
+          await api("/api/approvals/decide", { method: "POST", body: { id: btn.dataset.id, decision: btn.dataset.decide, approval_token: token } });
+          pushActivity(`Approval ${btn.dataset.id} -> ${btn.dataset.decide}`); showToast(`Approval ${btn.dataset.decide}.`); await syncActiveView();
+        } else if (btn.dataset.wfPause) {
+          await api("/api/workflows/pause", { method: "POST", body: { id: btn.dataset.wfPause, paused: btn.dataset.paused !== "1" } });
+          showToast("Workflow state updated."); await syncActiveView();
+        } else if (btn.dataset.wfTrigger) {
+          await api("/api/workflows/trigger", { method: "POST", body: { id: btn.dataset.wfTrigger } });
+          showToast("Workflow triggered."); await syncActiveView();
+        } else if (btn.dataset.dlqReplay) {
+          await api("/api/workflows/dlq/replay", { method: "POST", body: { id: btn.dataset.dlqReplay } });
+          showToast("Dead-letter run replayed."); await syncActiveView();
+        } else if (btn.dataset.taskClaim) {
+          await api("/api/board/claim", { method: "POST", body: { id: btn.dataset.taskClaim, owner: "operator-ui" } });
+          showToast("Task claimed."); await syncActiveView();
+        } else if (btn.dataset.taskDone) {
+          const card = btn.closest(".item-card");
+          const sha = card ? card.querySelector(".proof-sha-input").value.trim() : "";
+          await api("/api/board/done", { method: "POST", body: { id: btn.dataset.taskDone, proof_sha: sha } });
+          showToast("Task marked done."); await syncActiveView();
+        } else if (btn.dataset.expEval) {
+          const res = await api("/api/experiments/evaluate", { method: "POST", body: { id: btn.dataset.expEval } });
+          showToast(`Evaluation: ${res.decision || res.status || "updated"}`); await syncActiveView();
+        } else if (btn.dataset.probeRun) {
+          const res = await api("/api/health/probes/run", { method: "POST", body: { id: btn.dataset.probeRun } });
+          showToast(`Probe status: ${res.status || res.last_status || "checked"}`); await syncActiveView();
+        }
+      } catch (err) { showToast(err.message, true); }
+    });
+  }
+
+  let savedTheme = "dark";
+  try { savedTheme = localStorage.getItem("freewill_theme") || "dark"; } catch (err) { state.storageWarning = String(err); }
+  applyTheme(savedTheme);
+  bindEvents();
+  pushActivity("Mission Control initialized");
+  syncActiveView();
+  setInterval(loadPulse, 15000);
+})();

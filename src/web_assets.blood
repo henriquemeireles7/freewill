@@ -1,0 +1,54 @@
+namespace freewill
+
+@derive(Eq, Show)
+pub struct WebAsset {
+    pub path: str
+    pub content_type: str
+    pub body: str
+}
+
+priv fn web_asset_favicon_svg() -> str {
+    r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect width="24" height="24" rx="4" fill="#0D1117"/>
+  <rect x="2" y="2" width="20" height="20" rx="3" stroke="#F1F5F9" stroke-width="1.75"/>
+  <path d="M7 8h10M7 12h6M7 16h3" stroke="#3B82F6" stroke-width="2" stroke-linecap="square"/>
+  <circle cx="16.5" cy="15.5" r="2.25" fill="#14B8A6"/>
+</svg>
+"###
+}
+
+pub fn list_web_asset_paths() -> Vec<str> {
+    ["/", "/index.html", "/styles.css", "/app.js", "/favicon.svg"]
+}
+
+pub fn get_web_asset(path: str) -> Option<WebAsset> {
+    if path == "/" || path == "/index.html" {
+        return .Some(WebAsset {
+            path: path.clone(),
+            content_type: "text/html; charset=utf-8",
+            body: web_asset_index_html(),
+        })
+    }
+    if path == "/styles.css" {
+        return .Some(WebAsset {
+            path: "/styles.css",
+            content_type: "text/css; charset=utf-8",
+            body: web_asset_styles_css(),
+        })
+    }
+    if path == "/app.js" {
+        return .Some(WebAsset {
+            path: "/app.js",
+            content_type: "application/javascript; charset=utf-8",
+            body: web_asset_app_js(),
+        })
+    }
+    if path == "/favicon.svg" {
+        return .Some(WebAsset {
+            path: "/favicon.svg",
+            content_type: "image/svg+xml",
+            body: web_asset_favicon_svg(),
+        })
+    }
+    .None
+}

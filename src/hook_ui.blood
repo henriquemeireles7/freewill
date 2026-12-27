@@ -1,6 +1,34 @@
 namespace freewill
 
+@derive(std.Json, Eq, Show)
+priv struct UiAssetsSummary {
+    pub ok: bool = true
+    pub count: i64 = 0i64
+    pub total_bytes: i64 = 0i64
+    pub paths: Vec<str> = []
+}
+
 pub fn dispatch_ui_check(cmd: str, args: [str]) -> Option<str> {
-    let _ = (cmd.len(), args.len())
-    .None
+    let _ = args.len()
+    if cmd != "ui-assets" {
+        return .None
+    }
+    let paths = list_web_asset_paths()
+    let loaded: i64 = 0i64
+    let total_bytes: i64 = 0i64
+    for p in paths {
+        if get_web_asset(p) is .Some(asset) {
+            if !asset.body.is_empty() && !asset.content_type.is_empty() {
+                loaded += 1i64
+                total_bytes += asset.body.len().to_i64()
+            }
+        }
+    }
+    let payload = UiAssetsSummary {
+        ok: loaded == paths.len().to_i64(),
+        count: loaded,
+        total_bytes: total_bytes,
+        paths: paths,
+    }
+    .Some(std.json.encode(payload))
 }

@@ -1,0 +1,88 @@
+namespace freewill
+
+test "web assets list and lookup all five embedded paths" {
+    let paths = list_web_asset_paths()
+    assert paths.len() == 5u64
+    for p in paths {
+        let opt = get_web_asset(p)
+        assert opt is .Some(_)
+        if opt is .Some(asset) {
+            assert asset.path == p
+            assert !asset.content_type.is_empty()
+            assert !asset.body.is_empty()
+        }
+    }
+    assert get_web_asset("/does-not-exist") is .None
+}
+
+test "web assets include required Mission Control UI markers" {
+    let html = get_web_asset("/")
+    assert html is .Some(_)
+    if html is .Some(a) {
+        assert a.content_type == "text/html; charset=utf-8"
+        assert a.body.contains("<!DOCTYPE html>")
+        assert a.body.contains("data-theme=\"dark\"")
+        assert a.body.contains("FOUR-STOPS LOCKED")
+        assert a.body.contains("btn-kill-switch")
+        assert a.body.contains("btn-theme")
+        assert a.body.contains("view-overview")
+        assert a.body.contains("view-loops")
+        assert a.body.contains("view-board")
+        assert a.body.contains("view-otel")
+        assert a.body.contains("view-experiments")
+        assert a.body.contains("view-gen3")
+    }
+
+    let css = get_web_asset("/styles.css")
+    assert css is .Some(_)
+    if css is .Some(a) {
+        assert a.content_type == "text/css; charset=utf-8"
+        assert a.body.contains("[data-theme=\"dark\"]")
+        assert a.body.contains("[data-theme=\"light\"]")
+        assert a.body.contains("#0D1117")
+        assert a.body.contains("#F6F4EF")
+    }
+
+    let js = get_web_asset("/app.js")
+    assert js is .Some(_)
+    if js is .Some(a) {
+        assert a.content_type == "application/javascript; charset=utf-8"
+        assert a.body.contains("/api/pulse")
+        assert a.body.contains("/api/workflows/kill-switch")
+        assert a.body.contains("/api/approvals/decide")
+        assert a.body.contains("/api/board/tasks")
+        assert a.body.contains("/v1/otel/jsonl")
+        assert a.body.contains("/api/experiments/bucket")
+        assert a.body.contains("/api/health/probes/run")
+    }
+
+    let svg = get_web_asset("/favicon.svg")
+    assert svg is .Some(_)
+    if svg is .Some(a) {
+        assert a.content_type == "image/svg+xml"
+        assert a.body.contains("<svg")
+    }
+}
+
+test "embedded web assets match web directory files byte for byte" {
+    provide { std.sys.Host } {
+        let html_disk = std.sys.Fs.read_text("web/index.html")?
+        let css_disk = std.sys.Fs.read_text("web/styles.css")?
+        let js_disk = std.sys.Fs.read_text("web/app.js")?
+        assert web_asset_index_html() == html_disk
+        assert web_asset_styles_css() == css_disk
+        assert web_asset_app_js() == js_disk
+    }
+}
+
+test "dispatch_ui_check handles ui-assets command and ignores unknown" {
+    let empty: Vec<str> = []
+    let hit = dispatch_ui_check("ui-assets", empty.view_of())
+    assert hit is .Some(_)
+    if hit is .Some(json) {
+        assert json.contains("\"ok\":true")
+        assert json.contains("\"count\":5")
+        assert json.contains("\"/index.html\"")
+    }
+    assert dispatch_ui_check("other-cmd", empty.view_of()) is .None
+}
