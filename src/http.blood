@@ -330,6 +330,7 @@ priv fn find_crlf_crlf(bs: [u8]) -> Option<u64> {
 priv fn recv_upto_deadline(
     fd: std.os.Fd, mut buf: std.bytes.Bytes, chunk: u64, deadline_ms: i64,
 ) -> i64 needs { std.sys.Net, std.sys.Clock } {
+    let spins: u64 = 0u64
     loop {
         let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, chunk)?) } catch { e => .Err(e) }
         match got {
@@ -337,7 +338,9 @@ priv fn recv_upto_deadline(
             .Err(std.sys.IoError { kind, .. }) => {
                 if kind is .WouldBlock {
                     if now_ms() >= deadline_ms { return -1i64 }
-                    std.time.sleep(std.time.millis(2i64))
+                    let wait_ns: u64 = if spins < 2u64 { 50_000u64 } else if spins < 6u64 { 200_000u64 } else { 2_000_000u64 }
+                    std.time.sleep(std.time.nanos(wait_ns))
+                    spins += 1u64
                     continue
                 }
                 return 0i64

@@ -431,7 +431,7 @@ priv fn parse_support_sev(args: Option<std.json.Cursor>) -> i64 {
     let n = d_i64(args, "severity", 0i64)
     if n >= 1i64 && n <= 5i64 { return n }
     let s = ascii_lower(d_str(args, "severity", "").trim())
-    if s == "critical" || s == "p0" || s == "p1" { return 4i64 }
+    if s == "critical" || s == "urgent" || s == "p0" || s == "p1" { return 4i64 }
     if s == "high" || s == "p2" { return 3i64 }
     if s == "low" || s == "p4" { return 1i64 }
     2i64

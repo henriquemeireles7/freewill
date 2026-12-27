@@ -58,17 +58,34 @@ pub fn doctor_json() -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } 
     })
 }
 
+priv fn extract_db_flag(args: [str]) -> (str, Vec<str>) needs { std.sys.Env } {
+    let db_path = ""
+    let rest: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--db" && (i + 1u64) < args.len() {
+            db_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            rest.push(args[i].clone())
+            i += 1u64
+        }
+    }
+    let resolved = if db_path.trim().is_empty() { default_db_path() } else { db_path.trim() }
+    (resolved, rest)
+}
+
 priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Poll } {
-    let db_path = default_db_path()
+    let (db_path, clean_rest) = extract_db_flag(rest)
     match move try open_store_retry(db_path) {
         .Ok(db) => {
             let out = if cmd == "pulse" {
                 try { std.json.encode(build_pulse(mut db, now_ms())?) } catch { e => std.json.encode(ErrorPayload { ok: false, error: "${e}" }) }
-            } else if dispatch_loops_health(mut db, cmd, rest) is .Some(res) {
+            } else if dispatch_loops_health(mut db, cmd, clean_rest.view_of()) is .Some(res) {
                 res
-            } else if dispatch_board(mut db, cmd, rest) is .Some(res) {
+            } else if dispatch_board(mut db, cmd, clean_rest.view_of()) is .Some(res) {
                 res
-            } else if dispatch_otel_exp_gen3(mut db, cmd, rest) is .Some(res) {
+            } else if dispatch_otel_exp_gen3(mut db, cmd, clean_rest.view_of()) is .Some(res) {
                 res
             } else {
                 std.json.encode(OkPayload { ok: true, id: "freewill", message: version_str() })
@@ -92,9 +109,12 @@ pub fn main() -> u8 {
         } else if dispatch_ui_check(cmd, rest.view_of()) is .Some(ui_out) {
             "${ui_out}\n"
         } else {
-            "${run_db_command(cmd, rest.view_of())}\n"
+            let res = run_db_command(cmd, rest.view_of())
+            if res.is_empty() { "" } else { "${res}\n" }
         }
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out))
+        if !out.is_empty() {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out))
+        }
         0u8
     }
 }

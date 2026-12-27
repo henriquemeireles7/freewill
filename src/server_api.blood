@@ -423,10 +423,13 @@ priv fn route_support(
     let proj = json_get_str(req.body, "project_id", "freewill")
     let raw_cat = ascii_lower(json_get_str(req.body, "category", "general").trim())
     let category = if raw_cat.is_empty() { "general" } else { raw_cat }
-    let subject = sanitize_text(json_get_str(req.body, "subject", json_get_str(req.body, "title", "")), 160u64)
-    if subject.is_empty() { return .Some(http_error(400u16, "support ticket subject/title is required")) }
-    let detail = json_get_str(req.body, "body", json_get_str(req.body, "message", ""))
-    let is_money = category == "billing" || category == "refund" || category == "payment" || category == "pricing" || category == "payout"
+    let raw_subj = json_get_str(req.body, "summary", json_get_str(req.body, "subject", json_get_str(req.body, "title", "")))
+    let subject = sanitize_text(raw_subj, 160u64)
+    if subject.is_empty() { return .Some(http_error(400u16, "support ticket summary/subject is required")) }
+    let detail = json_get_str(req.body, "body", json_get_str(req.body, "message", raw_subj))
+    let req_money = json_get_bool(req.body, "money_gated", false)
+    let req_heal = json_get_bool(req.body, "auto_heal_allowed", true)
+    let is_money = category == "billing" || category == "refund" || category == "payment" || category == "pricing" || category == "payout" || req_money || !req_heal
     let sys_id = if is_money { "billing" } else { "support" }
     let fs_action = if is_money { if category == "refund" { "refund" } else { "payment" } } else { "" }
     let tags = if is_money { "support,${category},four-stops" } else { "support,${category}" }

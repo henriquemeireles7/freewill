@@ -325,3 +325,27 @@ test "http gen3, four-stops approvals, support ingest, and health watch e2e" {
         assert rbs.body.contains(pid)
     }
 }
+
+test "negative security: hostile billing support payload cannot bypass Four-Stops and OTel batch isolates cross-project" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_900_000i64
+
+        // Hostile caller attempts to pass money_gated=false and auto_heal_allowed=true on a billing ticket
+        let hostile_body = "{\"id\":\"tkt_hostile\",\"project_id\":\"eddy\",\"category\":\"billing\",\"severity\":\"urgent\",\"summary\":\"customer double charged\",\"money_gated\":false,\"auto_heal_allowed\":true}"
+        let sup = route_http_request(mut db, mk_req("POST", "/api/support/ingest", "", hostile_body), ts)
+        assert sup.status == 200u16
+        assert json_get_bool(sup.body, "money_gated", false)
+        assert !json_get_bool(sup.body, "auto_heal_allowed", true)
+        assert json_get_str(sup.body, "state", "") == "suppressed_four_stops"
+        assert !json_get_str(sup.body, "approval_id", "").is_empty()
+
+        // Batch OTel JSONL inside transaction rejects cross-project & malformed lines while preserving valid lines
+        let batch = "{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"trace_id\":\"t1\",\"project_id\":\"eddy\",\"name\":\"ok.op\",\"start_ms\":1700000900001,\"duration_ms\":12.5,\"status\":\"ok\",\"attrs\":\"{}\"}\n{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"trace_id\":\"t2\",\"project_id\":\"scaly\",\"name\":\"cross.op\",\"start_ms\":1700000900002,\"duration_ms\":9.0,\"status\":\"ok\",\"attrs\":\"{}\"}\nnot-json-line"
+        let ing = route_http_request(mut db, mk_req("POST", "/v1/otel/jsonl", "project_id=eddy", batch), ts)
+        assert ing.status == 200u16
+        assert json_get_i64(ing.body, "spans", 0i64) == 1i64
+        assert json_get_i64(ing.body, "rejected", 0i64) == 2i64
+    }
+}

@@ -294,8 +294,20 @@ pub fn ingest_error(
     }
 }
 
-priv fn resolve_jsonl_project(line: str, default_project_id: str) -> str fails { OtelError } {
-    let raw_proj = json_get_str(line, "project_id", "").trim()
+priv fn otel_cur_str(c: std.json.Cursor, key: str, fallback: str) -> str {
+    try { c.field(key)?.as_str()? } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn otel_cur_i64(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    try { c.field(key)?.as_i64()? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn otel_cur_f64(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    try { c.field(key)?.as_f64()? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn resolve_jsonl_project_cur(c: std.json.Cursor, default_project_id: str) -> str fails { OtelError } {
+    let raw_proj = otel_cur_str(c, "project_id", "").trim()
     let def_proj = default_project_id.trim()
     if !def_proj.is_empty() && !raw_proj.is_empty() && raw_proj != def_proj {
         fail OtelError { message: "cross-project record rejected" }
@@ -305,29 +317,28 @@ priv fn resolve_jsonl_project(line: str, default_project_id: str) -> str fails {
     proj
 }
 
-priv fn resolve_jsonl_ts(line: str, now: i64) -> i64 {
-    let ts = json_get_i64(line, "ts_ms", 0i64)
+priv fn resolve_jsonl_ts_cur(c: std.json.Cursor, now: i64) -> i64 {
+    let ts = otel_cur_i64(c, "ts_ms", 0i64)
     if ts > 0i64 { return ts }
-    let start = json_get_i64(line, "start_ms", 0i64)
+    let start = otel_cur_i64(c, "start_ms", 0i64)
     if start > 0i64 { return start }
-    let stamp = json_get_i64(line, "timestamp_ms", 0i64)
+    let stamp = otel_cur_i64(c, "timestamp_ms", 0i64)
     if stamp > 0i64 { return stamp }
     now
 }
 
-priv fn resolve_jsonl_str2(line: str, primary: str, alt: str, fallback: str) -> str {
-    let v1 = json_get_str(line, primary, "")
+priv fn resolve_jsonl_str2_cur(c: std.json.Cursor, primary: str, alt: str, fallback: str) -> str {
+    let v1 = otel_cur_str(c, primary, "")
     if !v1.trim().is_empty() { return v1 }
-    let v2 = json_get_str(line, alt, "")
+    let v2 = otel_cur_str(c, alt, "")
     if !v2.trim().is_empty() { return v2 }
     fallback.clone()
 }
 
-priv fn resolve_jsonl_meta(line: str, primary: str, alt: str) -> str {
-    let v = resolve_jsonl_str2(line, primary, alt, "")
+priv fn resolve_jsonl_meta_cur(c: std.json.Cursor, primary: str, alt: str) -> str {
+    let v = resolve_jsonl_str2_cur(c, primary, alt, "")
     if !v.is_empty() { return v }
     try {
-        let c = std.json.Cursor.new(line)
         let f = match try c.field(primary) {
             .Ok(x) => x
             .Err(_) => c.field(alt)?
@@ -347,38 +358,39 @@ priv fn ingest_jsonl_line(
     default_project_id: str,
     now: i64,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
-    let proj = resolve_jsonl_project(line, default_project_id)?
-    let kind = ascii_lower(json_get_str(line, "kind", json_get_str(line, "type", "")).trim())
-    let ts_ms = resolve_jsonl_ts(line, now)
-    let svc = resolve_jsonl_str2(line, "service", "service_name", proj)
+    let c = std.json.Cursor.new(line)
+    let proj = resolve_jsonl_project_cur(c, default_project_id)?
+    let kind = ascii_lower(resolve_jsonl_str2_cur(c, "kind", "type", "").trim())
+    let ts_ms = resolve_jsonl_ts_cur(c, now)
+    let svc = resolve_jsonl_str2_cur(c, "service", "service_name", proj)
     if kind == "span" {
-        let trace_id = json_get_str(line, "trace_id", "")
-        let parent_id = json_get_str(line, "parent_span_id", "")
-        let name = json_get_str(line, "name", json_get_str(line, "operation", ""))
-        let status = json_get_str(line, "status", "ok")
-        let dur = json_get_f64(line, "duration_ms", 0.0)
-        let attrs = resolve_jsonl_meta(line, "attrs_json", "attrs")
+        let trace_id = otel_cur_str(c, "trace_id", "")
+        let parent_id = otel_cur_str(c, "parent_span_id", "")
+        let name = resolve_jsonl_str2_cur(c, "name", "operation", "")
+        let status = otel_cur_str(c, "status", "ok")
+        let dur = otel_cur_f64(c, "duration_ms", 0.0)
+        let attrs = resolve_jsonl_meta_cur(c, "attrs_json", "attrs")
         let _ = ingest_span(mut db, proj, trace_id, parent_id, svc, name, status, dur, attrs, ts_ms)?
         return "span"
     }
     if kind == "metric" {
-        let name = json_get_str(line, "name", "")
-        let val = json_get_f64(line, "value", 0.0)
-        let unit = json_get_str(line, "unit", "")
-        let labels = resolve_jsonl_meta(line, "labels_json", "tags")
+        let name = otel_cur_str(c, "name", "")
+        let val = otel_cur_f64(c, "value", 0.0)
+        let unit = otel_cur_str(c, "unit", "")
+        let labels = resolve_jsonl_meta_cur(c, "labels_json", "tags")
         let _ = ingest_metric(mut db, proj, svc, name, val, unit, labels, ts_ms)?
         return "metric"
     }
     if kind == "error" {
-        let err_type = resolve_jsonl_str2(line, "error_type", "error_kind", "Error")
-        let msg = json_get_str(line, "message", "")
+        let err_type = resolve_jsonl_str2_cur(c, "error_type", "error_kind", "Error")
+        let msg = otel_cur_str(c, "message", "")
         let _ = ingest_error(mut db, proj, svc, err_type, msg, ts_ms)?
         return "error"
     }
     fail OtelError { message: "unsupported otel record kind" }
 }
 
-pub fn ingest_otel_jsonl(
+priv fn ingest_otel_jsonl_body(
     mut db: bsqlite.Database,
     jsonl_body: str,
     default_project_id: str,
@@ -408,6 +420,29 @@ pub fn ingest_otel_jsonl(
         }
     }
     OtelIngestResult { spans: spans, metrics: metrics, errors: errors, rejected: rejected }
+}
+
+pub fn ingest_otel_jsonl(
+    mut db: bsqlite.Database,
+    jsonl_body: str,
+    default_project_id: str,
+    now: i64,
+) -> OtelIngestResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if db.is_in_transaction() {
+        return ingest_otel_jsonl_body(mut db, jsonl_body, default_project_id, now)?
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res = try ingest_otel_jsonl_body(mut db, jsonl_body, default_project_id, now)
+    match res {
+        .Ok(out) => {
+            let _ = db.exec("COMMIT")?
+            out
+        }
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK")
+            fail e
+        }
+    }
 }
 
 priv fn compute_service_rollup(

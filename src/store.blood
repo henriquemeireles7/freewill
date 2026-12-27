@@ -362,36 +362,55 @@ pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, st
     open_store(db_path)?
 }
 
-priv fn query_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query(sql)?
-    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
-}
-
 pub fn build_pulse(mut db: bsqlite.Database, ts_ms: i64) -> PulseSummary needs { std.sys.Fs } fails { bsqlite.Error } {
-    let ks_rs = db.query("SELECT active, reason FROM fw_control WHERE scope = 'global'")?
-    let ks_active = if ks_rs.rows.is_empty() { false } else { row_bool(ks_rs.rows[0u64], 0u64) }
-    let ks_reason = if ks_rs.rows.is_empty() { "" } else { row_str(ks_rs.rows[0u64], 1u64) }
+    let params: Vec<bsqlite.OwnedVal> = [sql_int(ts_ms)]
+    let sql = """
+        SELECT
+            COALESCE((SELECT active FROM fw_control WHERE scope = 'global' LIMIT 1), 0),
+            COALESCE((SELECT reason FROM fw_control WHERE scope = 'global' LIMIT 1), ''),
+            (SELECT COUNT(*) FROM fw_workflows),
+            (SELECT COUNT(*) FROM fw_workflows WHERE paused = 0),
+            (SELECT COUNT(*) FROM fw_dead_letters WHERE replayed = 0),
+            (SELECT COUNT(*) FROM fw_tasks WHERE status = 'open'),
+            (SELECT COUNT(*) FROM fw_tasks WHERE status = 'in_progress'),
+            (SELECT COUNT(*) FROM fw_tasks WHERE status = 'done'),
+            (SELECT COUNT(*) FROM fw_surface_locks WHERE expires_ms > ?1),
+            (SELECT COUNT(*) FROM fw_otel_spans),
+            (SELECT COUNT(*) FROM fw_otel_errors WHERE spike_alert = 1),
+            (SELECT COUNT(*) FROM fw_experiments WHERE status = 'running'),
+            (SELECT COUNT(*) FROM fw_axioms WHERE status = 'playbook_2apps'),
+            (SELECT COUNT(*) FROM fw_gen3_findings WHERE state = 'healed_at_zero'),
+            (SELECT COUNT(*) FROM fw_gen3_findings WHERE state = 'woken'),
+            (SELECT COUNT(*) FROM fw_approvals WHERE status = 'pending'),
+            (SELECT COUNT(*) FROM fw_health_probes WHERE last_status = 'unhealthy'),
+            (SELECT COUNT(*) FROM fw_health_incidents WHERE status = 'open')
+    """
+    let rs = db.query_params(sql, params.view_of())?
+    if rs.rows.is_empty() {
+        return PulseSummary { ok: true, version: "0.1.0", ts_ms: ts_ms }
+    }
+    let row = rs.rows[0u64]
     PulseSummary {
         ok: true,
         version: "0.1.0",
         ts_ms: ts_ms,
-        kill_switch_active: ks_active,
-        kill_switch_reason: ks_reason,
-        workflows_total: query_count(mut db, "SELECT COUNT(*) FROM fw_workflows")?,
-        workflows_active: query_count(mut db, "SELECT COUNT(*) FROM fw_workflows WHERE paused = 0")?,
-        dlq_open: query_count(mut db, "SELECT COUNT(*) FROM fw_dead_letters WHERE replayed = 0")?,
-        board_open: query_count(mut db, "SELECT COUNT(*) FROM fw_tasks WHERE status = 'open'")?,
-        board_in_progress: query_count(mut db, "SELECT COUNT(*) FROM fw_tasks WHERE status = 'in_progress'")?,
-        board_done: query_count(mut db, "SELECT COUNT(*) FROM fw_tasks WHERE status = 'done'")?,
-        active_locks: query_count(mut db, "SELECT COUNT(*) FROM fw_surface_locks WHERE expires_ms > ${ts_ms}")?,
-        otel_spans: query_count(mut db, "SELECT COUNT(*) FROM fw_otel_spans")?,
-        otel_errors_open: query_count(mut db, "SELECT COUNT(*) FROM fw_otel_errors WHERE spike_alert = 1")?,
-        experiments_active: query_count(mut db, "SELECT COUNT(*) FROM fw_experiments WHERE status = 'running'")?,
-        axioms_playbook: query_count(mut db, "SELECT COUNT(*) FROM fw_axioms WHERE status = 'playbook_2apps'")?,
-        gen3_healed_zero: query_count(mut db, "SELECT COUNT(*) FROM fw_gen3_findings WHERE state = 'healed_at_zero'")?,
-        gen3_woken: query_count(mut db, "SELECT COUNT(*) FROM fw_gen3_findings WHERE state = 'woken'")?,
-        approvals_pending: query_count(mut db, "SELECT COUNT(*) FROM fw_approvals WHERE status = 'pending'")?,
-        probes_unhealthy: query_count(mut db, "SELECT COUNT(*) FROM fw_health_probes WHERE last_status = 'unhealthy'")?,
-        incidents_open: query_count(mut db, "SELECT COUNT(*) FROM fw_health_incidents WHERE status = 'open'")?,
+        kill_switch_active: row_bool(row, 0u64),
+        kill_switch_reason: row_str(row, 1u64),
+        workflows_total: row_i64(row, 2u64),
+        workflows_active: row_i64(row, 3u64),
+        dlq_open: row_i64(row, 4u64),
+        board_open: row_i64(row, 5u64),
+        board_in_progress: row_i64(row, 6u64),
+        board_done: row_i64(row, 7u64),
+        active_locks: row_i64(row, 8u64),
+        otel_spans: row_i64(row, 9u64),
+        otel_errors_open: row_i64(row, 10u64),
+        experiments_active: row_i64(row, 11u64),
+        axioms_playbook: row_i64(row, 12u64),
+        gen3_healed_zero: row_i64(row, 13u64),
+        gen3_woken: row_i64(row, 14u64),
+        approvals_pending: row_i64(row, 15u64),
+        probes_unhealthy: row_i64(row, 16u64),
+        incidents_open: row_i64(row, 17u64),
     }
 }

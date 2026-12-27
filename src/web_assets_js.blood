@@ -317,7 +317,7 @@ pub fn web_asset_app_js() -> str {
       const rbs = pickList(rData, ["rollbacks", "items", "data"]);
       rBody.innerHTML = rbs.length ? rbs.map((rb) => `<tr>
         <td class="mono">${esc(rb.probe_id || "--")}</td><td class="mono">${esc(rb.command || "--")}</td>
-        <td><span class="badge ${rb.status === "succeeded" ? "badge-teal" : "badge-amber"}">${esc(rb.status || "blocked")}</span></td></tr>`).join("")
+        <td><span class="badge ${rb.status === "executed" || rb.status === "succeeded" ? "badge-teal" : rb.status === "blocked_four_stops" ? "badge-terracotta" : "badge-amber"}">${esc(rb.status || "blocked")}</span></td></tr>`).join("")
         : `<tr><td colspan="3" class="empty-cell">No rollback hooks executed.</td></tr>`;
     } catch (_) {
       fBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load Gen 3 findings.</td></tr>`;
