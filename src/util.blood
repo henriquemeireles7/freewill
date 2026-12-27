@@ -1,0 +1,312 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Time, IDs, Hex & SHA-256 Utilities
+// ---------------------------------------------------------------------------
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for b in data {
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 0x0fu8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn u64_to_hex(v: u64) -> str {
+    if v == 0u64 { return "0" }
+    let digits = "0123456789abcdef"
+    let tmp: Vec<u8> = []
+    let x = v
+    while x > 0u64 {
+        tmp.push(digits.byte(x & 15u64))
+        x = x >> 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(tmp.len())
+    let i = tmp.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn make_id(prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let ts = std.sys.Clock.wall().ns
+    let rnd: u64 = try {
+        let bs = std.sys.Random.bytes(8u64)?
+        let acc: u64 = 0u64
+        for b in bs {
+            acc = (acc << 8u64) | b.to_u64()
+        }
+        acc
+    } catch {
+        std.os.Errno { .. } => ts.to_u64()
+    }
+    let mixed = (ts.to_u64() ^ rnd) & 0xFFFF_FFFF_FFFFu64
+    "${prefix}_${u64_to_hex(mixed)}"
+}
+
+pub fn sha256_bytes(input: str) -> [u8; 32] {
+    let bs = std.bytes.of_str(input)
+    std.crypto.sha256(bs.view_of())
+}
+
+pub fn sha256_hex(input: str) -> str {
+    let digest = sha256_bytes(input)
+    bytes_to_hex(digest)
+}
+
+pub fn sha256_short(input: str, hex_chars: u64) -> str {
+    let h = sha256_hex(input)
+    let cut = if hex_chars > h.len() { h.len() } else { hex_chars }
+    h[0u64..cut].clone()
+}
+
+/// Exact 52-bit uniform roll in [0, 1) derived from SHA-256 (IEEE-754 integer precision).
+pub fn sha256_roll_52(input: str) -> f64 {
+    let d = sha256_bytes(input)
+    let v: u64 = (d[0u64].to_u64() << 44u64)
+        | (d[1u64].to_u64() << 36u64)
+        | (d[2u64].to_u64() << 28u64)
+        | (d[3u64].to_u64() << 20u64)
+        | (d[4u64].to_u64() << 12u64)
+        | (d[5u64].to_u64() << 4u64)
+        | ((d[6u64].to_u64() >> 4u64) & 0x0fu64)
+    v.to_f64() / 4503599627370496.0
+}
+
+// ---------------------------------------------------------------------------
+// String, Validation, Redaction & Math Helpers
+// ---------------------------------------------------------------------------
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn is_valid_project_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 { return false }
+    let first = id.byte(0u64)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    let i: u64 = 1u64
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn csv_has_tag(csv: str, needle: str) -> bool {
+    let want = ascii_lower(needle.trim())
+    if want.is_empty() { return false }
+    for part in csv.split(",") {
+        if ascii_lower(part.trim()) == want { return true }
+    }
+    false
+}
+
+/// Detects obvious API keys, tokens, PEM blocks, and email addresses so secrets never leak.
+pub fn contains_sensitive_data(text: str) -> bool {
+    if text.contains("sk_live_") || text.contains("sk_test_") || text.contains("rk_live_") { return true }
+    if text.contains("whsec_") || text.contains("ghp_") || text.contains("github_pat_") { return true }
+    if text.contains("sk-ant-") || text.contains("sk-proj-") || text.contains("AIza") { return true }
+    if text.contains("AKIA") || text.contains("-----BEGIN ") || text.contains("Bearer ") { return true }
+    if text.contains("eyJ") && text.contains(".") { return true }
+    let lower = ascii_lower(text)
+    if lower.contains("@") && (lower.contains(".com") || lower.contains(".io") || lower.contains(".org") || lower.contains(".net")) {
+        return true
+    }
+    false
+}
+
+pub fn sanitize_text(text: str, max_len: u64) -> str {
+    let cleaned = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        let ctrl = (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8
+        cleaned.push_byte(if ctrl { ' ' } else { b })
+        i += 1u64
+    }
+    let trimmed = std.text.from_utf8_lossy(cleaned.view_of()).trim()
+    let capped = if trimmed.len() <= max_len {
+        trimmed
+    } else {
+        let cut = trimmed.floor_char_boundary(max_len)
+        trimmed[0u64..cut].clone()
+    }
+    if contains_sensitive_data(capped) { "[REDACTED]" } else { capped }
+}
+
+pub fn f64_abs(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+pub fn f64_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if !std.f64.is_finite(x) { return x }
+    let g = if x > 1.0 { x * 0.5 } else { 1.0 }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let next = 0.5 * (g + x / g)
+        if f64_abs(next - g) <= 1.0e-15 * std.f64.max(1.0, next) {
+            return next
+        }
+        g = next
+        i += 1u64
+    }
+    g
+}
+
+pub fn round4(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    let scaled = v * 10000.0
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    rounded.to_f64() / 10000.0
+}
+
+// ---------------------------------------------------------------------------
+// bsqlite Value & Row Converters
+// ---------------------------------------------------------------------------
+
+pub fn sql_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+pub fn sql_int(v: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(v)
+}
+
+pub fn sql_real(v: f64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Real(v)
+}
+
+pub fn sql_bool(v: bool) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(if v { 1i64 } else { 0i64 })
+}
+
+pub fn val_to_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => ""
+        .Int(n) => std.text.show(n)
+        .Real(f) => std.text.show(f)
+        .Text(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Blob(bs) => std.text.from_utf8_lossy(bs.view_of())
+    }
+}
+
+pub fn val_to_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n
+        .Real(f) => f.to_i64()
+        .Text(bs) => {
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+        }
+        .Null | .Blob(_) => 0i64
+    }
+}
+
+pub fn val_to_f64(v: bsqlite.OwnedVal) -> f64 {
+    match v {
+        .Real(f) => f
+        .Int(n) => n.to_f64()
+        .Text(bs) => {
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => 0.0 }
+        }
+        .Null | .Blob(_) => 0.0
+    }
+}
+
+pub fn row_str(row: bsqlite.OutRow, idx: u64) -> str {
+    if idx >= row.vals.len() { return "" }
+    val_to_str(row.vals[idx])
+}
+
+pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
+    if idx >= row.vals.len() { return 0i64 }
+    val_to_i64(row.vals[idx])
+}
+
+pub fn row_f64(row: bsqlite.OutRow, idx: u64) -> f64 {
+    if idx >= row.vals.len() { return 0.0 }
+    val_to_f64(row.vals[idx])
+}
+
+pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool {
+    row_i64(row, idx) != 0i64
+}
+
+// ---------------------------------------------------------------------------
+// JSON Cursor Field Helpers
+// ---------------------------------------------------------------------------
+
+pub fn json_get_str(json: str, key: str, fallback: str) -> str {
+    try {
+        let c = std.json.Cursor.new(json)
+        let f = c.field(key)?
+        f.as_str()?
+    } catch {
+        std.json.Bad { .. } => fallback.clone()
+    }
+}
+
+pub fn json_get_i64(json: str, key: str, fallback: i64) -> i64 {
+    try {
+        let c = std.json.Cursor.new(json)
+        let f = c.field(key)?
+        f.as_i64()?
+    } catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+pub fn json_get_f64(json: str, key: str, fallback: f64) -> f64 {
+    try {
+        let c = std.json.Cursor.new(json)
+        let f = c.field(key)?
+        f.as_f64()?
+    } catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+pub fn json_get_bool(json: str, key: str, fallback: bool) -> bool {
+    try {
+        let c = std.json.Cursor.new(json)
+        let f = c.field(key)?
+        f.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+pub fn default_db_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("FREEWILL_DB") is .Some(v) {
+        if !v.trim().is_empty() { return v.trim() }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "${home}/.freewill/freewill.db"
+}

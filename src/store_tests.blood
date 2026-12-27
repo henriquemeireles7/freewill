@@ -1,0 +1,54 @@
+namespace freewill
+
+test "version string and doctor json" {
+    assert version_str() == "freewill 0.1.0"
+    provide { std.sys.Host } {
+        let d = doctor_json()
+        assert d.contains("\"ok\":true")
+        assert d.contains("\"sqlite_ok\":true")
+        assert d.contains("\"four_stops_locked\":true")
+    }
+}
+
+test "store initializes all subsystem tables and builds pulse" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        let res = try build_pulse(mut db, now_ms())
+        bsqlite.Database.close(move db)
+        let pulse = res?
+        assert pulse.ok
+        assert !pulse.kill_switch_active
+        assert pulse.workflows_total == 0i64
+        assert pulse.board_open == 0i64
+        assert pulse.otel_spans == 0i64
+    }
+}
+
+test "util sha256, project_id, redaction, math, and json helpers" {
+    let h1 = sha256_hex("freewill-v1")
+    let h2 = sha256_hex("freewill-v1")
+    assert h1 == h2
+    assert h1.len() == 64u64
+    assert sha256_short("freewill-v1", 12u64).len() == 12u64
+    let roll = sha256_roll_52("proj-a|exp-1|paywall|v1|user-42")
+    assert roll >= 0.0 && roll < 1.0
+    assert is_valid_project_id("eddy-prod")
+    assert !is_valid_project_id("")
+    assert !is_valid_project_id("Bad Upper")
+    assert contains_sensitive_data("token sk_live_abc1234567890")
+    assert contains_sensitive_data("contact alice@example.com")
+    assert !contains_sensitive_data("latency p95=42ms ok")
+    assert sanitize_text("secret ghp_abcdef1234567890", 120u64) == "[REDACTED]"
+    assert csv_has_tag("core, Money , urgent", "money")
+    assert f64_abs(f64_sqrt(9.0) - 3.0) < 1.0e-12
+    assert f64_abs(round4(0.123456) - 0.1235) < 1.0e-9
+    let sample = "{\"name\":\"demo\",\"count\":7,\"rate\":0.25,\"active\":true}"
+    assert json_get_str(sample, "name", "") == "demo"
+    assert json_get_i64(sample, "count", 0i64) == 7i64
+    assert f64_abs(json_get_f64(sample, "rate", 0.0) - 0.25) < 1.0e-9
+    assert json_get_bool(sample, "active", false)
+    provide { std.sys.Host } {
+        let id = make_id("fw")
+        assert id.starts_with("fw_")
+    }
+}

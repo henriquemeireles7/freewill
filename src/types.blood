@@ -1,0 +1,55 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Shared Core Payloads & Pulse
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorPayload {
+    pub ok: bool = false
+    pub error: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OkPayload {
+    pub ok: bool = true
+    pub id: str = ""
+    pub message: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DoctorPayload {
+    pub ok: bool = true
+    pub name: str = "freewill"
+    pub version: str = "0.1.0"
+    pub sqlite_ok: bool = true
+    pub crypto_ok: bool = true
+    pub redaction_ok: bool = true
+    pub four_stops_locked: bool = true
+    pub subsystems: i64 = 6i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PulseSummary {
+    pub ok: bool = true
+    pub version: str = "0.1.0"
+    pub ts_ms: i64 = 0i64
+    pub kill_switch_active: bool = false
+    pub kill_switch_reason: str = ""
+    pub workflows_total: i64 = 0i64
+    pub workflows_active: i64 = 0i64
+    pub dlq_open: i64 = 0i64
+    pub board_open: i64 = 0i64
+    pub board_in_progress: i64 = 0i64
+    pub board_done: i64 = 0i64
+    pub active_locks: i64 = 0i64
+    pub otel_spans: i64 = 0i64
+    pub otel_errors_open: i64 = 0i64
+    pub experiments_active: i64 = 0i64
+    pub axioms_playbook: i64 = 0i64
+    pub gen3_healed_zero: i64 = 0i64
+    pub gen3_woken: i64 = 0i64
+    pub approvals_pending: i64 = 0i64
+    pub probes_unhealthy: i64 = 0i64
+    pub incidents_open: i64 = 0i64
+}

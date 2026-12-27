@@ -1,0 +1,397 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Pure-Blood bsqlite Store (WAL mode, 5s busy timeout, strict project_id)
+// ---------------------------------------------------------------------------
+
+pub const STORE_BUSY_TRIES: i64 = 40i64
+
+pub fn store_busy_backoff(attempt: i64) needs { std.sys.Clock } {
+    let ms = if attempt < 6i64 { 1i64 << attempt } else { 50i64 }
+    std.time.sleep(std.time.millis(ms))
+}
+
+priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = db.query("PRAGMA journal_mode")?
+    if !cur.rows.is_empty() && ascii_lower(row_str(cur.rows[0u64], 0u64)) == "wal" {
+        return
+    }
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+}
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_workflows','fw_tasks','fw_otel_spans','fw_experiments','fw_gen3_findings','fw_health_probes','fw_rollbacks')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 7i64 {
+        return
+    }
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS fw_control (
+            scope TEXT PRIMARY KEY,
+            active INTEGER NOT NULL DEFAULT 0,
+            reason TEXT NOT NULL DEFAULT '',
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS fw_workflows (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            trigger_kind TEXT NOT NULL DEFAULT 'cron',
+            cron_interval_ms INTEGER NOT NULL DEFAULT 60000,
+            webhook_path TEXT NOT NULL DEFAULT '',
+            step_spec TEXT NOT NULL DEFAULT '',
+            max_retries INTEGER NOT NULL DEFAULT 3,
+            paused INTEGER NOT NULL DEFAULT 0,
+            money_gated INTEGER NOT NULL DEFAULT 0,
+            last_run_ms INTEGER NOT NULL DEFAULT 0,
+            next_run_ms INTEGER NOT NULL DEFAULT 0,
+            run_count INTEGER NOT NULL DEFAULT 0,
+            created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_wf_proj ON fw_workflows(project_id, paused, next_run_ms);
+        CREATE INDEX IF NOT EXISTS idx_fw_wf_hook ON fw_workflows(webhook_path);
+
+        CREATE TABLE IF NOT EXISTS fw_workflow_runs (
+            id TEXT PRIMARY KEY,
+            workflow_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL DEFAULT 'queued',
+            attempt INTEGER NOT NULL DEFAULT 0,
+            max_retries INTEGER NOT NULL DEFAULT 3,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            output_text TEXT NOT NULL DEFAULT '',
+            error_msg TEXT NOT NULL DEFAULT '',
+            next_retry_ms INTEGER NOT NULL DEFAULT 0,
+            started_ms INTEGER NOT NULL DEFAULT 0,
+            ended_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_runs_wf ON fw_workflow_runs(workflow_id, status, started_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_dead_letters (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            workflow_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            error_msg TEXT NOT NULL DEFAULT '',
+            replayed INTEGER NOT NULL DEFAULT 0,
+            created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_dlq_open ON fw_dead_letters(replayed, project_id, created_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_tasks (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            parent_id TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            owner TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            priority INTEGER NOT NULL DEFAULT 50,
+            tags_csv TEXT NOT NULL DEFAULT '',
+            surface TEXT NOT NULL DEFAULT '',
+            why TEXT NOT NULL DEFAULT '',
+            result TEXT NOT NULL DEFAULT '',
+            proof_sha TEXT NOT NULL DEFAULT '',
+            unchecked TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0,
+            closed_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_tasks_proj_status ON fw_tasks(project_id, status, priority DESC, updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_tasks_owner ON fw_tasks(owner, status);
+        CREATE INDEX IF NOT EXISTS idx_fw_tasks_parent ON fw_tasks(parent_id);
+
+        CREATE TABLE IF NOT EXISTS fw_task_deps (
+            task_id TEXT NOT NULL,
+            depends_on_id TEXT NOT NULL,
+            PRIMARY KEY (task_id, depends_on_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_deps_on ON fw_task_deps(depends_on_id);
+
+        CREATE TABLE IF NOT EXISTS fw_surface_locks (
+            surface_key TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            acquired_ms INTEGER NOT NULL DEFAULT 0,
+            expires_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_locks_proj ON fw_surface_locks(project_id, expires_ms);
+
+        CREATE TABLE IF NOT EXISTS fw_otel_spans (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            trace_id TEXT NOT NULL,
+            parent_span_id TEXT NOT NULL DEFAULT '',
+            service TEXT NOT NULL,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ok',
+            duration_ms REAL NOT NULL DEFAULT 0.0,
+            attrs_json TEXT NOT NULL DEFAULT '{}',
+            ts_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_spans_proj_svc ON fw_otel_spans(project_id, service, ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_spans_trace ON fw_otel_spans(trace_id);
+
+        CREATE TABLE IF NOT EXISTS fw_otel_metrics (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            service TEXT NOT NULL,
+            name TEXT NOT NULL,
+            value REAL NOT NULL DEFAULT 0.0,
+            unit TEXT NOT NULL DEFAULT '',
+            labels_json TEXT NOT NULL DEFAULT '{}',
+            ts_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_metrics_proj ON fw_otel_metrics(project_id, name, ts_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_otel_errors (
+            fingerprint TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            service TEXT NOT NULL,
+            error_type TEXT NOT NULL,
+            message TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 1,
+            recent_15m INTEGER NOT NULL DEFAULT 1,
+            spike_alert INTEGER NOT NULL DEFAULT 0,
+            first_seen_ms INTEGER NOT NULL DEFAULT 0,
+            last_seen_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_errors_proj ON fw_otel_errors(project_id, spike_alert DESC, last_seen_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_experiments (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            surface TEXT NOT NULL,
+            metric TEXT NOT NULL DEFAULT 'conversion',
+            alpha REAL NOT NULL DEFAULT 0.05,
+            min_per_arm INTEGER NOT NULL DEFAULT 100,
+            max_visitors INTEGER NOT NULL DEFAULT 5000,
+            control_weight INTEGER NOT NULL DEFAULT 50,
+            treatment_weight INTEGER NOT NULL DEFAULT 50,
+            status TEXT NOT NULL DEFAULT 'running',
+            winner TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_exp_proj ON fw_experiments(project_id, status);
+
+        CREATE TABLE IF NOT EXISTS fw_exp_observations (
+            id TEXT PRIMARY KEY,
+            experiment_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            arm TEXT NOT NULL,
+            assigned INTEGER NOT NULL DEFAULT 0,
+            visitors INTEGER NOT NULL DEFAULT 0,
+            conversions INTEGER NOT NULL DEFAULT 0,
+            revenue_cents INTEGER NOT NULL DEFAULT 0,
+            ts_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_exp_obs ON fw_exp_observations(experiment_id, arm);
+
+        CREATE TABLE IF NOT EXISTS fw_axioms (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            domain TEXT NOT NULL,
+            statement TEXT NOT NULL,
+            expected_lift_usd REAL NOT NULL DEFAULT 100.0,
+            apps_applicable INTEGER NOT NULL DEFAULT 1,
+            test_token_cost INTEGER NOT NULL DEFAULT 150000,
+            status TEXT NOT NULL DEFAULT 'candidate',
+            last_tested_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_axioms_proj ON fw_axioms(project_id, domain);
+
+        CREATE TABLE IF NOT EXISTS fw_axiom_evidence (
+            id TEXT PRIMARY KEY,
+            axiom_id TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            app_id TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            ts_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_ax_ev ON fw_axiom_evidence(axiom_id);
+
+        CREATE TABLE IF NOT EXISTS fw_gen3_findings (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            system_id TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            title TEXT NOT NULL,
+            severity INTEGER NOT NULL DEFAULT 2,
+            blocks_sales INTEGER NOT NULL DEFAULT 0,
+            four_stops_action TEXT NOT NULL DEFAULT '',
+            heal_action TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'detected',
+            tier_used TEXT NOT NULL DEFAULT 'l0',
+            context_packet_json TEXT NOT NULL DEFAULT '{}',
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_gen3_fp ON fw_gen3_findings(project_id, fingerprint, created_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_gen3_ledger (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            system_id TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            succeeded INTEGER NOT NULL DEFAULT 1,
+            detail TEXT NOT NULL DEFAULT '',
+            ts_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_ledger_fp ON fw_gen3_ledger(fingerprint, kind, ts_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_gen3_meta_reviews (
+            id TEXT PRIMARY KEY,
+            finding_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            q0_eliminate TEXT NOT NULL DEFAULT '',
+            q1_better_check TEXT NOT NULL DEFAULT '',
+            q2_context_score INTEGER NOT NULL DEFAULT 4,
+            q3_self_heal TEXT NOT NULL DEFAULT '',
+            q4_propagate INTEGER NOT NULL DEFAULT 0,
+            outcome_state TEXT NOT NULL DEFAULT 'meta_reviewed',
+            created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_meta_finding ON fw_gen3_meta_reviews(finding_id);
+
+        CREATE TABLE IF NOT EXISTS fw_approvals (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            finding_id TEXT NOT NULL,
+            action_kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            approval_token TEXT NOT NULL DEFAULT '',
+            decided_by TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            decided_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_approvals_status ON fw_approvals(status, project_id, created_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_health_probes (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'http',
+            target TEXT NOT NULL,
+            slo_latency_ms INTEGER NOT NULL DEFAULT 500,
+            fail_threshold INTEGER NOT NULL DEFAULT 2,
+            consecutive_fails INTEGER NOT NULL DEFAULT 0,
+            money_gated INTEGER NOT NULL DEFAULT 0,
+            rollback_cmd TEXT NOT NULL DEFAULT '',
+            last_status TEXT NOT NULL DEFAULT 'unknown',
+            last_latency_ms INTEGER NOT NULL DEFAULT 0,
+            last_checked_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_probes_proj ON fw_health_probes(project_id, last_status);
+
+        CREATE TABLE IF NOT EXISTS fw_health_incidents (
+            id TEXT PRIMARY KEY,
+            probe_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            severity TEXT NOT NULL DEFAULT 'degraded',
+            status TEXT NOT NULL DEFAULT 'open',
+            message TEXT NOT NULL,
+            rollback_status TEXT NOT NULL DEFAULT 'none',
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            resolved_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_incidents_open ON fw_health_incidents(status, project_id, created_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_rollbacks (
+            id TEXT PRIMARY KEY,
+            probe_id TEXT NOT NULL,
+            incident_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            command TEXT NOT NULL,
+            allowed INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'blocked',
+            output_text TEXT NOT NULL DEFAULT '',
+            ts_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_rollbacks_proj ON fw_rollbacks(project_id, ts_ms DESC);
+    """
+    let _ = db.exec(ddl)?
+}
+
+pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db_path == ":memory:" {
+        let db = bsqlite.Database.open_memory_rw()?
+        let res = try init_schema(mut db)
+        if res is .Err(e) {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+        return db
+    }
+    let _dir_ok: bool = try {
+        let dir = std.path.parent(db_path)?
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        true
+    } catch {
+        std.NotFound { .. } | std.sys.IoError { .. } => false
+    }
+    let db = bsqlite.Database.open_rw(db_path)?
+    db.set_busy_timeout(std.time.millis(5000i64))
+    let res = try enable_wal(mut db)
+    if res is .Ok(_) {
+        res = try init_schema(mut db)
+    }
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: i64 = 0i64
+    while attempt < STORE_BUSY_TRIES {
+        match move try open_store(db_path) {
+            .Ok(db) => { return move db }
+            .Err(.Busy) => store_busy_backoff(attempt)
+            .Err(e) => { fail e }
+        }
+        attempt += 1i64
+    }
+    open_store(db_path)?
+}
+
+priv fn query_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+pub fn build_pulse(mut db: bsqlite.Database, ts_ms: i64) -> PulseSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ks_rs = db.query("SELECT active, reason FROM fw_control WHERE scope = 'global'")?
+    let ks_active = if ks_rs.rows.is_empty() { false } else { row_bool(ks_rs.rows[0u64], 0u64) }
+    let ks_reason = if ks_rs.rows.is_empty() { "" } else { row_str(ks_rs.rows[0u64], 1u64) }
+    PulseSummary {
+        ok: true,
+        version: "0.1.0",
+        ts_ms: ts_ms,
+        kill_switch_active: ks_active,
+        kill_switch_reason: ks_reason,
+        workflows_total: query_count(mut db, "SELECT COUNT(*) FROM fw_workflows")?,
+        workflows_active: query_count(mut db, "SELECT COUNT(*) FROM fw_workflows WHERE paused = 0")?,
+        dlq_open: query_count(mut db, "SELECT COUNT(*) FROM fw_dead_letters WHERE replayed = 0")?,
+        board_open: query_count(mut db, "SELECT COUNT(*) FROM fw_tasks WHERE status = 'open'")?,
+        board_in_progress: query_count(mut db, "SELECT COUNT(*) FROM fw_tasks WHERE status = 'in_progress'")?,
+        board_done: query_count(mut db, "SELECT COUNT(*) FROM fw_tasks WHERE status = 'done'")?,
+        active_locks: query_count(mut db, "SELECT COUNT(*) FROM fw_surface_locks WHERE expires_ms > ${ts_ms}")?,
+        otel_spans: query_count(mut db, "SELECT COUNT(*) FROM fw_otel_spans")?,
+        otel_errors_open: query_count(mut db, "SELECT COUNT(*) FROM fw_otel_errors WHERE spike_alert = 1")?,
+        experiments_active: query_count(mut db, "SELECT COUNT(*) FROM fw_experiments WHERE status = 'running'")?,
+        axioms_playbook: query_count(mut db, "SELECT COUNT(*) FROM fw_axioms WHERE status = 'playbook_2apps'")?,
+        gen3_healed_zero: query_count(mut db, "SELECT COUNT(*) FROM fw_gen3_findings WHERE state = 'healed_at_zero'")?,
+        gen3_woken: query_count(mut db, "SELECT COUNT(*) FROM fw_gen3_findings WHERE state = 'woken'")?,
+        approvals_pending: query_count(mut db, "SELECT COUNT(*) FROM fw_approvals WHERE status = 'pending'")?,
+        probes_unhealthy: query_count(mut db, "SELECT COUNT(*) FROM fw_health_probes WHERE last_status = 'unhealthy'")?,
+        incidents_open: query_count(mut db, "SELECT COUNT(*) FROM fw_health_incidents WHERE status = 'open'")?,
+    }
+}

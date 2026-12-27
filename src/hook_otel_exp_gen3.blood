@@ -1,0 +1,10 @@
+namespace freewill
+
+pub fn dispatch_otel_exp_gen3(
+    mut db: bsqlite.Database,
+    cmd: str,
+    args: [str],
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let _ = (db.changes(), cmd.len(), args.len())
+    .None
+}

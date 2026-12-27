@@ -4,47 +4,97 @@ pub fn version_str() -> str {
     "freewill 0.1.0"
 }
 
-pub fn doctor_json() -> str {
-    "{\"ok\":true,\"name\":\"freewill\",\"version\":\"0.1.0\",\"four_stops_locked\":true}"
-}
-
-pub fn probe_sqlite_memory() -> bool needs { std.sys.Fs } {
-    let opened = try bsqlite.Database.open_rw(":memory:")
-    match opened {
+priv fn self_check_sqlite() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match move try open_store_retry(":memory:") {
         .Ok(db) => {
+            let ok = try {
+                let id = make_id("chk")
+                let params: Vec<bsqlite.OwnedVal> = [sql_text(id), sql_text("freewill"), sql_text("doctor"), sql_text("ping"), sql_real(1.5), sql_int(now_ms())]
+                let _ = db.exec_params("INSERT INTO fw_otel_metrics (id, project_id, service, name, value, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params.view_of())?
+                let rs = db.query("SELECT value, name FROM fw_otel_metrics LIMIT 1")?
+                let v = if rs.rows.is_empty() { 0.0 } else { row_f64(rs.rows[0u64], 0u64) }
+                let _p = build_pulse(mut db, now_ms())?
+                let _b = sql_bool(true)
+                f64_abs(v - 1.5) < 1.0e-6
+            } catch {
+                _ => false
+            }
             bsqlite.Database.close(move db)
-            true
+            ok
         }
         .Err(_) => false
+    }
+}
+
+priv fn self_check_runtime() -> (bool, bool) {
+    let h = sha256_short("freewill-doctor", 12u64)
+    let r = sha256_roll_52("freewill|doctor|check|v1|0")
+    let sq = f64_sqrt(16.0)
+    let rnd = round4(0.12345)
+    let sample = "{\"s\":\"ok\",\"n\":42,\"f\":0.5,\"b\":true}"
+    let j_ok = json_get_str(sample, "s", "") == "ok"
+        && json_get_i64(sample, "n", 0i64) == 42i64
+        && f64_abs(json_get_f64(sample, "f", 0.0) - 0.5) < 1.0e-9
+        && json_get_bool(sample, "b", false)
+    let crypto_ok = h.len() == 12u64 && r >= 0.0 && r < 1.0 && f64_abs(sq - 4.0) < 1.0e-9 && f64_abs(rnd - 0.1235) < 1.0e-9 && j_ok
+    let redaction_ok = is_valid_project_id("freewill")
+        && csv_has_tag("core,health", "health")
+        && sanitize_text("token sk_live_12345", 64u64) == "[REDACTED]"
+    (crypto_ok, redaction_ok)
+}
+
+pub fn doctor_json() -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let sqlite_ok = self_check_sqlite()
+    let (crypto_ok, redaction_ok) = self_check_runtime()
+    std.json.encode(DoctorPayload {
+        ok: sqlite_ok && crypto_ok && redaction_ok,
+        name: "freewill",
+        version: "0.1.0",
+        sqlite_ok: sqlite_ok,
+        crypto_ok: crypto_ok,
+        redaction_ok: redaction_ok,
+        four_stops_locked: true,
+        subsystems: 6i64,
+    })
+}
+
+priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let db_path = default_db_path()
+    match move try open_store_retry(db_path) {
+        .Ok(db) => {
+            let out = if cmd == "pulse" {
+                try { std.json.encode(build_pulse(mut db, now_ms())?) } catch { e => std.json.encode(ErrorPayload { ok: false, error: "${e}" }) }
+            } else if dispatch_loops_health(mut db, cmd, rest) is .Some(res) {
+                res
+            } else if dispatch_board(mut db, cmd, rest) is .Some(res) {
+                res
+            } else if dispatch_otel_exp_gen3(mut db, cmd, rest) is .Some(res) {
+                res
+            } else {
+                std.json.encode(OkPayload { ok: true, id: "freewill", message: version_str() })
+            }
+            bsqlite.Database.close(move db)
+            out
+        }
+        .Err(e) => std.json.encode(ErrorPayload { ok: false, error: "${e}" })
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let is_doctor = args.len() > 0 && args[0] == "doctor"
-        let out = if is_doctor {
+        let cmd = if args.len() > 0u64 { args[0u64].clone() } else { "" }
+        let rest: Vec<str> = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
+        let out = if cmd == "doctor" {
             "${doctor_json()}\n"
-        } else {
+        } else if cmd.is_empty() || cmd == "--version" || cmd == "version" {
             "${version_str()}\n"
+        } else if dispatch_ui_check(cmd, rest.view_of()) is .Some(ui_out) {
+            "${ui_out}\n"
+        } else {
+            "${run_db_command(cmd, rest.view_of())}\n"
         }
         let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out))
-        0
-    }
-}
-
-test "version string is set" {
-    assert version_str() == "freewill 0.1.0"
-}
-
-test "doctor json asserts four stops locked" {
-    let d = doctor_json()
-    assert d.contains("\"ok\":true")
-    assert d.contains("\"four_stops_locked\":true")
-}
-
-test "bsqlite in-memory probe succeeds" {
-    provide { std.sys.Host } {
-        assert probe_sqlite_memory()
+        0u8
     }
 }

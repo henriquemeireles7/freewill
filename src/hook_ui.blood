@@ -1,0 +1,6 @@
+namespace freewill
+
+pub fn dispatch_ui_check(cmd: str, args: [str]) -> Option<str> {
+    let _ = (cmd.len(), args.len())
+    .None
+}
