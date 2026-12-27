@@ -1,10 +1,213 @@
 namespace freewill
 
+// ---------------------------------------------------------------------------
+// CLI Hook for Subsystem 2: Unified Work Board
+// ---------------------------------------------------------------------------
+
+priv fn board_arg(args: [str], idx: u64, fallback: str) -> str {
+    if idx < args.len() { args[idx].clone() } else { fallback.clone() }
+}
+
+priv fn board_err_json(e: BoardError) -> str {
+    std.json.encode(ErrorPayload { ok: false, error: e.message.clone() })
+}
+
+priv fn run_board_create(
+    mut db: bsqlite.Database,
+    payload: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let task = create_task(
+            mut db,
+            json_get_str(payload, "project_id", "freewill"),
+            json_get_str(payload, "parent_id", ""),
+            json_get_str(payload, "title", ""),
+            json_get_str(payload, "owner", ""),
+            json_get_i64(payload, "priority", 50i64),
+            json_get_str(payload, "tags_csv", ""),
+            json_get_str(payload, "surface", ""),
+            json_get_str(payload, "why", ""),
+            now_ms(),
+        )?
+        std.json.encode(task)
+    } catch {
+        e => board_err_json(e)
+    }
+}
+
+priv fn run_board_claim(
+    mut db: bsqlite.Database,
+    payload: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let task = claim_task(
+            mut db,
+            json_get_str(payload, "task_id", ""),
+            json_get_str(payload, "owner", ""),
+            json_get_i64(payload, "lock_ttl_ms", 300_000i64),
+            now_ms(),
+        )?
+        std.json.encode(task)
+    } catch {
+        e => board_err_json(e)
+    }
+}
+
+priv fn run_board_complete(
+    mut db: bsqlite.Database,
+    payload: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let task = complete_task(
+            mut db,
+            json_get_str(payload, "task_id", ""),
+            json_get_str(payload, "owner", ""),
+            json_get_str(payload, "proof_sha", ""),
+            json_get_str(payload, "result", ""),
+            json_get_str(payload, "unchecked", ""),
+            now_ms(),
+        )?
+        std.json.encode(task)
+    } catch {
+        e => board_err_json(e)
+    }
+}
+
+priv fn run_board_search(
+    mut db: bsqlite.Database,
+    payload: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let res = search_tasks(
+            mut db,
+            json_get_str(payload, "project_id", ""),
+            json_get_str(payload, "status", ""),
+            json_get_str(payload, "owner", ""),
+            json_get_str(payload, "tag", ""),
+            json_get_str(payload, "query", ""),
+            json_get_i64(payload, "limit", 100i64),
+        )?
+        std.json.encode(res)
+    } catch {
+        e => board_err_json(e)
+    }
+}
+
+priv fn run_board_locks(
+    mut db: bsqlite.Database,
+    cmd: str,
+    payload: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if cmd == "board-lock-acquire" {
+        let out = try {
+            let lock = acquire_surface_lock(
+                mut db,
+                json_get_str(payload, "project_id", "freewill"),
+                json_get_str(payload, "surface_key", ""),
+                json_get_str(payload, "task_id", ""),
+                json_get_str(payload, "owner", ""),
+                json_get_i64(payload, "ttl_ms", 300_000i64),
+                now_ms(),
+            )?
+            std.json.encode(lock)
+        } catch {
+            e => board_err_json(e)
+        }
+        return .Some(out)
+    }
+    if cmd == "board-lock-release" {
+        let out = try {
+            let released = release_surface_lock(
+                mut db,
+                json_get_str(payload, "project_id", "freewill"),
+                json_get_str(payload, "surface_key", ""),
+                json_get_str(payload, "owner", ""),
+            )?
+            std.json.encode(OkPayload { ok: released, id: json_get_str(payload, "surface_key", ""), message: if released { "released" } else { "not_found" } })
+        } catch {
+            e => board_err_json(e)
+        }
+        return .Some(out)
+    }
+    if cmd == "board-lock-list" {
+        let out = try {
+            let locks = list_surface_locks(mut db, json_get_str(payload, "project_id", ""), now_ms())?
+            std.json.encode(locks)
+        } catch {
+            e => board_err_json(e)
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn run_board_deps(
+    mut db: bsqlite.Database,
+    cmd: str,
+    payload: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if cmd == "board-dep-add" {
+        let out = try {
+            let rec = add_task_dep(
+                mut db,
+                json_get_str(payload, "task_id", ""),
+                json_get_str(payload, "depends_on_id", ""),
+            )?
+            std.json.encode(rec)
+        } catch {
+            e => board_err_json(e)
+        }
+        return .Some(out)
+    }
+    if cmd == "board-dep-list" {
+        let out = try {
+            let deps = list_task_deps(mut db, json_get_str(payload, "task_id", ""))?
+            std.json.encode(deps)
+        } catch {
+            e => board_err_json(e)
+        }
+        return .Some(out)
+    }
+    if cmd == "board-get" {
+        let out = try {
+            let task = get_task(mut db, json_get_str(payload, "task_id", ""))?
+            std.json.encode(task)
+        } catch {
+            e => board_err_json(e)
+        }
+        return .Some(out)
+    }
+    if cmd == "board-subtasks" {
+        let out = try {
+            let subs = list_subtasks(mut db, json_get_str(payload, "parent_id", ""))?
+            std.json.encode(subs)
+        } catch {
+            e => board_err_json(e)
+        }
+        return .Some(out)
+    }
+    .None
+}
+
 pub fn dispatch_board(
     mut db: bsqlite.Database,
     cmd: str,
     args: [str],
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let _ = (db.changes(), cmd.len(), args.len())
-    .None
+    let payload = board_arg(args, 0u64, "{}")
+    if cmd == "board-create" { return .Some(run_board_create(mut db, payload)) }
+    if cmd == "board-claim" { return .Some(run_board_claim(mut db, payload)) }
+    if cmd == "board-complete" { return .Some(run_board_complete(mut db, payload)) }
+    if cmd == "board-search" { return .Some(run_board_search(mut db, payload)) }
+    if cmd == "board-pulse" {
+        let out = try {
+            let p = get_board_pulse(mut db, json_get_str(payload, "project_id", ""), now_ms())?
+            std.json.encode(p)
+        } catch {
+            e => board_err_json(e)
+        }
+        return .Some(out)
+    }
+    if run_board_deps(mut db, cmd, payload) is .Some(res) { return .Some(res) }
+    run_board_locks(mut db, cmd, payload)
 }

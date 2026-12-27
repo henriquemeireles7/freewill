@@ -1,0 +1,230 @@
+namespace freewill
+
+test "board crud, validation, sanitization, and sub-tasks" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let bad_proj = try create_task(mut db, "Bad Project!", "", "Title", "alice", 50i64, "", "", "", 1000i64)
+        assert bad_proj.is_err()
+
+        let bad_title = try create_task(mut db, "eddy", "", "   ", "alice", 50i64, "", "", "", 1000i64)
+        assert bad_title.is_err()
+
+        let parent = create_task(mut db, "eddy", "", "Launch checkout v2", "eddy-ceo", 90i64, "core, revenue", "checkout", "Ship faster flow", 1000i64)?
+        assert parent.id.starts_with("tsk_")
+        assert parent.status == "open"
+        assert parent.priority == 90i64
+
+        let fetched = get_task(mut db, parent.id)?
+        assert fetched == parent
+
+        let child1 = create_task(mut db, "eddy", parent.id, "Wire tax calc", "", 80i64, "backend,tax", "src/tax.blood", "Secret token sk_live_secret123", 1010i64)?
+        assert child1.parent_id == parent.id
+        assert child1.why == "[REDACTED]"
+
+        let child2 = create_task(mut db, "eddy", parent.id, "Add receipt UI", "", 70i64, "ui,frontend", "web/receipt.html", "Mobile polish", 1020i64)?
+        let subs = list_subtasks(mut db, parent.id)?
+        assert subs.len() == 2u64
+        assert subs[0u64].id == child1.id
+        assert subs[1u64].id == child2.id
+
+        let cross_parent = try create_task(mut db, "stucky", parent.id, "Wrong tenant child", "", 50i64, "", "", "", 1030i64)
+        assert cross_parent.is_err()
+    }
+}
+
+test "board dag dependencies block claim until done and reject cycles" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let a = create_task(mut db, "freewill", "", "Task A", "", 90i64, "dag", "", "Root step", 1000i64)?
+        let b = create_task(mut db, "freewill", "", "Task B", "", 80i64, "dag", "", "Depends on A", 1010i64)?
+        let c = create_task(mut db, "freewill", "", "Task C", "", 70i64, "dag", "", "Depends on B", 1020i64)?
+
+        let self_dep = try add_task_dep(mut db, a.id, a.id)
+        assert self_dep.is_err()
+
+        let r1 = add_task_dep(mut db, b.id, a.id)?
+        assert r1.task_id == b.id && r1.depends_on_id == a.id
+        let r2 = add_task_dep(mut db, c.id, b.id)?
+        assert r2.task_id == c.id && r2.depends_on_id == b.id
+
+        let cycle = try add_task_dep(mut db, a.id, c.id)
+        match cycle {
+            .Err(e) => assert e.message.contains("cycle detected")
+            .Ok(_) => assert false
+        }
+
+        let b_deps = list_task_deps(mut db, b.id)?
+        assert b_deps.len() == 1u64 && b_deps[0u64] == a.id
+
+        let blocked_claim = try claim_task(mut db, b.id, "agent-1", 60_000i64, 2000i64)
+        match blocked_claim {
+            .Err(e) => assert e.message.contains("blocked by unmet dependency: ${a.id}")
+            .Ok(_) => assert false
+        }
+
+        let pulse_before = get_board_pulse(mut db, "freewill", 2000i64)?
+        assert pulse_before.open_count == 3i64
+        assert pulse_before.blocked_count == 2i64
+
+        let claimed_a = claim_task(mut db, a.id, "agent-1", 60_000i64, 2050i64)?
+        assert claimed_a.status == "in_progress"
+        let done_a = complete_task(mut db, a.id, "agent-1", "deadbeef1234", "A done", "none", 2100i64)?
+        assert done_a.status == "done"
+        assert done_a.proof_sha == "deadbeef1234"
+        assert done_a.result == "A done"
+        assert done_a.unchecked == "none"
+        assert done_a.closed_ms == 2100i64
+
+        let claimed_b = claim_task(mut db, b.id, "agent-2", 60_000i64, 2200i64)?
+        assert claimed_b.status == "in_progress"
+        assert claimed_b.owner == "agent-2"
+
+        let double_claim = try claim_task(mut db, b.id, "agent-3", 60_000i64, 2250i64)
+        assert double_claim.is_err()
+
+        let wrong_owner_done = try complete_task(mut db, b.id, "agent-3", "0000", "hijack", "", 2260i64)
+        assert wrong_owner_done.is_err()
+
+        let d = create_task(mut db, "freewill", "", "Task D diamond", "", 60i64, "dag", "", "Depends on B and C", 2300i64)?
+        let _ = add_task_dep(mut db, d.id, b.id)?
+        let _ = add_task_dep(mut db, d.id, c.id)?
+        let diamond_cycle = try add_task_dep(mut db, a.id, d.id)
+        match diamond_cycle {
+            .Err(e) => assert e.message.contains("cycle detected")
+            .Ok(_) => assert false
+        }
+        let _ = complete_task(mut db, b.id, "agent-2", "bb1122", "B done", "none", 2350i64)?
+        let still_blocked = try claim_task(mut db, d.id, "agent-4", 60_000i64, 2360i64)
+        match still_blocked {
+            .Err(e) => assert e.message.contains("blocked by unmet dependency: ${c.id}")
+            .Ok(_) => assert false
+        }
+        let _ = claim_task(mut db, c.id, "agent-4", 60_000i64, 2370i64)?
+        let _ = complete_task(mut db, c.id, "agent-4", "cc3344", "C done", "none", 2380i64)?
+        let claimed_d = claim_task(mut db, d.id, "agent-4", 60_000i64, 2390i64)?
+        assert claimed_d.status == "in_progress"
+    }
+}
+
+test "board surface collision locks block second agent, handle expiry, and auto-release on complete" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let t1 = create_task(mut db, "scaly", "", "Refactor pricing card", "", 80i64, "ui", "web/pricing.tsx", "Fix contrast", 1000i64)?
+        let t2 = create_task(mut db, "scaly", "", "Tweak pricing copy", "", 75i64, "copy", "web/pricing.tsx", "Clarify CTA", 1010i64)?
+
+        let c1 = claim_task(mut db, t1.id, "agent-alpha", 10_000i64, 5000i64)?
+        assert c1.status == "in_progress"
+
+        let locks = list_surface_locks(mut db, "scaly", 5000i64)?
+        assert locks.len() == 1u64
+        assert locks[0u64].surface_key == "scaly:web/pricing.tsx"
+        assert locks[0u64].owner == "agent-alpha"
+        assert locks[0u64].task_id == t1.id
+
+        let conflict = try claim_task(mut db, t2.id, "agent-beta", 10_000i64, 6000i64)
+        assert conflict.is_err()
+
+        let wrong_release = release_surface_lock(mut db, "scaly", "web/pricing.tsx", "agent-beta")?
+        assert !wrong_release
+
+        let done1 = complete_task(mut db, t1.id, "agent-alpha", "abc123456789", "Contrast fixed", "mobile safari", 7000i64)?
+        assert done1.status == "done"
+        assert done1.proof_sha == "abc123456789"
+
+        let locks_after_done = list_surface_locks(mut db, "scaly", 7000i64)?
+        assert locks_after_done.is_empty()
+
+        let c2 = claim_task(mut db, t2.id, "agent-beta", 5000i64, 7100i64)?
+        assert c2.status == "in_progress"
+        assert c2.owner == "agent-beta"
+
+        let expired_takeover = acquire_surface_lock(mut db, "scaly", "web/pricing.tsx", "tsk_manual", "agent-gamma", 5000i64, 15_000i64)?
+        assert expired_takeover.owner == "agent-gamma"
+        assert expired_takeover.expires_ms == 20_000i64
+
+        let same_owner_other_task = try acquire_surface_lock(mut db, "scaly", "web/pricing.tsx", "tsk_other", "agent-gamma", 5000i64, 16_000i64)
+        assert same_owner_other_task.is_err()
+
+        let renewed = acquire_surface_lock(mut db, "scaly", "web/pricing.tsx", "tsk_manual", "agent-gamma", 8000i64, 16_000i64)?
+        assert renewed.expires_ms == 24_000i64
+
+        let force_rel = release_surface_lock(mut db, "scaly", "web/pricing.tsx", "")?
+        assert force_rel
+    }
+}
+
+test "board multi-tag filtering, proof sha search, and 250-task speed under 50ms" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let i: i64 = 0i64
+        while i < 250i64 {
+            let proj = if i % 5i64 == 0i64 { "other" } else { "freewill" }
+            let tags = if i % 10i64 == 0i64 { "perf,backend,urgent" } else { "chore,queue" }
+            let surf = if i % 25i64 == 0i64 { "src/board.blood" } else { "src/misc.blood" }
+            let title = if i == 42i64 { "Optimize Linear Search Index" } else { "Batch task number ${i}" }
+            let t = create_task(mut db, proj, "", title, "worker-${i % 4i64}", (i % 100i64), tags, surf, "Benchmark row ${i}", 10_000i64 + i)?
+            if i == 42i64 {
+                let _ = complete_task(mut db, t.id, "worker-2", "9f8e7d6c5b4a", "Indexed cleanly", "none", 20_000i64)?
+            }
+            i += 1i64
+        }
+
+        let tag_res = search_tasks(mut db, "freewill", "open", "", "URGENT", "", 50i64)?
+        assert tag_res.total == 0i64
+        assert tag_res.query_ms < 50i64
+
+        let all_urgent = search_tasks(mut db, "", "", "", "urgent", "", 50i64)?
+        assert all_urgent.total == 25i64
+        assert all_urgent.tasks.len() == 25u64
+        assert all_urgent.query_ms < 50i64
+
+        let q_res = search_tasks(mut db, "freewill", "done", "", "", "linear search", 10i64)?
+        assert q_res.total == 1i64
+        assert q_res.tasks.len() == 1u64
+        assert q_res.tasks[0u64].proof_sha == "9f8e7d6c5b4a"
+        assert q_res.query_ms < 50i64
+
+        let sha_res = search_tasks(mut db, "freewill", "", "", "", "9f8e7d6c", 10i64)?
+        assert sha_res.total == 1i64
+        assert sha_res.query_ms < 50i64
+
+        let full_res = search_tasks(mut db, "freewill", "open", "", "", "", 25i64)?
+        assert full_res.total == 199i64
+        assert full_res.tasks.len() == 25u64
+        assert full_res.query_ms < 50i64
+
+        let pulse = get_board_pulse(mut db, "freewill", 25_000i64)?
+        assert pulse.open_count == 199i64
+        assert pulse.done_count == 1i64
+        assert pulse.in_progress_count == 0i64
+        assert pulse.query_ms < 50i64
+    }
+}
+
+test "dispatch_board handles cli commands cleanly" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let args1: Vec<str> = ["{\"project_id\":\"freewill\",\"title\":\"CLI task\",\"surface\":\"cli/main\"}"]
+        let created_json = dispatch_board(mut db, "board-create", args1.view_of()) ?? ""
+        assert created_json.contains("\"status\":\"open\"")
+        let tid = json_get_str(created_json, "id", "")
+        assert tid.starts_with("tsk_")
+
+        let args_pulse: Vec<str> = ["{\"project_id\":\"freewill\"}"]
+        let pulse_json = dispatch_board(mut db, "board-pulse", args_pulse.view_of()) ?? ""
+        assert pulse_json.contains("\"open_count\":1")
+
+        let unknown = dispatch_board(mut db, "not-a-board-cmd", args_pulse.view_of())
+        assert unknown.is_none()
+    }
+}

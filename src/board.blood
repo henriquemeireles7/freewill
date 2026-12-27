@@ -1,0 +1,476 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Subsystem 2: Unified Work Board (Linear Parity)
+// Tasks, sub-tasks, DAG cycle-checked deps, multi-tags, atomic claim/done,
+// proof SHAs, surface collision locks, and <50ms indexed search & pulse.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct BoardError {
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardTask {
+    pub id: str
+    pub project_id: str
+    pub parent_id: str
+    pub title: str
+    pub owner: str
+    pub status: str
+    pub priority: i64
+    pub tags_csv: str
+    pub surface: str
+    pub why: str
+    pub result: str
+    pub proof_sha: str
+    pub unchecked: str
+    pub created_ms: i64
+    pub updated_ms: i64
+    pub closed_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskDepRecord {
+    pub task_id: str
+    pub depends_on_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SurfaceLock {
+    pub surface_key: str
+    pub project_id: str
+    pub task_id: str
+    pub owner: str
+    pub acquired_ms: i64
+    pub expires_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardPulse {
+    pub project_id: str
+    pub open_count: i64
+    pub in_progress_count: i64
+    pub blocked_count: i64
+    pub done_count: i64
+    pub active_locks: i64
+    pub query_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardSearchResult {
+    pub tasks: Vec<BoardTask>
+    pub total: i64
+    pub query_ms: i64
+}
+
+const TASK_COLS: str = "id, project_id, parent_id, title, owner, status, priority, tags_csv, surface, why, result, proof_sha, unchecked, created_ms, updated_ms, closed_ms"
+
+priv fn board_err(msg: str) -> BoardError {
+    BoardError { message: msg.clone() }
+}
+
+priv fn db_exec_board(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { BoardError } {
+    try { db.exec_params(sql, params)? } catch { e => fail board_err(bsqlite.error_text(e)) }
+}
+
+priv fn db_query_board(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { BoardError } {
+    try { db.query_params(sql, params)? } catch { e => fail board_err(bsqlite.error_text(e)) }
+}
+
+priv fn row_to_task(row: bsqlite.OutRow) -> BoardTask {
+    BoardTask {
+        id: row_str(row, 0u64), project_id: row_str(row, 1u64), parent_id: row_str(row, 2u64),
+        title: row_str(row, 3u64), owner: row_str(row, 4u64), status: row_str(row, 5u64),
+        priority: row_i64(row, 6u64), tags_csv: row_str(row, 7u64), surface: row_str(row, 8u64),
+        why: row_str(row, 9u64), result: row_str(row, 10u64), proof_sha: row_str(row, 11u64),
+        unchecked: row_str(row, 12u64), created_ms: row_i64(row, 13u64),
+        updated_ms: row_i64(row, 14u64), closed_ms: row_i64(row, 15u64),
+    }
+}
+
+priv fn row_to_lock(row: bsqlite.OutRow) -> SurfaceLock {
+    SurfaceLock {
+        surface_key: row_str(row, 0u64), project_id: row_str(row, 1u64), task_id: row_str(row, 2u64),
+        owner: row_str(row, 3u64), acquired_ms: row_i64(row, 4u64), expires_ms: row_i64(row, 5u64),
+    }
+}
+
+priv fn make_lock_key(project_id: str, surface_key: str) -> str {
+    let prefix = "${project_id}:"
+    if surface_key.starts_with(prefix) { surface_key.clone() } else { "${prefix}${surface_key}" }
+}
+
+priv fn fetch_task_or_err(mut db: bsqlite.Database, task_id: str) -> BoardTask needs { std.sys.Fs } fails { BoardError } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(task_id)]
+    let rs = db_query_board(mut db, "SELECT ${TASK_COLS} FROM fw_tasks WHERE id = ?1", params.view_of())?
+    if rs.rows.is_empty() { fail board_err("task not found: ${task_id}") }
+    row_to_task(rs.rows[0u64])
+}
+
+pub fn get_task(mut db: bsqlite.Database, task_id: str) -> BoardTask needs { std.sys.Fs } fails { BoardError } {
+    let tid = task_id.trim()
+    if tid.is_empty() { fail board_err("task_id is required") }
+    fetch_task_or_err(mut db, tid)?
+}
+
+pub fn list_subtasks(mut db: bsqlite.Database, parent_id: str) -> Vec<BoardTask> needs { std.sys.Fs } fails { BoardError } {
+    let pid = parent_id.trim()
+    if pid.is_empty() { return [] }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(pid)]
+    let rs = db_query_board(mut db, "SELECT ${TASK_COLS} FROM fw_tasks WHERE parent_id = ?1 ORDER BY priority DESC, updated_ms DESC", params.view_of())?
+    let out: Vec<BoardTask> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows { out.push(row_to_task(row)) }
+    out
+}
+
+pub fn create_task(
+    mut db: bsqlite.Database, project_id: str, parent_id: str, title: str,
+    owner: str, priority: i64, tags_csv: str, surface: str, why: str, now: i64,
+) -> BoardTask needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { BoardError } {
+    if !is_valid_project_id(project_id) { fail board_err("invalid project_id: ${project_id}") }
+    let clean_title = sanitize_text(title, 240u64)
+    if clean_title.is_empty() { fail board_err("task title is required") }
+    let clean_parent = sanitize_text(parent_id, 128u64)
+    if !clean_parent.is_empty() {
+        let parent = fetch_task_or_err(mut db, clean_parent)?
+        if parent.project_id != project_id { fail board_err("parent task belongs to a different project") }
+    }
+    let clean_owner = sanitize_text(owner, 120u64)
+    let clean_tags = sanitize_text(tags_csv, 400u64)
+    let clean_surface = sanitize_text(surface, 200u64)
+    let clean_why = sanitize_text(why, 1000u64)
+    let id = make_id("tsk")
+    let sql = "INSERT INTO fw_tasks (id, project_id, parent_id, title, owner, status, priority, tags_csv, surface, why, result, proof_sha, unchecked, created_ms, updated_ms, closed_ms) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, '', '', '', ?10, ?11, 0)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(project_id.clone()), sql_text(clean_parent.clone()),
+        sql_text(clean_title.clone()), sql_text(clean_owner.clone()), sql_int(priority),
+        sql_text(clean_tags.clone()), sql_text(clean_surface.clone()), sql_text(clean_why.clone()),
+        sql_int(now), sql_int(now),
+    ]
+    let _ = db_exec_board(mut db, sql, params.view_of())?
+    BoardTask {
+        id: id, project_id: project_id.clone(), parent_id: clean_parent, title: clean_title,
+        owner: clean_owner, status: "open", priority: priority, tags_csv: clean_tags,
+        surface: clean_surface, why: clean_why, result: "", proof_sha: "", unchecked: "",
+        created_ms: now, updated_ms: now, closed_ms: 0i64,
+    }
+}
+
+priv fn has_dep_path(mut db: bsqlite.Database, start_id: str, target_id: str) -> bool needs { std.sys.Fs } fails { BoardError } {
+    let visited = Set.new<str>()
+    let queue: Vec<str> = [start_id.clone()]
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1u64
+        if cur == target_id { return true }
+        if visited.contains(cur) { continue }
+        let _ = visited.insert(cur.clone())
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(cur)]
+        let rs = db_query_board(mut db, "SELECT depends_on_id FROM fw_task_deps WHERE task_id = ?1", params.view_of())?
+        for row in rs.rows {
+            let nxt = row_str(row, 0u64)
+            if !visited.contains(nxt) { queue.push(nxt) }
+        }
+    }
+    false
+}
+
+pub fn add_task_dep(mut db: bsqlite.Database, task_id: str, depends_on_id: str) -> TaskDepRecord needs { std.sys.Fs } fails { BoardError } {
+    let tid = task_id.trim()
+    let dep = depends_on_id.trim()
+    if tid.is_empty() || dep.is_empty() { fail board_err("task_id and depends_on_id are required") }
+    if tid == dep { fail board_err("self-dependency is not allowed") }
+    let task = fetch_task_or_err(mut db, tid)?
+    let dep_task = fetch_task_or_err(mut db, dep)?
+    if task.project_id != dep_task.project_id { fail board_err("cross-project task dependency is not allowed") }
+    if has_dep_path(mut db, dep, tid)? { fail board_err("cycle detected: ${tid} -> ${dep}") }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(tid.clone()), sql_text(dep.clone())]
+    let _ = db_exec_board(mut db, "INSERT OR IGNORE INTO fw_task_deps (task_id, depends_on_id) VALUES (?1, ?2)", params.view_of())?
+    TaskDepRecord { task_id: tid, depends_on_id: dep }
+}
+
+pub fn list_task_deps(mut db: bsqlite.Database, task_id: str) -> Vec<str> needs { std.sys.Fs } fails { BoardError } {
+    let tid = task_id.trim()
+    if tid.is_empty() { return [] }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(tid)]
+    let rs = db_query_board(mut db, "SELECT depends_on_id FROM fw_task_deps WHERE task_id = ?1 ORDER BY depends_on_id ASC", params.view_of())?
+    let deps: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows { deps.push(row_str(row, 0u64)) }
+    deps
+}
+
+priv fn acquire_surface_lock_in_tx(
+    mut db: bsqlite.Database, project_id: str, surface_key: str,
+    task_id: str, owner: str, ttl_ms: i64, now: i64,
+) -> SurfaceLock needs { std.sys.Fs } fails { BoardError } {
+    if !is_valid_project_id(project_id) { fail board_err("invalid project_id: ${project_id}") }
+    let clean_surface = sanitize_text(surface_key, 200u64)
+    let clean_owner = sanitize_text(owner, 120u64)
+    let clean_task = sanitize_text(task_id, 128u64)
+    if clean_surface.is_empty() || clean_owner.is_empty() { fail board_err("surface_key and owner are required") }
+    if ttl_ms <= 0i64 { fail board_err("lock ttl_ms must be positive") }
+    let full_key = make_lock_key(project_id, clean_surface)
+    let check_params: Vec<bsqlite.OwnedVal> = [sql_text(full_key.clone())]
+    let rs = db_query_board(mut db, "SELECT task_id, owner, expires_ms FROM fw_surface_locks WHERE surface_key = ?1", check_params.view_of())?
+    if !rs.rows.is_empty() {
+        let holder_task = row_str(rs.rows[0u64], 0u64)
+        let holder_owner = row_str(rs.rows[0u64], 1u64)
+        let holder_exp = row_i64(rs.rows[0u64], 2u64)
+        if holder_exp > now && (holder_owner != clean_owner || holder_task != clean_task) {
+            fail board_err("surface lock active on ${full_key} held by ${holder_owner} (task ${holder_task})")
+        }
+        let del_params: Vec<bsqlite.OwnedVal> = [sql_text(full_key.clone())]
+        let _ = db_exec_board(mut db, "DELETE FROM fw_surface_locks WHERE surface_key = ?1", del_params.view_of())?
+    }
+    let expires_ms = now + ttl_ms
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        sql_text(full_key.clone()), sql_text(project_id.clone()), sql_text(clean_task.clone()),
+        sql_text(clean_owner.clone()), sql_int(now), sql_int(expires_ms),
+    ]
+    let _ = db_exec_board(mut db, "INSERT INTO fw_surface_locks (surface_key, project_id, task_id, owner, acquired_ms, expires_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", ins_params.view_of())?
+    SurfaceLock {
+        surface_key: full_key, project_id: project_id.clone(), task_id: clean_task,
+        owner: clean_owner, acquired_ms: now, expires_ms: expires_ms,
+    }
+}
+
+pub fn acquire_surface_lock(
+    mut db: bsqlite.Database, project_id: str, surface_key: str,
+    task_id: str, owner: str, ttl_ms: i64, now: i64,
+) -> SurfaceLock needs { std.sys.Fs } fails { BoardError } {
+    try {
+        db.transaction_immediate(|mut tx| {
+            acquire_surface_lock_in_tx(mut tx, project_id, surface_key, task_id, owner, ttl_ms, now)?
+        })?
+    } catch {
+        BoardError { message } => fail board_err(message)
+        e => fail board_err(bsqlite.error_text(e))
+    }
+}
+
+pub fn release_surface_lock(mut db: bsqlite.Database, project_id: str, surface_key: str, owner: str) -> bool needs { std.sys.Fs } fails { BoardError } {
+    if !is_valid_project_id(project_id) { fail board_err("invalid project_id: ${project_id}") }
+    let clean_surface = sanitize_text(surface_key, 200u64)
+    if clean_surface.is_empty() { fail board_err("surface_key is required") }
+    let full_key = make_lock_key(project_id, clean_surface)
+    let clean_owner = sanitize_text(owner, 120u64)
+    let changed = if clean_owner.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(full_key)]
+        db_exec_board(mut db, "DELETE FROM fw_surface_locks WHERE surface_key = ?1", params.view_of())?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(full_key), sql_text(clean_owner)]
+        db_exec_board(mut db, "DELETE FROM fw_surface_locks WHERE surface_key = ?1 AND owner = ?2", params.view_of())?
+    }
+    changed > 0i64
+}
+
+pub fn list_surface_locks(mut db: bsqlite.Database, project_id: str, now: i64) -> Vec<SurfaceLock> needs { std.sys.Fs } fails { BoardError } {
+    let pid = project_id.trim()
+    let rs = if pid.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_int(now)]
+        db_query_board(mut db, "SELECT surface_key, project_id, task_id, owner, acquired_ms, expires_ms FROM fw_surface_locks WHERE expires_ms > ?1 ORDER BY acquired_ms DESC", params.view_of())?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(pid), sql_int(now)]
+        db_query_board(mut db, "SELECT surface_key, project_id, task_id, owner, acquired_ms, expires_ms FROM fw_surface_locks WHERE project_id = ?1 AND expires_ms > ?2 ORDER BY acquired_ms DESC", params.view_of())?
+    }
+    let out: Vec<SurfaceLock> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows { out.push(row_to_lock(row)) }
+    out
+}
+
+priv fn ensure_deps_done(mut db: bsqlite.Database, task_id: str) needs { std.sys.Fs } fails { BoardError } {
+    let deps = list_task_deps(mut db, task_id)?
+    for dep_id in deps {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(dep_id.clone())]
+        let rs = db_query_board(mut db, "SELECT status FROM fw_tasks WHERE id = ?1", params.view_of())?
+        let dep_status = if rs.rows.is_empty() { "" } else { row_str(rs.rows[0u64], 0u64) }
+        if dep_status != "done" { fail board_err("blocked by unmet dependency: ${dep_id}") }
+    }
+}
+
+priv fn claim_task_in_tx(
+    mut db: bsqlite.Database, task_id: str, clean_owner: str, lock_ttl_ms: i64, now: i64,
+) -> BoardTask needs { std.sys.Fs } fails { BoardError } {
+    let task = fetch_task_or_err(mut db, task_id)?
+    if task.status != "open" { fail board_err("task ${task_id} is not open (status=${task.status})") }
+    ensure_deps_done(mut db, task_id)?
+    if !task.surface.is_empty() {
+        let ttl = if lock_ttl_ms > 0i64 { lock_ttl_ms } else { 300_000i64 }
+        let _ = acquire_surface_lock_in_tx(mut db, task.project_id, task.surface, task_id, clean_owner, ttl, now)?
+    }
+    let upd_params: Vec<bsqlite.OwnedVal> = [sql_text(clean_owner.clone()), sql_int(now), sql_text(task_id.clone())]
+    let changed = db_exec_board(mut db, "UPDATE fw_tasks SET status = 'in_progress', owner = ?1, updated_ms = ?2 WHERE id = ?3 AND status = 'open'", upd_params.view_of())?
+    if changed != 1i64 { fail board_err("failed to claim task: ${task_id}") }
+    let updated = task
+    updated.status = "in_progress"
+    updated.owner = clean_owner.clone()
+    updated.updated_ms = now
+    updated
+}
+
+pub fn claim_task(
+    mut db: bsqlite.Database, task_id: str, owner: str, lock_ttl_ms: i64, now: i64,
+) -> BoardTask needs { std.sys.Fs } fails { BoardError } {
+    let tid = task_id.trim()
+    let clean_owner = sanitize_text(owner, 120u64)
+    if tid.is_empty() || clean_owner.is_empty() { fail board_err("task_id and owner are required") }
+    try {
+        db.transaction_immediate(|mut tx| {
+            claim_task_in_tx(mut tx, tid, clean_owner.clone(), lock_ttl_ms, now)?
+        })?
+    } catch {
+        BoardError { message } => fail board_err(message)
+        e => fail board_err(bsqlite.error_text(e))
+    }
+}
+
+priv fn complete_task_in_tx(
+    mut db: bsqlite.Database, task_id: str, clean_owner: str,
+    clean_sha: str, clean_result: str, clean_unchecked: str, now: i64,
+) -> BoardTask needs { std.sys.Fs } fails { BoardError } {
+    let task = fetch_task_or_err(mut db, task_id)?
+    if task.status == "done" { fail board_err("task already completed: ${task_id}") }
+    if !clean_owner.is_empty() && !task.owner.is_empty() && task.owner != clean_owner {
+        fail board_err("task ${task_id} is owned by ${task.owner}")
+    }
+    let final_owner = if !clean_owner.is_empty() { clean_owner.clone() } else { task.owner.clone() }
+    let upd_params: Vec<bsqlite.OwnedVal> = [
+        sql_text(final_owner.clone()), sql_text(clean_sha.clone()), sql_text(clean_result.clone()),
+        sql_text(clean_unchecked.clone()), sql_int(now), sql_int(now), sql_text(task_id.clone()),
+    ]
+    let _ = db_exec_board(mut db, "UPDATE fw_tasks SET status = 'done', owner = ?1, proof_sha = ?2, result = ?3, unchecked = ?4, closed_ms = ?5, updated_ms = ?6 WHERE id = ?7", upd_params.view_of())?
+    let lock_params: Vec<bsqlite.OwnedVal> = [sql_text(task_id.clone())]
+    let _ = db_exec_board(mut db, "DELETE FROM fw_surface_locks WHERE task_id = ?1", lock_params.view_of())?
+    let done = task
+    done.status = "done"
+    done.owner = final_owner
+    done.proof_sha = clean_sha.clone()
+    done.result = clean_result.clone()
+    done.unchecked = clean_unchecked.clone()
+    done.closed_ms = now
+    done.updated_ms = now
+    done
+}
+
+pub fn complete_task(
+    mut db: bsqlite.Database, task_id: str, owner: str,
+    proof_sha: str, result: str, unchecked: str, now: i64,
+) -> BoardTask needs { std.sys.Fs } fails { BoardError } {
+    let tid = task_id.trim()
+    if tid.is_empty() { fail board_err("task_id is required") }
+    let clean_owner = sanitize_text(owner, 120u64)
+    let clean_sha = sanitize_text(proof_sha, 128u64)
+    let clean_result = sanitize_text(result, 2000u64)
+    let clean_unchecked = sanitize_text(unchecked, 1000u64)
+    try {
+        db.transaction_immediate(|mut tx| {
+            complete_task_in_tx(mut tx, tid, clean_owner.clone(), clean_sha.clone(), clean_result.clone(), clean_unchecked.clone(), now)?
+        })?
+    } catch {
+        BoardError { message } => fail board_err(message)
+        e => fail board_err(bsqlite.error_text(e))
+    }
+}
+
+priv fn row_matches_query(row: bsqlite.OutRow, want_tag: str, want_q: str) -> bool {
+    if !want_tag.is_empty() && !csv_has_tag(row_str(row, 7u64), want_tag) { return false }
+    if want_q.is_empty() { return true }
+    if ascii_lower(row_str(row, 3u64)).contains(want_q) { return true }
+    if ascii_lower(row_str(row, 9u64)).contains(want_q) { return true }
+    if ascii_lower(row_str(row, 8u64)).contains(want_q) { return true }
+    ascii_lower(row_str(row, 11u64)).contains(want_q)
+}
+
+priv fn build_search_sql(project_id: str, status: str, owner: str) -> (str, Vec<bsqlite.OwnedVal>) {
+    let clauses: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    if !project_id.is_empty() {
+        params.push(sql_text(project_id.clone()))
+        clauses.push("project_id = ?${params.len()}")
+    }
+    if !status.is_empty() {
+        params.push(sql_text(status.clone()))
+        clauses.push("status = ?${params.len()}")
+    }
+    if !owner.is_empty() {
+        params.push(sql_text(owner.clone()))
+        clauses.push("owner = ?${params.len()}")
+    }
+    let where_part = if clauses.is_empty() { "" } else { " WHERE ${std.text.join(clauses, " AND ")}" }
+    ("SELECT ${TASK_COLS} FROM fw_tasks${where_part} ORDER BY priority DESC, updated_ms DESC", params)
+}
+
+pub fn search_tasks(
+    mut db: bsqlite.Database, project_id: str, status: str,
+    owner: str, tag: str, query_text: str, limit: i64,
+) -> BoardSearchResult needs { std.sys.Fs, std.sys.Clock } fails { BoardError } {
+    let timer = std.time.Timer.start()
+    let cap: u64 = if limit <= 0i64 { 100u64 } else if limit > 1000i64 { 1000u64 } else { limit.to_u64() }
+    let (sql, params) = build_search_sql(project_id.trim(), status.trim(), owner.trim())
+    let rs = db_query_board(mut db, sql, params.view_of())?
+    let want_tag = tag.trim()
+    let want_q = ascii_lower(query_text.trim())
+    let need_filter = !want_tag.is_empty() || !want_q.is_empty()
+    let tasks: Vec<BoardTask> = []
+    let total: i64 = 0i64
+    for row in rs.rows {
+        if need_filter && !row_matches_query(row, want_tag, want_q) { continue }
+        total += 1i64
+        if tasks.len() < cap { tasks.push(row_to_task(row)) }
+    }
+    BoardSearchResult { tasks: tasks, total: total, query_ms: timer.elapsed_ms().to_i64() }
+}
+
+priv fn count_blocked_open_tasks(mut db: bsqlite.Database, pid: str) -> i64 needs { std.sys.Fs } fails { BoardError } {
+    let rs = if pid.is_empty() {
+        let empty: Vec<bsqlite.OwnedVal> = []
+        db_query_board(mut db, "SELECT d.task_id FROM fw_task_deps d JOIN fw_tasks t ON t.id = d.task_id LEFT JOIN fw_tasks dep ON dep.id = d.depends_on_id WHERE t.status = 'open' AND (dep.status IS NULL OR dep.status != 'done')", empty.view_of())?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(pid)]
+        db_query_board(mut db, "SELECT d.task_id FROM fw_task_deps d JOIN fw_tasks t ON t.id = d.task_id LEFT JOIN fw_tasks dep ON dep.id = d.depends_on_id WHERE t.project_id = ?1 AND t.status = 'open' AND (dep.status IS NULL OR dep.status != 'done')", params.view_of())?
+    }
+    let seen = Set.new<str>()
+    for row in rs.rows { let _ = seen.insert(row_str(row, 0u64)) }
+    seen.len().to_i64()
+}
+
+pub fn get_board_pulse(mut db: bsqlite.Database, project_id: str, now: i64) -> BoardPulse needs { std.sys.Fs, std.sys.Clock } fails { BoardError } {
+    let timer = std.time.Timer.start()
+    let pid = project_id.trim()
+    let status_rs = if pid.is_empty() {
+        let empty: Vec<bsqlite.OwnedVal> = []
+        db_query_board(mut db, "SELECT status, COUNT(*) FROM fw_tasks GROUP BY status", empty.view_of())?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(pid.clone())]
+        db_query_board(mut db, "SELECT status, COUNT(*) FROM fw_tasks WHERE project_id = ?1 GROUP BY status", params.view_of())?
+    }
+    let open_count: i64 = 0i64
+    let in_progress_count: i64 = 0i64
+    let explicit_blocked: i64 = 0i64
+    let done_count: i64 = 0i64
+    for row in status_rs.rows {
+        let st = row_str(row, 0u64)
+        let n = row_i64(row, 1u64)
+        if st == "open" { open_count = n }
+        else if st == "in_progress" { in_progress_count = n }
+        else if st == "blocked" { explicit_blocked = n }
+        else if st == "done" { done_count = n }
+    }
+    let dep_blocked = count_blocked_open_tasks(mut db, pid)?
+    let lock_rs = if pid.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_int(now)]
+        db_query_board(mut db, "SELECT COUNT(*) FROM fw_surface_locks WHERE expires_ms > ?1", params.view_of())?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(pid.clone()), sql_int(now)]
+        db_query_board(mut db, "SELECT COUNT(*) FROM fw_surface_locks WHERE project_id = ?1 AND expires_ms > ?2", params.view_of())?
+    }
+    let active_locks = if lock_rs.rows.is_empty() { 0i64 } else { row_i64(lock_rs.rows[0u64], 0u64) }
+    BoardPulse {
+        project_id: pid, open_count: open_count, in_progress_count: in_progress_count,
+        blocked_count: explicit_blocked + dep_blocked, done_count: done_count,
+        active_locks: active_locks, query_ms: timer.elapsed_ms().to_i64(),
+    }
+}
