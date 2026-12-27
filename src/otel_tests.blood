@@ -97,3 +97,43 @@ test "otel latency rollups compute exact p50 p95 p99 avg and error counts" {
         assert f64_abs(r.avg_ms - 55.0) < 1.0e-6
     }
 }
+
+test "otel freewill.otel.v1 wire contract ingests spans metrics and errors with zero rejections" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_700_000_500_000i64
+        let body = """
+{"schema":"freewill.otel.v1","kind":"span","trace_id":"trc-eddy-1","span_id":"spn-1","project_id":"eddy","name":"render.clip","start_ms":1700000000000,"duration_ms":42,"status":"ok","attrs":"clip_id=c1"}
+{"schema":"freewill.otel.v1","kind":"metric","project_id":"stucky","name":"habit.check_ms","value":12.5,"unit":"ms","timestamp_ms":1700000000001,"tags":"region=us"}
+{"schema":"freewill.otel.v1","kind":"error","trace_id":"trc-scaly-1","project_id":"scaly","error_kind":"TimeoutError","message":"upstream stalled","stack":"at worker:12","timestamp_ms":1700000000002}
+"""
+        let res = ingest_otel_jsonl(mut db, body, "", now)?
+        assert res.spans == 1i64
+        assert res.metrics == 1i64
+        assert res.errors == 1i64
+        assert res.rejected == 0i64
+
+        let spans = list_recent_spans(mut db, "eddy", 10i64)?
+        assert spans.len() == 1u64
+        assert spans[0u64].service == "eddy"
+        assert spans[0u64].trace_id == "trc-eddy-1"
+        assert spans[0u64].attrs_json == "clip_id=c1"
+        assert spans[0u64].ts_ms == 1_700_000_000_000i64
+        assert f64_abs(spans[0u64].duration_ms - 42.0) < 1.0e-9
+
+        let metrics = list_recent_metrics(mut db, "stucky", "habit.check_ms", 10i64)?
+        assert metrics.len() == 1u64
+        assert metrics[0u64].service == "stucky"
+        assert metrics[0u64].labels_json == "region=us"
+        assert metrics[0u64].ts_ms == 1_700_000_000_001i64
+        assert f64_abs(metrics[0u64].value - 12.5) < 1.0e-9
+
+        let errs = list_error_groups(mut db, "scaly", false)?
+        assert errs.len() == 1u64
+        assert errs[0u64].service == "scaly"
+        assert errs[0u64].error_type == "TimeoutError"
+        assert errs[0u64].message == "upstream stalled"
+        assert errs[0u64].first_seen_ms == 1_700_000_000_002i64
+    }
+}

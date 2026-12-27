@@ -58,7 +58,7 @@ pub fn doctor_json() -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } 
     })
 }
 
-priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Poll } {
     let db_path = default_db_path()
     match move try open_store_retry(db_path) {
         .Ok(db) => {

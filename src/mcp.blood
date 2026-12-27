@@ -1,0 +1,224 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Stdio JSON-RPC 2.0 MCP Server (2024-11-05 Protocol)
+// ---------------------------------------------------------------------------
+
+priv fn mcp_jsonrpc_ok(id_raw: str, result_raw: str) -> str {
+    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"result\":${result_raw}}"
+}
+
+priv fn mcp_jsonrpc_err(id_raw: str, code: i64, msg: str) -> str {
+    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", msg)
+    w.end_object()
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"error\":${w.finish()}}"
+}
+
+priv fn mcp_tool_result_json(ok: bool, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", !ok)
+    w.end_object()
+    w.finish()
+}
+
+priv fn push_tool_spec(mut w: std.json.Writer, name: str, desc: str, schema_raw: str) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", desc)
+    try {
+        w.field_raw("inputSchema", schema_raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("inputSchema")
+            w.begin_object()
+            w.field_str("type", "object")
+            w.end_object()
+        }
+    }
+    w.end_object()
+}
+
+priv fn push_tools_core_loops(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "freewill_pulse", "Return consolidated snapshot of all six freewill subsystems", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "workflow_register", "Create a durable cron, webhook, or manual workflow", r#"{"type":"object","properties":{"project_id":{"type":"string"},"name":{"type":"string"},"trigger_kind":{"type":"string"},"cron_interval_ms":{"type":"integer"},"webhook_path":{"type":"string"},"step_spec":{"type":"string"},"max_retries":{"type":"integer"},"money_gated":{"type":"boolean"}},"required":["name"]}"#)
+    push_tool_spec(mut w, "workflow_list", "List registered workflows optionally filtered by project_id", r#"{"type":"object","properties":{"project_id":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "workflow_trigger", "Trigger a workflow run with optional idempotency_key", r#"{"type":"object","properties":{"id":{"type":"string"},"idempotency_key":{"type":"string"},"payload_json":{"type":"string"}},"required":["id"]}"#)
+    push_tool_spec(mut w, "workflow_tick", "Execute all due cron workflows and retries unless kill switch is active", r#"{"type":"object","properties":{"now_ms":{"type":"integer"}}}"#)
+    push_tool_spec(mut w, "workflow_pause", "Pause or resume a workflow", r#"{"type":"object","properties":{"id":{"type":"string"},"paused":{"type":"boolean"}},"required":["id","paused"]}"#)
+    push_tool_spec(mut w, "workflow_kill_switch", "Engage or disengage global or project execution kill switch", r#"{"type":"object","properties":{"scope":{"type":"string"},"active":{"type":"boolean"},"reason":{"type":"string"}},"required":["active"]}"#)
+    push_tool_spec(mut w, "workflow_dlq_replay", "Replay an un-replayed dead-letter queue entry", r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#)
+}
+
+priv fn push_tools_board_otel(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "board_task_create", "Create a work board task with tags, surface, and priority", r#"{"type":"object","properties":{"project_id":{"type":"string"},"parent_id":{"type":"string"},"title":{"type":"string"},"owner":{"type":"string"},"priority":{"type":"integer"},"tags_csv":{"type":"string"},"surface":{"type":"string"},"why":{"type":"string"}},"required":["title"]}"#)
+    push_tool_spec(mut w, "board_task_list", "Search and filter work board tasks by project, status, tag, or query", r#"{"type":"object","properties":{"project_id":{"type":"string"},"status":{"type":"string"},"owner":{"type":"string"},"tag":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer"}}}"#)
+    push_tool_spec(mut w, "board_task_claim", "Atomically claim an open task and acquire its surface collision lock", r#"{"type":"object","properties":{"id":{"type":"string"},"owner":{"type":"string"},"ttl_ms":{"type":"integer"}},"required":["id","owner"]}"#)
+    push_tool_spec(mut w, "board_task_done", "Complete a board task with proof SHA and release its surface lock", r#"{"type":"object","properties":{"id":{"type":"string"},"owner":{"type":"string"},"proof_sha":{"type":"string"},"result":{"type":"string"},"unchecked":{"type":"string"}},"required":["id"]}"#)
+    push_tool_spec(mut w, "board_locks_list", "List active non-expired surface collision locks", r#"{"type":"object","properties":{"project_id":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "otel_ingest_jsonl", "Ingest freewill.otel.v1 or standard OTel span, metric, and error JSONL", r#"{"type":"object","properties":{"jsonl":{"type":"string"},"project_id":{"type":"string"}},"required":["jsonl"]}"#)
+    push_tool_spec(mut w, "otel_rollups", "Query p50, p95, p99, and avg span latency rollups per service", r#"{"type":"object","properties":{"project_id":{"type":"string"},"service":{"type":"string"}},"required":["project_id"]}"#)
+    push_tool_spec(mut w, "otel_errors", "List fingerprinted error groups ordered by spike alerts and recency", r#"{"type":"object","properties":{"project_id":{"type":"string"},"spikes_only":{"type":"boolean"}},"required":["project_id"]}"#)
+}
+
+priv fn push_tools_exp_gen3(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "experiment_create", "Create a sequential A/B experiment with configurable traffic weights", r#"{"type":"object","properties":{"project_id":{"type":"string"},"name":{"type":"string"},"surface":{"type":"string"},"metric":{"type":"string"},"alpha":{"type":"number"},"min_per_arm":{"type":"integer"},"max_visitors":{"type":"integer"},"control_weight":{"type":"integer"},"treatment_weight":{"type":"integer"}},"required":["name","surface"]}"#)
+    push_tool_spec(mut w, "experiment_bucket", "Deterministically bucket a unit via SHA-256 52-bit hashing", r#"{"type":"object","properties":{"project_id":{"type":"string"},"experiment_id":{"type":"string"},"surface":{"type":"string"},"unit_id":{"type":"string"},"user_id":{"type":"string"},"control_weight":{"type":"integer"},"treatment_weight":{"type":"integer"},"salt":{"type":"string"}},"required":["experiment_id"]}"#)
+    push_tool_spec(mut w, "experiment_obs", "Record arm assignments, visitors, conversions, and revenue cents", r#"{"type":"object","properties":{"experiment_id":{"type":"string"},"project_id":{"type":"string"},"arm":{"type":"string"},"assigned":{"type":"integer"},"visitors":{"type":"integer"},"conversions":{"type":"integer"},"revenue_cents":{"type":"integer"}},"required":["experiment_id","arm"]}"#)
+    push_tool_spec(mut w, "experiment_evaluate", "Run SRM check and Beta-Binomial/O'Brien-Fleming sequential stopping", r#"{"type":"object","properties":{"id":{"type":"string"},"elapsed_days":{"type":"integer"},"guardrail_breached":{"type":"boolean"}},"required":["id"]}"#)
+    push_tool_spec(mut w, "axiom_create", "Create a Bayesian product axiom candidate", r#"{"type":"object","properties":{"project_id":{"type":"string"},"domain":{"type":"string"},"statement":{"type":"string"},"expected_lift_usd":{"type":"number"},"apps_applicable":{"type":"integer"},"test_token_cost":{"type":"integer"}},"required":["domain","statement"]}"#)
+    push_tool_spec(mut w, "axiom_evidence", "Record E1-E3, I1-I3, or DISPROOF evidence on a Bayesian axiom", r#"{"type":"object","properties":{"axiom_id":{"type":"string"},"evidence_id":{"type":"string"},"tier":{"type":"string"},"app_id":{"type":"string"},"note":{"type":"string"}},"required":["axiom_id","tier"]}"#)
+    push_tool_spec(mut w, "axiom_list", "List ranked Bayesian axioms with confidence and playbook status", r#"{"type":"object","properties":{"project_id":{"type":"string"},"domain":{"type":"string"},"exclude_disproven":{"type":"boolean"}},"required":["project_id"]}"#)
+    push_tool_spec(mut w, "gen3_report_finding", "Route a finding through Gen 3 ladder with Four-Stops money lock", r#"{"type":"object","properties":{"project_id":{"type":"string"},"system_id":{"type":"string"},"title":{"type":"string"},"severity":{"type":"integer"},"blocks_sales":{"type":"boolean"},"four_stops_action":{"type":"string"},"heal_action":{"type":"string"},"triaged_noise":{"type":"boolean"},"detail":{"type":"string"}},"required":["title"]}"#)
+    push_tool_spec(mut w, "gen3_meta_review", "Record Q0..Q4 Meta-Review answers for a finding", r#"{"type":"object","properties":{"finding_id":{"type":"string"},"project_id":{"type":"string"},"q0_eliminate":{"type":"string"},"q1_better_check":{"type":"string"},"q2_context_score":{"type":"integer"},"q3_self_heal":{"type":"string"},"q4_propagate":{"type":"boolean"}},"required":["finding_id"]}"#)
+    push_tool_spec(mut w, "approval_decide", "Approve or reject a Four-Stops request (approval requires token)", r#"{"type":"object","properties":{"id":{"type":"string"},"decision":{"type":"string"},"approval_token":{"type":"string"},"decided_by":{"type":"string"}},"required":["id","decision"]}"#)
+    push_tool_spec(mut w, "approvals_list", "List pending or historical Four-Stops approvals for a project", r#"{"type":"object","properties":{"project_id":{"type":"string"},"only_pending":{"type":"boolean"}},"required":["project_id"]}"#)
+}
+
+priv fn push_tools_health_support(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "health_probe_register", "Register an HTTP or process health probe with SLO budget", r#"{"type":"object","properties":{"project_id":{"type":"string"},"name":{"type":"string"},"kind":{"type":"string"},"target":{"type":"string"},"slo_latency_ms":{"type":"integer"},"fail_threshold":{"type":"integer"},"money_gated":{"type":"boolean"},"rollback_cmd":{"type":"string"}},"required":["name","target"]}"#)
+    push_tool_spec(mut w, "health_probe_run", "Execute a health probe, update hysteresis, and trigger non-money rollback", r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#)
+    push_tool_spec(mut w, "health_incidents_list", "List open or resolved health incidents", r#"{"type":"object","properties":{"project_id":{"type":"string"},"status":{"type":"string"},"only_open":{"type":"boolean"}}}"#)
+    push_tool_spec(mut w, "freewill.support.ingest", "Ingest a getzeny.support ticket enforcing Four-Stops billing lock and Work Board tracking", r#"{"type":"object","properties":{"id":{"type":"string"},"project_id":{"type":"string"},"category":{"type":"string"},"severity":{},"summary":{"type":"string"},"created_ms":{"type":"integer"},"money_gated":{"type":"boolean"},"auto_heal_allowed":{"type":"boolean"}},"required":["project_id","summary"]}"#)
+}
+
+priv fn mcp_tools_list_result() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    push_tools_core_loops(mut w)
+    push_tools_board_otel(mut w)
+    push_tools_exp_gen3(mut w)
+    push_tools_health_support(mut w)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_init_result() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", "2024-11-05")
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "freewill")
+    w.field_str("version", "0.1.0")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_handle_tools_call(
+    mut db: bsqlite.Database,
+    root: std.json.Cursor,
+    id_raw: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    let params_opt = try { root.get_field("params")? } catch { std.json.Bad { .. } => .None }
+    let tool_name = match params_opt {
+        .Some(pc) => try { pc.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+        .None => ""
+    }
+    if tool_name.trim().is_empty() {
+        return mcp_jsonrpc_err(id_raw, -32602i64, "tools/call requires params.name")
+    }
+    let tool_args: Option<std.json.Cursor> = match params_opt {
+        .Some(pc) => try { pc.get_field("arguments")? } catch { std.json.Bad { .. } => .None }
+        .None => .None
+    }
+    let (ok, text) = dispatch_mcp_tool(mut db, tool_name, tool_args)
+    mcp_jsonrpc_ok(id_raw, mcp_tool_result_json(ok, text))
+}
+
+priv fn parse_mcp_envelope(root: std.json.Cursor) -> (bool, bool, bool, str, str) {
+    let is_obj = false
+    let has_id = false
+    let id_raw = "null"
+    let method = ""
+    let ok = try {
+        let k = root.kind()?
+        is_obj = k is .Object
+        if is_obj {
+            if root.get_field("id")? is .Some(id_c) {
+                has_id = true
+                id_raw = std.text.from_utf8_lossy(id_c.raw()?)
+            }
+            method = root.str_or("method", "")?
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    (ok, is_obj, has_id, id_raw, method)
+}
+
+pub fn handle_mcp_line(
+    mut db: bsqlite.Database,
+    line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes)
+    let (parsed, is_obj, has_id, id_raw, method) = parse_mcp_envelope(root)
+    if !parsed { return .Some(mcp_jsonrpc_err("null", -32700i64, "Parse error: invalid JSON")) }
+    if !is_obj { return .Some(mcp_jsonrpc_err("null", -32600i64, "Invalid Request: expected JSON object")) }
+    if method == "notifications/initialized" || method.starts_with("notifications/") { return .None }
+    if !has_id { return .None }
+    if method == "initialize" { return .Some(mcp_jsonrpc_ok(id_raw, mcp_init_result())) }
+    if method == "ping" { return .Some(mcp_jsonrpc_ok(id_raw, "{}")) }
+    if method == "tools/list" { return .Some(mcp_jsonrpc_ok(id_raw, mcp_tools_list_result())) }
+    if method == "tools/call" { return .Some(mcp_handle_tools_call(mut db, root, id_raw)) }
+    .Some(mcp_jsonrpc_err(id_raw, -32601i64, "Method not found: ${method}"))
+}
+
+priv fn mcp_write_line(resp: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${resp}\n"))
+}
+
+pub fn run_mcp_stdio(
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let next = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => break
+            std.Malformed { .. } => {
+                mcp_write_line(mcp_jsonrpc_err("null", -32700i64, "Invalid UTF-8 in JSON-RPC frame"))
+                continue
+            }
+            std.io.TooLong { .. } => {
+                mcp_write_line(mcp_jsonrpc_err("null", -32700i64, "JSON-RPC line exceeds max_line_bytes"))
+                break
+            }
+        }
+        match next {
+            .None => break
+            .Some(line) => {
+                if handle_mcp_line(mut db, line) is .Some(resp) {
+                    mcp_write_line(resp)
+                }
+            }
+        }
+    }
+}

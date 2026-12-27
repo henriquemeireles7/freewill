@@ -1,0 +1,528 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// MCP Tool Argument Helpers & Subsystem Dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn d_str(args: Option<std.json.Cursor>, key: str, fallback: str) -> str {
+    match args {
+        .Some(c) => try { c.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
+        .None => fallback.clone()
+    }
+}
+
+priv fn d_str2(args: Option<std.json.Cursor>, k1: str, k2: str, fallback: str) -> str {
+    let v = d_str(args, k1, "")
+    if !v.trim().is_empty() { return v }
+    d_str(args, k2, fallback)
+}
+
+priv fn d_i64(args: Option<std.json.Cursor>, key: str, fallback: i64) -> i64 {
+    match args {
+        .Some(c) => try { c.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+        .None => fallback
+    }
+}
+
+priv fn d_i64_alt(args: Option<std.json.Cursor>, k1: str, k2: str, fallback: i64) -> i64 {
+    let sent = -9_999_999i64
+    let v = d_i64(args, k1, sent)
+    if v != sent { return v }
+    d_i64(args, k2, fallback)
+}
+
+priv fn d_f64(args: Option<std.json.Cursor>, key: str, fallback: f64) -> f64 {
+    match args {
+        .Some(c) => try {
+            match c.get_field(key)? {
+                .Some(f) => f.as_f64()?
+                .None => fallback
+            }
+        } catch {
+            std.json.Bad { .. } => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn d_bool(args: Option<std.json.Cursor>, key: str, fallback: bool) -> bool {
+    match args {
+        .Some(c) => try { c.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+        .None => fallback
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0. Pulse & 1. Durable Workflows
+// ---------------------------------------------------------------------------
+
+priv fn tool_pulse(mut db: bsqlite.Database, ts: i64) -> (bool, str) needs { std.sys.Fs } {
+    try { (true, std.json.encode(build_pulse(mut db, ts)?)) } catch { e => (false, "${e}") }
+}
+
+priv fn tool_wf_register(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let wf = register_workflow(
+            mut db, d_str(args, "project_id", "freewill"), d_str(args, "name", ""),
+            d_str(args, "trigger_kind", "cron"), d_i64(args, "cron_interval_ms", 60000i64),
+            d_str(args, "webhook_path", ""), d_str(args, "step_spec", "noop"),
+            d_i64(args, "max_retries", 3i64), d_bool(args, "money_gated", false),
+        )?
+        (true, std.json.encode(wf))
+    } catch {
+        LoopError { message } => (false, message)
+        _ => (false, "workflow database error")
+    }
+}
+
+priv fn tool_wf_list(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    try { (true, std.json.encode(list_workflows(mut db, d_str(args, "project_id", ""))?)) } catch { e => (false, "${e}") }
+}
+
+priv fn tool_wf_trigger(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let wf_id = d_str2(args, "id", "workflow_id", "")
+    try {
+        let run = trigger_workflow(mut db, wf_id, d_str(args, "idempotency_key", ""), d_str(args, "payload_json", "{}"), ts)?
+        (true, std.json.encode(run))
+    } catch {
+        LoopError { message } => (false, message)
+        _ => (false, "workflow database error")
+    }
+}
+
+priv fn tool_wf_tick(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let raw_now = d_i64(args, "now_ms", ts)
+    let use_ts = if raw_now > 0i64 { raw_now } else { ts }
+    try { (true, std.json.encode(tick_due_workflows(mut db, use_ts)?)) } catch { e => (false, "${e}") }
+}
+
+priv fn tool_wf_pause(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let wf_id = d_str2(args, "id", "workflow_id", "")
+    try {
+        (true, std.json.encode(set_workflow_paused(mut db, wf_id, d_bool(args, "paused", true))?))
+    } catch {
+        LoopError { message } => (false, message)
+        _ => (false, "workflow database error")
+    }
+}
+
+priv fn tool_wf_kill_switch(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs } {
+    try {
+        let ks = set_kill_switch(mut db, d_str(args, "scope", "global"), d_bool(args, "active", true), d_str(args, "reason", ""), ts)?
+        (true, std.json.encode(ks))
+    } catch {
+        LoopError { message } => (false, message)
+        _ => (false, "workflow database error")
+    }
+}
+
+priv fn tool_wf_dlq_replay(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let dlq_id = d_str2(args, "id", "dlq_id", "")
+    try {
+        (true, std.json.encode(replay_dead_letter(mut db, dlq_id, ts)?))
+    } catch {
+        LoopError { message } => (false, message)
+        _ => (false, "workflow database error")
+    }
+}
+
+priv fn dispatch_mcp_loops(mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if name == "workflow_register" { return .Some(tool_wf_register(mut db, args)) }
+    if name == "workflow_list" { return .Some(tool_wf_list(mut db, args)) }
+    if name == "workflow_trigger" { return .Some(tool_wf_trigger(mut db, args, ts)) }
+    if name == "workflow_tick" { return .Some(tool_wf_tick(mut db, args, ts)) }
+    if name == "workflow_pause" { return .Some(tool_wf_pause(mut db, args)) }
+    if name == "workflow_kill_switch" { return .Some(tool_wf_kill_switch(mut db, args, ts)) }
+    if name == "workflow_dlq_replay" { return .Some(tool_wf_dlq_replay(mut db, args, ts)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. Work Board & 3. OTel Telemetry
+// ---------------------------------------------------------------------------
+
+priv fn tool_board_create(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let t = create_task(
+            mut db, d_str(args, "project_id", "freewill"), d_str(args, "parent_id", ""),
+            d_str(args, "title", ""), d_str(args, "owner", ""), d_i64(args, "priority", 50i64),
+            d_str2(args, "tags_csv", "tags", ""), d_str(args, "surface", ""), d_str(args, "why", ""), ts,
+        )?
+        (true, std.json.encode(t))
+    } catch { BoardError { message } => (false, message) }
+}
+
+priv fn tool_board_list(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let res = search_tasks(
+            mut db, d_str(args, "project_id", ""), d_str(args, "status", ""),
+            d_str(args, "owner", ""), d_str(args, "tag", ""), d_str(args, "query", ""), d_i64(args, "limit", 100i64),
+        )?
+        (true, std.json.encode(res))
+    } catch { BoardError { message } => (false, message) }
+}
+
+priv fn tool_board_claim(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs } {
+    let tid = d_str2(args, "id", "task_id", "")
+    let ttl = d_i64_alt(args, "ttl_ms", "lock_ttl_ms", 300_000i64)
+    try {
+        (true, std.json.encode(claim_task(mut db, tid, d_str(args, "owner", ""), ttl, ts)?))
+    } catch { BoardError { message } => (false, message) }
+}
+
+priv fn tool_board_done(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs } {
+    let tid = d_str2(args, "id", "task_id", "")
+    try {
+        let t = complete_task(
+            mut db, tid, d_str(args, "owner", ""), d_str(args, "proof_sha", ""),
+            d_str(args, "result", ""), d_str(args, "unchecked", ""), ts,
+        )?
+        (true, std.json.encode(t))
+    } catch { BoardError { message } => (false, message) }
+}
+
+priv fn tool_board_locks(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs } {
+    try {
+        (true, std.json.encode(list_surface_locks(mut db, d_str(args, "project_id", ""), ts)?))
+    } catch { BoardError { message } => (false, message) }
+}
+
+priv fn tool_otel_ingest(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let body = d_str2(args, "jsonl", "jsonl_body", "")
+    if body.trim().is_empty() { return (false, "jsonl is required") }
+    let def_proj = d_str2(args, "project_id", "default_project_id", "")
+    try {
+        (true, std.json.encode(ingest_otel_jsonl(mut db, body, def_proj, ts)?))
+    } catch { e => (false, "${e}") }
+}
+
+priv fn tool_otel_rollups(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    try {
+        (true, std.json.encode(query_latency_rollups(mut db, d_str(args, "project_id", "freewill"), d_str(args, "service", ""))?))
+    } catch {
+        OtelError { message } => (false, message)
+        _ => (false, "otel database error")
+    }
+}
+
+priv fn tool_otel_errors(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    try {
+        (true, std.json.encode(list_error_groups(mut db, d_str(args, "project_id", "freewill"), d_bool(args, "spikes_only", false))?))
+    } catch {
+        OtelError { message } => (false, message)
+        _ => (false, "otel database error")
+    }
+}
+
+priv fn dispatch_mcp_board_otel(mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if name == "board_task_create" { return .Some(tool_board_create(mut db, args, ts)) }
+    if name == "board_task_list" { return .Some(tool_board_list(mut db, args)) }
+    if name == "board_task_claim" { return .Some(tool_board_claim(mut db, args, ts)) }
+    if name == "board_task_done" { return .Some(tool_board_done(mut db, args, ts)) }
+    if name == "board_locks_list" { return .Some(tool_board_locks(mut db, args, ts)) }
+    if name == "otel_ingest_jsonl" { return .Some(tool_otel_ingest(mut db, args, ts)) }
+    if name == "otel_rollups" { return .Some(tool_otel_rollups(mut db, args)) }
+    if name == "otel_errors" { return .Some(tool_otel_errors(mut db, args)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 4. Experiments & Bayesian Axioms
+// ---------------------------------------------------------------------------
+
+priv fn tool_exp_create(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let rec = create_experiment(
+            mut db, d_str(args, "project_id", "freewill"), d_str(args, "name", ""),
+            d_str(args, "surface", ""), d_str(args, "metric", "conversion"),
+            d_f64(args, "alpha", 0.05), d_i64(args, "min_per_arm", 100i64),
+            d_i64(args, "max_visitors", 5000i64), d_i64(args, "control_weight", 50i64),
+            d_i64(args, "treatment_weight", 50i64), ts,
+        )?
+        (true, std.json.encode(rec))
+    } catch {
+        ExperimentError { message } => (false, message)
+        _ => (false, "experiment database error")
+    }
+}
+
+priv fn tool_exp_bucket(args: Option<std.json.Cursor>) -> (bool, str) {
+    try {
+        let res = bucket_unit(
+            d_str(args, "project_id", "freewill"), d_str2(args, "experiment_id", "id", ""),
+            d_str(args, "surface", "default"), d_str2(args, "unit_id", "user_id", ""),
+            d_i64(args, "control_weight", 50i64), d_i64(args, "treatment_weight", 50i64),
+            d_str(args, "salt", "v1"),
+        )?
+        (true, std.json.encode(res))
+    } catch { ExperimentError { message } => (false, message) }
+}
+
+priv fn tool_exp_obs(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let id = record_experiment_obs(
+            mut db, d_str2(args, "experiment_id", "id", ""), d_str(args, "project_id", "freewill"),
+            d_str(args, "arm", ""), d_i64(args, "assigned", 0i64), d_i64(args, "visitors", 0i64),
+            d_i64(args, "conversions", 0i64), d_i64(args, "revenue_cents", 0i64), ts,
+        )?
+        (true, std.json.encode(OkPayload { ok: true, id: id, message: "recorded" }))
+    } catch {
+        ExperimentError { message } => (false, message)
+        _ => (false, "experiment database error")
+    }
+}
+
+priv fn tool_exp_eval(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    try {
+        let v = evaluate_experiment(
+            mut db, d_str2(args, "id", "experiment_id", ""),
+            d_i64(args, "elapsed_days", 7i64), d_bool(args, "guardrail_breached", false),
+        )?
+        (true, std.json.encode(v))
+    } catch {
+        ExperimentError { message } => (false, message)
+        _ => (false, "experiment database error")
+    }
+}
+
+priv fn tool_axiom_create(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let a = create_axiom(
+            mut db, d_str(args, "project_id", "freewill"), d_str(args, "domain", ""),
+            d_str(args, "statement", ""), d_f64(args, "expected_lift_usd", 100.0),
+            d_i64(args, "apps_applicable", 1i64), d_i64(args, "test_token_cost", 150_000i64), ts,
+        )?
+        (true, std.json.encode(a))
+    } catch {
+        ExperimentError { message } => (false, message)
+        _ => (false, "axiom database error")
+    }
+}
+
+priv fn tool_axiom_evidence(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let raw_ev = d_str(args, "evidence_id", "")
+    let ev_id = if raw_ev.trim().is_empty() { make_id("ev") } else { raw_ev }
+    try {
+        let a = record_axiom_evidence(
+            mut db, d_str2(args, "axiom_id", "id", ""), ev_id,
+            d_str(args, "tier", ""), d_str(args, "app_id", ""), d_str(args, "note", ""), ts,
+        )?
+        (true, std.json.encode(a))
+    } catch {
+        ExperimentError { message } => (false, message)
+        _ => (false, "axiom database error")
+    }
+}
+
+priv fn tool_axiom_list(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs } {
+    try {
+        let rows = rank_axioms(
+            mut db, d_str(args, "project_id", "freewill"), d_str(args, "domain", ""),
+            d_bool(args, "exclude_disproven", true), ts,
+        )?
+        (true, std.json.encode(rows))
+    } catch {
+        ExperimentError { message } => (false, message)
+        _ => (false, "axiom database error")
+    }
+}
+
+priv fn dispatch_mcp_exp(mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if name == "experiment_create" { return .Some(tool_exp_create(mut db, args, ts)) }
+    if name == "experiment_bucket" { return .Some(tool_exp_bucket(args)) }
+    if name == "experiment_obs" { return .Some(tool_exp_obs(mut db, args, ts)) }
+    if name == "experiment_evaluate" { return .Some(tool_exp_eval(mut db, args)) }
+    if name == "axiom_create" { return .Some(tool_axiom_create(mut db, args, ts)) }
+    if name == "axiom_evidence" { return .Some(tool_axiom_evidence(mut db, args, ts)) }
+    if name == "axiom_list" { return .Some(tool_axiom_list(mut db, args, ts)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 5. Gen 3 Governors, 6. Health Watch & 7. getzeny.support Wire Contract
+// ---------------------------------------------------------------------------
+
+priv fn tool_gen3_report(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let d = route_gen3_finding(
+            mut db, d_str(args, "project_id", "freewill"), d_str(args, "system_id", "core"),
+            d_str(args, "title", ""), d_i64(args, "severity", 2i64),
+            d_bool(args, "blocks_sales", false), d_str(args, "four_stops_action", ""),
+            d_str(args, "heal_action", ""), d_bool(args, "triaged_noise", false),
+            d_str2(args, "detail", "raw_detail", ""), ts,
+        )?
+        (true, std.json.encode(d))
+    } catch {
+        Gen3Error { message } => (false, message)
+        _ => (false, "gen3 database error")
+    }
+}
+
+priv fn tool_gen3_meta(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let m = record_meta_review(
+            mut db, d_str(args, "finding_id", ""), d_str(args, "project_id", "freewill"),
+            d_str(args, "q0_eliminate", ""), d_str(args, "q1_better_check", ""),
+            d_i64(args, "q2_context_score", 4i64), d_str(args, "q3_self_heal", ""),
+            d_bool(args, "q4_propagate", false), ts,
+        )?
+        (true, std.json.encode(m))
+    } catch {
+        Gen3Error { message } => (false, message)
+        _ => (false, "gen3 database error")
+    }
+}
+
+priv fn tool_approval_decide(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let apr_id = d_str2(args, "id", "approval_id", "")
+    let who = d_str(args, "decided_by", "operator")
+    try {
+        let a = decide_approval(mut db, apr_id, d_str(args, "decision", ""), d_str(args, "approval_token", ""), who, ts)?
+        (true, std.json.encode(a))
+    } catch {
+        Gen3Error { message } => (false, message)
+        _ => (false, "gen3 database error")
+    }
+}
+
+priv fn tool_approvals_list(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    try {
+        (true, std.json.encode(list_approvals(mut db, d_str(args, "project_id", "freewill"), d_bool(args, "only_pending", true))?))
+    } catch {
+        Gen3Error { message } => (false, message)
+        _ => (false, "gen3 database error")
+    }
+}
+
+priv fn tool_health_register(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let p = register_health_probe(
+            mut db, d_str(args, "project_id", "freewill"), d_str(args, "name", ""),
+            d_str(args, "kind", "http"), d_str(args, "target", ""),
+            d_i64(args, "slo_latency_ms", 500i64), d_i64(args, "fail_threshold", 2i64),
+            d_bool(args, "money_gated", false), d_str(args, "rollback_cmd", ""),
+        )?
+        (true, std.json.encode(p))
+    } catch {
+        HealthError { message } => (false, message)
+        _ => (false, "health database error")
+    }
+}
+
+priv fn tool_health_run(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let pid = d_str2(args, "id", "probe_id", "")
+    try {
+        (true, std.json.encode(run_health_probe(mut db, pid, ts)?))
+    } catch {
+        HealthError { message } => (false, message)
+        _ => (false, "health database error")
+    }
+}
+
+priv fn tool_health_incidents(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let st = ascii_lower(d_str(args, "status", "").trim())
+    let only_open = if st == "open" { true } else { d_bool(args, "only_open", false) }
+    try {
+        (true, std.json.encode(list_health_incidents(mut db, d_str(args, "project_id", ""), only_open)?))
+    } catch { e => (false, "${e}") }
+}
+
+priv fn parse_support_sev(args: Option<std.json.Cursor>) -> i64 {
+    let n = d_i64(args, "severity", 0i64)
+    if n >= 1i64 && n <= 5i64 { return n }
+    let s = ascii_lower(d_str(args, "severity", "").trim())
+    if s == "critical" || s == "p0" || s == "p1" { return 4i64 }
+    if s == "high" || s == "p2" { return 3i64 }
+    if s == "low" || s == "p4" { return 1i64 }
+    2i64
+}
+
+priv fn support_tags_for(category: str, money_gated: bool) -> str {
+    if category == "billing" { return "support,billing,four-stops" }
+    if money_gated { return "support,${category},four-stops" }
+    "support,${category}"
+}
+
+priv fn encode_support_ingest(
+    ticket_id: str, project_id: str, task_id: str, finding_id: str,
+    approval_id: str, state: str, money_gated: bool, auto_heal_allowed: bool,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("ticket_id", ticket_id)
+    w.field_str("project_id", project_id)
+    w.field_str("task_id", task_id)
+    w.field_str("finding_id", finding_id)
+    w.field_str("approval_id", approval_id)
+    w.field_str("state", state)
+    w.field_bool("money_gated", money_gated)
+    w.field_bool("auto_heal_allowed", auto_heal_allowed)
+    w.end_object()
+    w.finish()
+}
+
+priv fn support_route_and_record(
+    mut db: bsqlite.Database, ticket_id: str, project_id: str, category: str,
+    sev: i64, summary: str, created_ms: i64, force_four_stops: bool,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let is_billing = category == "billing"
+    let action = if force_four_stops { "payment" } else { "" }
+    let sys_id = if is_billing { "billing" } else { "support-${category}" }
+    let title = "[${ticket_id}] ${summary}"
+    let decision = try {
+        route_gen3_finding(mut db, project_id, sys_id, title, sev, is_billing || sev >= 4i64, action, "", false, "ticket=${ticket_id} category=${category}", created_ms)?
+    } catch {
+        Gen3Error { message } => return (false, message)
+        _ => return (false, "gen3 database error")
+    }
+    let final_money = force_four_stops || decision.money_gated
+    let final_heal = if final_money { false } else { decision.auto_heal_allowed }
+    let prio = if sev >= 4i64 { 90i64 } else if sev == 3i64 { 75i64 } else { 60i64 }
+    let tags = support_tags_for(category, final_money)
+    let task = try {
+        create_task(mut db, project_id, "", title, "", prio, tags, "support:${category}", "support ticket ${ticket_id} finding=${decision.finding_id}", created_ms)?
+    } catch { BoardError { message } => return (false, message) }
+    (true, encode_support_ingest(ticket_id, project_id, task.id, decision.finding_id, decision.approval_id, decision.state, final_money, final_heal))
+}
+
+priv fn tool_support_ingest(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let project_id = d_str(args, "project_id", "").trim()
+    if !is_valid_project_id(project_id) { return (false, "invalid project_id") }
+    let summary = sanitize_text(d_str(args, "summary", ""), 240u64)
+    if summary.is_empty() { return (false, "summary is required") }
+    let raw_id = sanitize_text(d_str(args, "id", ""), 128u64)
+    let ticket_id = if raw_id.is_empty() { make_id("sup") } else { raw_id }
+    let raw_cat = ascii_lower(sanitize_text(d_str(args, "category", "general"), 64u64))
+    let category = if raw_cat.is_empty() { "general" } else { raw_cat }
+    let raw_ms = d_i64(args, "created_ms", ts)
+    let created_ms = if raw_ms > 0i64 { raw_ms } else { ts }
+    let force_fs = category == "billing" || d_bool(args, "money_gated", false) || !d_bool(args, "auto_heal_allowed", true)
+    support_route_and_record(mut db, ticket_id, project_id, category, parse_support_sev(args), summary, created_ms, force_fs)
+}
+
+priv fn dispatch_mcp_gen3_health(mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    if name == "gen3_report_finding" { return .Some(tool_gen3_report(mut db, args, ts)) }
+    if name == "gen3_meta_review" { return .Some(tool_gen3_meta(mut db, args, ts)) }
+    if name == "approval_decide" { return .Some(tool_approval_decide(mut db, args, ts)) }
+    if name == "approvals_list" { return .Some(tool_approvals_list(mut db, args)) }
+    if name == "health_probe_register" { return .Some(tool_health_register(mut db, args)) }
+    if name == "health_probe_run" { return .Some(tool_health_run(mut db, args, ts)) }
+    if name == "health_incidents_list" { return .Some(tool_health_incidents(mut db, args)) }
+    if name == "freewill.support.ingest" { return .Some(tool_support_ingest(mut db, args, ts)) }
+    .None
+}
+
+pub fn dispatch_mcp_tool(
+    mut db: bsqlite.Database,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    let ts = now_ms()
+    if tool_name == "freewill_pulse" { return tool_pulse(mut db, ts) }
+    if dispatch_mcp_loops(mut db, tool_name, args, ts) is .Some(r) { return r }
+    if dispatch_mcp_board_otel(mut db, tool_name, args, ts) is .Some(r) { return r }
+    if dispatch_mcp_exp(mut db, tool_name, args, ts) is .Some(r) { return r }
+    if dispatch_mcp_gen3_health(mut db, tool_name, args, ts) is .Some(r) { return r }
+    (false, "unknown tool: ${tool_name}")
+}

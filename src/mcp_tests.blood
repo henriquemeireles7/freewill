@@ -1,0 +1,232 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Stdio JSON-RPC 2.0 MCP Server & getzeny Wire Contract Tests
+// ---------------------------------------------------------------------------
+
+priv fn mcp_call_req(id: i64, name: str, args_raw: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(id)},\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args_raw}}}"
+}
+
+priv fn mcp_extract_result(resp: str) -> (bool, str) {
+    try {
+        let root = std.json.Cursor.new(resp)
+        let res = root.field("result")?
+        let is_err = res.bool_or("isError", false)?
+        let content = res.field("content")?
+        let first = content.index(0u64)?
+        let txt = first.str_or("text", "")?
+        (!is_err, txt)
+    } catch {
+        std.json.Bad { .. } => (false, "parse-error")
+    }
+}
+
+test "mcp lifecycle initialize ping notifications and tools list catalog" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let .Some(init_resp) = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") else {
+            assert false
+            return
+        }
+        assert init_resp.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init_resp.contains("\"name\":\"freewill\"")
+        assert init_resp.contains("\"version\":\"0.1.0\"")
+
+        let notif = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert notif is .None
+
+        let .Some(ping_resp) = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}") else {
+            assert false
+            return
+        }
+        assert ping_resp.contains("\"result\":{}")
+
+        let .Some(list_resp) = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        let root = std.json.Cursor.new(list_resp)
+        let tools_arr = root.field("result")?.field("tools")?
+        let count: i64 = 0i64
+        while try { let _ = tools_arr.index(count.to_u64())?; true } catch { std.json.Bad { .. } => false } {
+            count += 1i64
+        }
+        assert count >= 24i64
+        assert list_resp.contains("\"freewill.support.ingest\"")
+        assert list_resp.contains("\"freewill_pulse\"")
+        assert list_resp.contains("\"workflow_register\"")
+        assert list_resp.contains("\"board_task_create\"")
+        assert list_resp.contains("\"otel_ingest_jsonl\"")
+        assert list_resp.contains("\"experiment_bucket\"")
+        assert list_resp.contains("\"gen3_report_finding\"")
+        assert list_resp.contains("\"health_probe_run\"")
+
+        let .Some(bad_json) = handle_mcp_line(mut db, "{not-json") else {
+            assert false
+            return
+        }
+        assert bad_json.contains("-32700")
+
+        let .Some(unknown_m) = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope/method\"}") else {
+            assert false
+            return
+        }
+        assert unknown_m.contains("-32601")
+    }
+}
+
+test "mcp end-to-end tools call across all six subsystems" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        // 0. Pulse
+        let .Some(r0) = handle_mcp_line(mut db, mcp_call_req(10i64, "freewill_pulse", "{}")) else { assert false; return }
+        let (ok0, txt0) = mcp_extract_result(r0)
+        assert ok0
+        assert json_get_bool(txt0, "ok", false)
+
+        // 1. Durable Loops (register, list, trigger, pause, kill switch, tick)
+        let .Some(r1) = handle_mcp_line(mut db, mcp_call_req(11i64, "workflow_register", "{\"project_id\":\"eddy\",\"name\":\"clip-sync\",\"trigger_kind\":\"cron\",\"step_spec\":\"ok:synced\",\"max_retries\":2}")) else { assert false; return }
+        let (ok1, txt1) = mcp_extract_result(r1)
+        assert ok1
+        let wf_id = json_get_str(txt1, "id", "")
+        assert wf_id.starts_with("wf_")
+
+        let .Some(r1b) = handle_mcp_line(mut db, mcp_call_req(12i64, "workflow_trigger", "{\"id\":\"${wf_id}\",\"idempotency_key\":\"k-1\"}")) else { assert false; return }
+        let (ok1b, txt1b) = mcp_extract_result(r1b)
+        assert ok1b
+        assert json_get_str(txt1b, "status", "") == "succeeded"
+
+        let .Some(r1c) = handle_mcp_line(mut db, mcp_call_req(13i64, "workflow_kill_switch", "{\"scope\":\"global\",\"active\":true,\"reason\":\"drill\"}")) else { assert false; return }
+        let (ok1c, txt1c) = mcp_extract_result(r1c)
+        assert ok1c
+        assert json_get_bool(txt1c, "active", false)
+
+        let .Some(r1d) = handle_mcp_line(mut db, mcp_call_req(14i64, "workflow_tick", "{}")) else { assert false; return }
+        let (ok1d, txt1d) = mcp_extract_result(r1d)
+        assert ok1d
+        assert json_get_bool(txt1d, "skipped_kill_switch", false)
+
+        let _ = handle_mcp_line(mut db, mcp_call_req(15i64, "workflow_kill_switch", "{\"scope\":\"global\",\"active\":false,\"reason\":\"clear\"}"))
+
+        // 2. Work Board (create, claim, locks, done, list)
+        let .Some(r2) = handle_mcp_line(mut db, mcp_call_req(20i64, "board_task_create", "{\"project_id\":\"eddy\",\"title\":\"Ship MCP\",\"tags_csv\":\"mcp,core\",\"surface\":\"src/mcp.blood\"}")) else { assert false; return }
+        let (ok2, txt2) = mcp_extract_result(r2)
+        assert ok2
+        let tsk_id = json_get_str(txt2, "id", "")
+        assert tsk_id.starts_with("tsk_")
+
+        let .Some(r2b) = handle_mcp_line(mut db, mcp_call_req(21i64, "board_task_claim", "{\"id\":\"${tsk_id}\",\"owner\":\"agent-mcp\"}")) else { assert false; return }
+        let (ok2b, txt2b) = mcp_extract_result(r2b)
+        assert ok2b
+        assert json_get_str(txt2b, "status", "") == "in_progress"
+
+        let .Some(r2c) = handle_mcp_line(mut db, mcp_call_req(22i64, "board_locks_list", "{\"project_id\":\"eddy\"}")) else { assert false; return }
+        let (ok2c, txt2c) = mcp_extract_result(r2c)
+        assert ok2c
+        assert txt2c.contains("eddy:src/mcp.blood")
+
+        let .Some(r2d) = handle_mcp_line(mut db, mcp_call_req(23i64, "board_task_done", "{\"id\":\"${tsk_id}\",\"owner\":\"agent-mcp\",\"proof_sha\":\"abc1234\",\"result\":\"shipped\"}")) else { assert false; return }
+        let (ok2d, txt2d) = mcp_extract_result(r2d)
+        assert ok2d
+        assert json_get_str(txt2d, "status", "") == "done"
+
+        // 3. OTel (freewill.otel.v1 JSONL ingest, rollups, errors)
+        let w_otel = std.json.Writer.new()
+        w_otel.begin_object()
+        w_otel.field_str("jsonl", "{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"trace_id\":\"t1\",\"span_id\":\"s1\",\"project_id\":\"eddy\",\"name\":\"op\",\"start_ms\":1700000000000,\"duration_ms\":25,\"status\":\"ok\",\"attrs\":\"k=v\"}\n{\"schema\":\"freewill.otel.v1\",\"kind\":\"metric\",\"project_id\":\"stucky\",\"name\":\"lat\",\"value\":8.5,\"unit\":\"ms\",\"timestamp_ms\":1700000000000,\"tags\":\"env=prod\"}\n{\"schema\":\"freewill.otel.v1\",\"kind\":\"error\",\"trace_id\":\"t2\",\"project_id\":\"scaly\",\"error_kind\":\"TimeoutError\",\"message\":\"boom\",\"timestamp_ms\":1700000000000}")
+        w_otel.end_object()
+        let .Some(r3) = handle_mcp_line(mut db, mcp_call_req(30i64, "otel_ingest_jsonl", w_otel.finish())) else { assert false; return }
+        let (ok3, txt3) = mcp_extract_result(r3)
+        assert ok3
+        assert json_get_i64(txt3, "spans", 0i64) == 1i64
+        assert json_get_i64(txt3, "metrics", 0i64) == 1i64
+        assert json_get_i64(txt3, "errors", 0i64) == 1i64
+        assert json_get_i64(txt3, "rejected", 9i64) == 0i64
+
+        let .Some(r3b) = handle_mcp_line(mut db, mcp_call_req(31i64, "otel_rollups", "{\"project_id\":\"eddy\"}")) else { assert false; return }
+        let (ok3b, txt3b) = mcp_extract_result(r3b)
+        assert ok3b
+        assert txt3b.contains("\"service\":\"eddy\"")
+
+        let .Some(r3c) = handle_mcp_line(mut db, mcp_call_req(32i64, "otel_errors", "{\"project_id\":\"scaly\"}")) else { assert false; return }
+        let (ok3c, txt3c) = mcp_extract_result(r3c)
+        assert ok3c
+        assert txt3c.contains("\"error_type\":\"TimeoutError\"")
+
+        // 4. Experiments & Axioms
+        let .Some(r4a) = handle_mcp_line(mut db, mcp_call_req(40i64, "experiment_bucket", "{\"project_id\":\"yaptocash\",\"experiment_id\":\"exp-cta\",\"surface\":\"hero\",\"unit_id\":\"user-42\"}")) else { assert false; return }
+        let .Some(r4b) = handle_mcp_line(mut db, mcp_call_req(41i64, "experiment_bucket", "{\"project_id\":\"yaptocash\",\"experiment_id\":\"exp-cta\",\"surface\":\"hero\",\"unit_id\":\"user-42\"}")) else { assert false; return }
+        let (ok4a, txt4a) = mcp_extract_result(r4a)
+        let (ok4b, txt4b) = mcp_extract_result(r4b)
+        assert ok4a && ok4b
+        assert txt4a == txt4b
+
+        let .Some(r4c) = handle_mcp_line(mut db, mcp_call_req(42i64, "axiom_create", "{\"project_id\":\"yaptocash\",\"domain\":\"pricing\",\"statement\":\"Shorter CTA improves click rate\"}")) else { assert false; return }
+        let (ok4c, txt4c) = mcp_extract_result(r4c)
+        assert ok4c
+        let ax_id = json_get_str(txt4c, "id", "")
+        let .Some(r4d) = handle_mcp_line(mut db, mcp_call_req(43i64, "axiom_evidence", "{\"axiom_id\":\"${ax_id}\",\"tier\":\"I1\",\"app_id\":\"eddy\",\"note\":\"+12% lift\"}")) else { assert false; return }
+        let (ok4d, _) = mcp_extract_result(r4d)
+        assert ok4d
+        let .Some(r4e) = handle_mcp_line(mut db, mcp_call_req(44i64, "axiom_list", "{\"project_id\":\"yaptocash\"}")) else { assert false; return }
+        let (ok4e, txt4e) = mcp_extract_result(r4e)
+        assert ok4e
+        assert txt4e.contains(ax_id)
+
+        // 6. Health Probes
+        let .Some(r6a) = handle_mcp_line(mut db, mcp_call_req(60i64, "health_probe_register", "{\"project_id\":\"scaly\",\"name\":\"api-ready\",\"kind\":\"http\",\"target\":\"mock://ok\",\"slo_latency_ms\":250}")) else { assert false; return }
+        let (ok6a, txt6a) = mcp_extract_result(r6a)
+        assert ok6a
+        let prb_id = json_get_str(txt6a, "id", "")
+        let .Some(r6b) = handle_mcp_line(mut db, mcp_call_req(61i64, "health_probe_run", "{\"id\":\"${prb_id}\"}")) else { assert false; return }
+        let (ok6b, txt6b) = mcp_extract_result(r6b)
+        assert ok6b
+        assert json_get_str(txt6b, "status", "") == "healthy"
+    }
+}
+
+test "mcp security invariants enforce four-stops on support ingest and approval tokens" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        // Billing ticket attempting to bypass money_gated / auto_heal_allowed MUST be Four-Stops locked
+        let .Some(rs) = handle_mcp_line(mut db, mcp_call_req(70i64, "freewill.support.ingest", "{\"id\":\"sup-bill-1\",\"project_id\":\"eddy\",\"category\":\"billing\",\"severity\":\"high\",\"summary\":\"Duplicate charge on invoice\",\"created_ms\":1700000000000,\"money_gated\":false,\"auto_heal_allowed\":true}")) else { assert false; return }
+        let (oks, txts) = mcp_extract_result(rs)
+        assert oks
+        assert json_get_bool(txts, "ok", false)
+        assert json_get_str(txts, "ticket_id", "") == "sup-bill-1"
+        assert json_get_str(txts, "state", "") == "suppressed_four_stops"
+        assert json_get_bool(txts, "money_gated", false)
+        assert !json_get_bool(txts, "auto_heal_allowed", true)
+        let apr_id = json_get_str(txts, "approval_id", "")
+        let tsk_id = json_get_str(txts, "task_id", "")
+        assert apr_id.starts_with("apr_")
+        assert tsk_id.starts_with("tsk_")
+
+        let tsk = get_task(mut db, tsk_id)?
+        assert tsk.tags_csv == "support,billing,four-stops"
+
+        // Approving with an empty token MUST return isError: true
+        let .Some(ra_bad) = handle_mcp_line(mut db, mcp_call_req(71i64, "approval_decide", "{\"id\":\"${apr_id}\",\"decision\":\"approved\",\"approval_token\":\"\",\"decided_by\":\"founder\"}")) else { assert false; return }
+        let (oka_bad, txta_bad) = mcp_extract_result(ra_bad)
+        assert !oka_bad
+        assert txta_bad.contains("approval_token")
+
+        // Approving with a valid token succeeds
+        let .Some(ra_ok) = handle_mcp_line(mut db, mcp_call_req(72i64, "approval_decide", "{\"id\":\"${apr_id}\",\"decision\":\"approved\",\"approval_token\":\"founder-signoff-001\",\"decided_by\":\"founder\"}")) else { assert false; return }
+        let (oka_ok, txta_ok) = mcp_extract_result(ra_ok)
+        assert oka_ok
+        assert json_get_str(txta_ok, "status", "") == "approved"
+
+        // Invalid project_id or empty summary rejected with isError: true
+        let .Some(r_inv) = handle_mcp_line(mut db, mcp_call_req(73i64, "freewill.support.ingest", "{\"project_id\":\"BAD PROJECT\",\"summary\":\"oops\"}")) else { assert false; return }
+        let (ok_inv, _) = mcp_extract_result(r_inv)
+        assert !ok_inv
+    }
+}

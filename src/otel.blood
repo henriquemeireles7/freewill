@@ -305,6 +305,42 @@ priv fn resolve_jsonl_project(line: str, default_project_id: str) -> str fails {
     proj
 }
 
+priv fn resolve_jsonl_ts(line: str, now: i64) -> i64 {
+    let ts = json_get_i64(line, "ts_ms", 0i64)
+    if ts > 0i64 { return ts }
+    let start = json_get_i64(line, "start_ms", 0i64)
+    if start > 0i64 { return start }
+    let stamp = json_get_i64(line, "timestamp_ms", 0i64)
+    if stamp > 0i64 { return stamp }
+    now
+}
+
+priv fn resolve_jsonl_str2(line: str, primary: str, alt: str, fallback: str) -> str {
+    let v1 = json_get_str(line, primary, "")
+    if !v1.trim().is_empty() { return v1 }
+    let v2 = json_get_str(line, alt, "")
+    if !v2.trim().is_empty() { return v2 }
+    fallback.clone()
+}
+
+priv fn resolve_jsonl_meta(line: str, primary: str, alt: str) -> str {
+    let v = resolve_jsonl_str2(line, primary, alt, "")
+    if !v.is_empty() { return v }
+    try {
+        let c = std.json.Cursor.new(line)
+        let f = match try c.field(primary) {
+            .Ok(x) => x
+            .Err(_) => c.field(alt)?
+        }
+        if f.kind()? == std.json.Kind.Object {
+            return std.text.from_utf8_lossy(f.raw()?)
+        }
+        "{}"
+    } catch {
+        std.json.Bad { .. } => "{}"
+    }
+}
+
 priv fn ingest_jsonl_line(
     mut db: bsqlite.Database,
     line: str,
@@ -313,16 +349,15 @@ priv fn ingest_jsonl_line(
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
     let proj = resolve_jsonl_project(line, default_project_id)?
     let kind = ascii_lower(json_get_str(line, "kind", json_get_str(line, "type", "")).trim())
-    let raw_ts = json_get_i64(line, "ts_ms", now)
-    let ts_ms = if raw_ts > 0i64 { raw_ts } else { now }
-    let svc = json_get_str(line, "service", json_get_str(line, "service_name", ""))
+    let ts_ms = resolve_jsonl_ts(line, now)
+    let svc = resolve_jsonl_str2(line, "service", "service_name", proj)
     if kind == "span" {
         let trace_id = json_get_str(line, "trace_id", "")
         let parent_id = json_get_str(line, "parent_span_id", "")
         let name = json_get_str(line, "name", json_get_str(line, "operation", ""))
         let status = json_get_str(line, "status", "ok")
         let dur = json_get_f64(line, "duration_ms", 0.0)
-        let attrs = json_get_str(line, "attrs_json", "{}")
+        let attrs = resolve_jsonl_meta(line, "attrs_json", "attrs")
         let _ = ingest_span(mut db, proj, trace_id, parent_id, svc, name, status, dur, attrs, ts_ms)?
         return "span"
     }
@@ -330,12 +365,12 @@ priv fn ingest_jsonl_line(
         let name = json_get_str(line, "name", "")
         let val = json_get_f64(line, "value", 0.0)
         let unit = json_get_str(line, "unit", "")
-        let labels = json_get_str(line, "labels_json", "{}")
+        let labels = resolve_jsonl_meta(line, "labels_json", "tags")
         let _ = ingest_metric(mut db, proj, svc, name, val, unit, labels, ts_ms)?
         return "metric"
     }
     if kind == "error" {
-        let err_type = json_get_str(line, "error_type", "Error")
+        let err_type = resolve_jsonl_str2(line, "error_type", "error_kind", "Error")
         let msg = json_get_str(line, "message", "")
         let _ = ingest_error(mut db, proj, svc, err_type, msg, ts_ms)?
         return "error"

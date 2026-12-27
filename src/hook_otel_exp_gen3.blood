@@ -308,7 +308,11 @@ pub fn dispatch_otel_exp_gen3(
     mut db: bsqlite.Database,
     cmd: str,
     args: [str],
-) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if cmd == "mcp" {
+        run_mcp_stdio(mut db)
+        return .Some("")
+    }
     if dispatch_otel(mut db, cmd, args) is .Some(res) {
         return .Some(res)
     }
