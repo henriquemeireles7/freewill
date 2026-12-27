@@ -54,6 +54,10 @@ test "web assets include required Mission Control UI markers" {
         assert a.body.contains("/v1/otel/jsonl")
         assert a.body.contains("/api/experiments/bucket")
         assert a.body.contains("/api/health/probes/run")
+        assert a.body.contains("/api/health/incidents?only_open=true")
+        assert a.body.contains("preloadAllViews")
+        assert a.body.contains("Promise.allSettled")
+        assert a.body.contains("four_stops_gate")
     }
 
     let svg = get_web_asset("/favicon.svg")

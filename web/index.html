@@ -39,12 +39,12 @@
     </header>
 
     <section class="kpi-strip" aria-label="System telemetry summary">
-      <article class="kpi-card"><div class="kpi-label">Durable Loops</div><div class="kpi-value mono" id="kpi-loops">0 / 0</div><div class="kpi-sub">Active / Open DLQ</div></article>
-      <article class="kpi-card"><div class="kpi-label">Work Board</div><div class="kpi-value mono" id="kpi-board">0 / 0 / 0</div><div class="kpi-sub">Open / Active / Locks</div></article>
-      <article class="kpi-card"><div class="kpi-label">OTel Telemetry</div><div class="kpi-value mono" id="kpi-otel">0 / 0</div><div class="kpi-sub">Spans / Spike Errors</div></article>
-      <article class="kpi-card"><div class="kpi-label">Experiments &amp; Axioms</div><div class="kpi-value mono" id="kpi-exp">0 / 0</div><div class="kpi-sub">Running / Playbook</div></article>
-      <article class="kpi-card"><div class="kpi-label">Gen 3 &amp; Four-Stops</div><div class="kpi-value mono" id="kpi-gen3">0 / 0</div><div class="kpi-sub">$0 Heals / Pending</div></article>
-      <article class="kpi-card"><div class="kpi-label">Health &amp; SLOs</div><div class="kpi-value mono" id="kpi-health">0 / 0</div><div class="kpi-sub">Unhealthy / Incidents</div></article>
+      <article class="kpi-card" data-jump-view="loops"><div class="kpi-label">Durable Loops</div><div class="kpi-value mono" id="kpi-loops">0 / 0</div><div class="kpi-sub">Active / Open DLQ</div></article>
+      <article class="kpi-card" data-jump-view="board"><div class="kpi-label">Work Board</div><div class="kpi-value mono" id="kpi-board">0 / 0 / 0</div><div class="kpi-sub">Open / Active / Locks</div></article>
+      <article class="kpi-card" data-jump-view="otel"><div class="kpi-label">OTel Telemetry</div><div class="kpi-value mono" id="kpi-otel">0 / 0</div><div class="kpi-sub">Spans / Spike Errors</div></article>
+      <article class="kpi-card" data-jump-view="experiments"><div class="kpi-label">Experiments &amp; Axioms</div><div class="kpi-value mono" id="kpi-exp">0 / 0</div><div class="kpi-sub">Running / Playbook</div></article>
+      <article class="kpi-card" data-jump-view="gen3"><div class="kpi-label">Gen 3 &amp; Four-Stops</div><div class="kpi-value mono" id="kpi-gen3">0 / 0</div><div class="kpi-sub">$0 Heals / Pending</div></article>
+      <article class="kpi-card" data-jump-view="gen3"><div class="kpi-label">Health &amp; SLOs</div><div class="kpi-value mono" id="kpi-health">0 / 0</div><div class="kpi-sub">Unhealthy / Incidents</div></article>
     </section>
 
     <div class="workspace">
@@ -91,7 +91,7 @@
           </div>
           <section class="panel">
             <div class="panel-head"><h2>Pending Four-Stops Approvals</h2><span class="endpoint-tag mono">POST /api/approvals/decide</span></div>
-            <div id="approvals-container" class="stack-list"><div class="empty-state">No pending Four-Stops approvals. Money-gated findings pause here for an explicit human approval token.</div></div>
+            <div id="approvals-container" class="stack-list"><div class="empty-state">Loading pending Four-Stops approvals...</div></div>
           </section>
           <section class="panel">
             <div class="panel-head"><h2>Operator Activity Log</h2><span class="badge badge-neutral">SESSION</span></div>
@@ -120,11 +120,11 @@
           </section>
           <section class="panel">
             <div class="panel-head"><h2>Registered Workflows</h2><span class="endpoint-tag mono">GET /api/workflows</span></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>Workflow</th><th>Project</th><th>Trigger</th><th>Status</th><th>Runs</th><th>Actions</th></tr></thead><tbody id="workflows-tbody"><tr><td colspan="6" class="empty-cell">No workflows registered yet.</td></tr></tbody></table></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Workflow</th><th>Project</th><th>Trigger</th><th>Status</th><th>Runs</th><th>Actions</th></tr></thead><tbody id="workflows-tbody"><tr><td colspan="6" class="empty-cell">Loading workflows...</td></tr></tbody></table></div>
           </section>
           <section class="panel">
             <div class="panel-head"><h2>Dead-Letter Queue</h2><span class="endpoint-tag mono">GET /api/workflows/dlq</span></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>DLQ ID</th><th>Workflow</th><th>Error</th><th>Status</th><th>Action</th></tr></thead><tbody id="dlq-tbody"><tr><td colspan="5" class="empty-cell">Dead-letter queue is clear.</td></tr></tbody></table></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>DLQ ID</th><th>Workflow</th><th>Error</th><th>Status</th><th>Action</th></tr></thead><tbody id="dlq-tbody"><tr><td colspan="5" class="empty-cell">Loading dead-letter queue...</td></tr></tbody></table></div>
           </section>
         </section>
 
@@ -154,11 +154,11 @@
                 <input id="board-tag" type="text" placeholder="Tag filter" aria-label="Filter by tag">
               </div>
             </div>
-            <div id="board-tasks-list" class="stack-list"><div class="empty-state">No tasks match the current filter.</div></div>
+            <div id="board-tasks-list" class="stack-list"><div class="empty-state">Loading board tasks...</div></div>
           </section>
           <section class="panel">
             <div class="panel-head"><h2>Active Surface Collision Locks</h2><span class="endpoint-tag mono">GET /api/board/locks</span></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>Surface Key</th><th>Project</th><th>Task ID</th><th>Owner</th><th>Expires</th></tr></thead><tbody id="locks-tbody"><tr><td colspan="5" class="empty-cell">No active surface locks.</td></tr></tbody></table></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Surface Key</th><th>Project</th><th>Task ID</th><th>Owner</th><th>Expires</th></tr></thead><tbody id="locks-tbody"><tr><td colspan="5" class="empty-cell">Loading surface locks...</td></tr></tbody></table></div>
           </section>
         </section>
 
@@ -169,11 +169,11 @@
           </div>
           <section class="panel">
             <div class="panel-head"><h2>Latency Rollups</h2><span class="endpoint-tag mono">GET /api/otel/rollups</span></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>Service</th><th>Operation</th><th>Count</th><th>Avg (ms)</th><th>p50 (ms)</th><th>p95 (ms)</th><th>p99 (ms)</th></tr></thead><tbody id="rollups-tbody"><tr><td colspan="7" class="empty-cell">No latency rollups yet. Ingest spans via POST /v1/otel/jsonl.</td></tr></tbody></table></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Project / Service</th><th>Operation</th><th>Count</th><th>Avg (ms)</th><th>p50 (ms)</th><th>p95 (ms)</th><th>p99 (ms)</th></tr></thead><tbody id="rollups-tbody"><tr><td colspan="7" class="empty-cell">Loading latency rollups...</td></tr></tbody></table></div>
           </section>
           <section class="panel">
             <div class="panel-head"><h2>Grouped Errors &amp; Spike Alerts</h2><span class="endpoint-tag mono">GET /api/otel/errors</span></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>Service</th><th>Type &amp; Message</th><th>Total</th><th>15m</th><th>Alert</th></tr></thead><tbody id="errors-tbody"><tr><td colspan="5" class="empty-cell">No grouped errors recorded.</td></tr></tbody></table></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Project / Service</th><th>Type &amp; Message</th><th>Total</th><th>15m</th><th>Alert</th></tr></thead><tbody id="errors-tbody"><tr><td colspan="5" class="empty-cell">Loading grouped errors...</td></tr></tbody></table></div>
           </section>
         </section>
 
@@ -184,7 +184,7 @@
           </div>
           <section class="panel">
             <div class="panel-head"><h2>Active &amp; Completed Experiments</h2><span class="endpoint-tag mono">POST /api/experiments/evaluate</span></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>Experiment</th><th>Surface</th><th>Split</th><th>SRM</th><th>Status / Winner</th><th>Action</th></tr></thead><tbody id="experiments-tbody"><tr><td colspan="6" class="empty-cell">No experiments configured yet.</td></tr></tbody></table></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Experiment</th><th>Surface</th><th>Split</th><th>SRM</th><th>Status / Winner</th><th>Action</th></tr></thead><tbody id="experiments-tbody"><tr><td colspan="6" class="empty-cell">Loading experiments...</td></tr></tbody></table></div>
           </section>
           <section class="panel">
             <div class="panel-head"><h2>Deterministic Bucketer Probe</h2><span class="endpoint-tag mono">POST /api/experiments/bucket</span></div>
@@ -199,7 +199,7 @@
           </section>
           <section class="panel">
             <div class="panel-head"><h2>Bayesian Axiom Registry</h2><span class="endpoint-tag mono">GET /api/axioms</span></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>Axiom</th><th>Prior Cap</th><th>Confidence</th><th>Proven Apps</th><th>Status</th></tr></thead><tbody id="axioms-tbody"><tr><td colspan="5" class="empty-cell">No Bayesian axioms registered yet.</td></tr></tbody></table></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Axiom</th><th>Ext Prior / Cap</th><th>Confidence</th><th>Proven Apps</th><th>Status</th></tr></thead><tbody id="axioms-tbody"><tr><td colspan="5" class="empty-cell">Loading Bayesian axioms...</td></tr></tbody></table></div>
           </section>
         </section>
 
@@ -210,20 +210,20 @@
           </div>
           <section class="panel">
             <div class="panel-head"><h2>Gen 3 Findings</h2><span class="badge badge-amber">Q0..Q4 GOVERNED</span></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>Finding</th><th>System</th><th>Tier</th><th>State</th><th>Four-Stops</th></tr></thead><tbody id="findings-tbody"><tr><td colspan="5" class="empty-cell">No Gen 3 findings recorded.</td></tr></tbody></table></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Finding</th><th>System</th><th>Tier</th><th>State</th><th>Four-Stops</th></tr></thead><tbody id="findings-tbody"><tr><td colspan="5" class="empty-cell">Loading Gen 3 findings...</td></tr></tbody></table></div>
           </section>
           <section class="panel">
             <div class="panel-head"><h2>Health Probes</h2><span class="endpoint-tag mono">POST /api/health/probes/run</span></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>Probe</th><th>Target</th><th>Latency / SLO</th><th>Status</th><th>Gate</th><th>Action</th></tr></thead><tbody id="probes-tbody"><tr><td colspan="6" class="empty-cell">No health probes configured.</td></tr></tbody></table></div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Probe</th><th>Target</th><th>Latency / SLO</th><th>Status</th><th>Gate</th><th>Action</th></tr></thead><tbody id="probes-tbody"><tr><td colspan="6" class="empty-cell">Loading health probes...</td></tr></tbody></table></div>
           </section>
           <div class="grid-2">
             <section class="panel">
-              <div class="panel-head"><h2>Open Incidents</h2><span class="endpoint-tag mono">GET /api/health/incidents</span></div>
-              <div class="table-wrap"><table class="data-table"><thead><tr><th>Incident</th><th>Severity</th><th>Rollback</th></tr></thead><tbody id="incidents-tbody"><tr><td colspan="3" class="empty-cell">No open incidents.</td></tr></tbody></table></div>
+              <div class="panel-head"><h2>Open Incidents</h2><span class="endpoint-tag mono">GET /api/health/incidents?only_open=true</span></div>
+              <div class="table-wrap"><table class="data-table"><thead><tr><th>Incident</th><th>Severity</th><th>Rollback</th></tr></thead><tbody id="incidents-tbody"><tr><td colspan="3" class="empty-cell">Loading open incidents...</td></tr></tbody></table></div>
             </section>
             <section class="panel">
               <div class="panel-head"><h2>Rollback Audit Log</h2><span class="endpoint-tag mono">GET /api/health/rollbacks</span></div>
-              <div class="table-wrap"><table class="data-table"><thead><tr><th>Probe</th><th>Command</th><th>Status</th></tr></thead><tbody id="rollbacks-tbody"><tr><td colspan="3" class="empty-cell">No rollback hooks executed.</td></tr></tbody></table></div>
+              <div class="table-wrap"><table class="data-table"><thead><tr><th>Probe</th><th>Command</th><th>Status</th></tr></thead><tbody id="rollbacks-tbody"><tr><td colspan="3" class="empty-cell">Loading rollback audit log...</td></tr></tbody></table></div>
             </section>
           </div>
         </section>

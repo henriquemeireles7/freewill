@@ -23,7 +23,15 @@ priv struct OtelErrorsPayload { pub ok: bool = true, pub errors: Vec<OtelErrorGr
 priv struct OtelSpansPayload { pub ok: bool = true, pub spans: Vec<OtelSpan> }
 
 @derive(std.Json, Eq, Show)
-priv struct ExperimentsListPayload { pub ok: bool = true, pub experiments: Vec<ExperimentRecord> }
+priv struct HttpExperimentItem {
+    pub id: str, pub project_id: str, pub name: str, pub surface: str, pub metric: str = "conversion",
+    pub alpha: f64 = 0.05, pub min_per_arm: i64 = 100i64, pub max_visitors: i64 = 5000i64,
+    pub control_weight: i64 = 50i64, pub treatment_weight: i64 = 50i64, pub status: str = "running",
+    pub winner: str = "", pub created_ms: i64 = 0i64, pub srm_status: str = "ok", pub srm_detected: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ExperimentsListPayload { pub ok: bool = true, pub experiments: Vec<HttpExperimentItem> }
 
 @derive(std.Json, Eq, Show)
 priv struct HttpBucketResponse {
@@ -100,8 +108,32 @@ priv fn to_http_axiom(a: AxiomRecord) -> HttpAxiomItem {
     }
 }
 
+priv fn to_http_experiment(mut db: bsqlite.Database, e: ExperimentRecord) -> HttpExperimentItem needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(e.id.clone())]
+    let rs = db.query_params(
+        "SELECT arm, COALESCE(SUM(assigned), 0) FROM fw_exp_observations WHERE experiment_id = ?1 GROUP BY arm",
+        p.view_of(),
+    )?
+    let c_asg: i64 = 0i64
+    let t_asg: i64 = 0i64
+    for row in rs.rows {
+        let arm = ascii_lower(row_str(row, 0u64).trim())
+        if arm == "control" { c_asg = row_i64(row, 1u64) } else if arm == "treatment" { t_asg = row_i64(row, 1u64) }
+    }
+    let srm = evaluate_srm(c_asg, t_asg, e.control_weight, e.treatment_weight)
+    let bad = srm.status == "mismatch" || e.status == "halted_srm"
+    HttpExperimentItem {
+        id: e.id.clone(), project_id: e.project_id.clone(), name: e.name.clone(), surface: e.surface.clone(),
+        metric: e.metric.clone(), alpha: e.alpha, min_per_arm: e.min_per_arm, max_visitors: e.max_visitors,
+        control_weight: e.control_weight, treatment_weight: e.treatment_weight, status: e.status.clone(),
+        winner: e.winner.clone(), created_ms: e.created_ms, srm_status: if bad { "mismatch" } else { srm.status },
+        srm_detected: bad,
+    }
+}
+
 priv fn to_http_finding(f: Gen3RouteDecision) -> HttpGen3Finding {
-    let action = json_get_str(f.context_packet_json, "four_stops_action", "")
+    let raw_action = json_get_str(f.context_packet_json, "four_stops_action", "")
+    let action = if raw_action.is_empty() && f.money_gated { "money_gated_system" } else { raw_action }
     HttpGen3Finding {
         id: f.finding_id.clone(), finding_id: f.finding_id.clone(), project_id: f.project_id.clone(),
         system_id: f.system_id.clone(), fingerprint: f.fingerprint.clone(), title: f.title.clone(),
@@ -268,8 +300,8 @@ priv fn route_experiments(
     if req.method == "GET" && req.path == "/api/experiments" {
         let res = try {
             let projs = resolve_target_projects(mut db, "fw_experiments", query_param(req.query, "project_id"))?
-            let exps: Vec<ExperimentRecord> = []
-            for pid in projs { for e in list_experiments(mut db, pid)? { exps.push(e.clone()) } }
+            let exps: Vec<HttpExperimentItem> = []
+            for pid in projs { for e in list_experiments(mut db, pid)? { exps.push(to_http_experiment(mut db, e)?) } }
             http_json(200u16, "OK", std.json.encode(ExperimentsListPayload { ok: true, experiments: exps }))
         } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
         return .Some(res)

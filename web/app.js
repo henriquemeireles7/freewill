@@ -1,8 +1,21 @@
 (() => {
   "use strict";
 
-  const state = { view: "overview", pulse: null, tasks: [], activity: [], connected: false };
+  const state = {
+    view: "overview",
+    pulse: null,
+    tasks: [],
+    activity: [],
+    connected: false,
+    loaded: { overview: false, loops: false, board: false, otel: false, experiments: false, gen3: false },
+  };
   const $ = (id) => document.getElementById(id);
+
+  function markViewLoaded(name) {
+    state.loaded[name] = true;
+    const sec = $(`view-${name}`);
+    if (sec) sec.setAttribute("data-view-loaded", "true");
+  }
 
   function esc(val) {
     return String(val == null ? "" : val).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -103,9 +116,10 @@
   async function loadApprovals() {
     const box = $("approvals-container");
     try {
-      const items = pickList(await api("/api/approvals"), ["approvals", "items", "data"]).filter((a) => !a.status || a.status === "pending");
+      const items = pickList(await api("/api/approvals?only_pending=true"), ["approvals", "items", "data"]).filter((a) => !a.status || a.status === "pending");
       if (!items.length) {
         box.innerHTML = `<div class="empty-state">No pending Four-Stops approvals. Money-gated actions pause here until a human submits an explicit approval token.</div>`;
+        markViewLoaded("overview");
         return;
       }
       box.innerHTML = items.map((a) => `
@@ -120,6 +134,7 @@
             <button type="button" class="btn btn-danger-outline btn-sm" data-decide="rejected" data-id="${esc(a.id)}">Reject</button>
           </div>
         </div>`).join("");
+      markViewLoaded("overview");
     } catch (_) {
       box.innerHTML = `<div class="empty-state">Approvals endpoint unreachable. Start freewill serve to review pending Four-Stops tokens.</div>`;
     }
@@ -136,17 +151,24 @@
     } catch (err) { showToast(`Kill switch failed: ${err.message}`, true); }
   }
 
+  function formatTrigger(w) {
+    const kind = w.trigger_kind || "cron";
+    if (kind === "webhook") return `webhook ${w.webhook_path || "/"}`;
+    if (kind === "cron") return `cron ${w.cron_interval_ms || 0}ms`;
+    return kind;
+  }
+
   async function loadLoops() {
     const wfBody = $("workflows-tbody"), dlqBody = $("dlq-tbody");
-    try {
-      const [wfData, dlqData] = await Promise.all([api("/api/workflows"), api("/api/workflows/dlq")]);
-      const wfs = pickList(wfData, ["workflows", "items", "data"]);
+    const [wfRes, dlqRes] = await Promise.allSettled([api("/api/workflows"), api("/api/workflows/dlq")]);
+    if (wfRes.status === "fulfilled") {
+      const wfs = pickList(wfRes.value, ["workflows", "items", "data"]);
       wfBody.innerHTML = wfs.length ? wfs.map((w) => {
         const paused = Boolean(w.paused);
         return `<tr>
           <td><strong>${esc(w.name || w.id)}</strong><div class="mono muted">${esc(w.id)}</div></td>
           <td class="mono">${esc(w.project_id || "freewill")}</td>
-          <td class="mono">${esc(w.trigger_kind || "cron")} ${w.webhook_path ? esc(w.webhook_path) : `${w.cron_interval_ms || 0}ms`}</td>
+          <td class="mono">${esc(formatTrigger(w))}</td>
           <td><span class="badge ${paused ? "badge-amber" : "badge-teal"}">${paused ? "PAUSED" : "ACTIVE"}</span> ${w.money_gated ? `<span class="badge badge-terracotta">MONEY</span>` : ""}</td>
           <td class="mono">${esc(w.run_count ?? 0)}</td>
           <td class="row-actions">
@@ -154,18 +176,22 @@
             <button type="button" class="btn btn-primary btn-sm" data-wf-trigger="${esc(w.id)}">Trigger</button>
           </td></tr>`;
       }).join("") : `<tr><td colspan="6" class="empty-cell">No workflows registered yet.</td></tr>`;
+    } else {
+      wfBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load workflows from /api/workflows.</td></tr>`;
+    }
 
-      const dlqs = pickList(dlqData, ["dlq", "dead_letters", "items", "data"]);
+    if (dlqRes.status === "fulfilled") {
+      const dlqs = pickList(dlqRes.value, ["dlq", "dead_letters", "items", "data"]);
       dlqBody.innerHTML = dlqs.length ? dlqs.map((d) => `<tr>
         <td class="mono">${esc(d.id)}</td><td class="mono">${esc(d.workflow_id || "--")}</td>
         <td>${esc(d.error_msg || "execution error")}</td>
         <td><span class="badge ${d.replayed ? "badge-teal" : "badge-terracotta"}">${d.replayed ? "REPLAYED" : "OPEN"}</span></td>
         <td>${d.replayed ? "--" : `<button type="button" class="btn btn-secondary btn-sm" data-dlq-replay="${esc(d.id)}">Replay</button>`}</td></tr>`).join("")
         : `<tr><td colspan="5" class="empty-cell">Dead-letter queue is clear.</td></tr>`;
-    } catch (_) {
-      wfBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load workflows from /api/workflows.</td></tr>`;
+    } else {
       dlqBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load dead-letter queue.</td></tr>`;
     }
+    markViewLoaded("loops");
   }
 
   function renderTasks() {
@@ -176,7 +202,7 @@
     const filtered = state.tasks.filter((t) => {
       if (st && t.status !== st) return false;
       if (tag && !String(t.tags_csv || "").toLowerCase().includes(tag)) return false;
-      if (q && !`${t.id} ${t.title} ${t.owner} ${t.surface} ${t.tags_csv}`.toLowerCase().includes(q)) return false;
+      if (q && !`${t.id} ${t.project_id || ""} ${t.title} ${t.owner} ${t.surface} ${t.tags_csv}`.toLowerCase().includes(q)) return false;
       return true;
     });
     if (!filtered.length) { list.innerHTML = `<div class="empty-state">No tasks match the active filter.</div>`; return; }
@@ -186,7 +212,7 @@
         <div class="item-meta">
           <div class="item-title"><span class="badge ${cls}">${esc(t.status || "open")}</span> ${esc(t.title)}</div>
           <div class="item-sub mono">
-            <span>${esc(t.id)}</span><span>p=${esc(t.priority ?? 50)}</span>
+            <span>${esc(t.id)}</span><span>project=${esc(t.project_id || "freewill")}</span><span>p=${esc(t.priority ?? 50)}</span>
             ${t.owner ? `<span>owner=${esc(t.owner)}</span>` : ""}
             ${t.surface ? `<span>surface=${esc(t.surface)}</span>` : ""}
             ${t.tags_csv ? `<span>tags=${esc(t.tags_csv)}</span>` : ""}
@@ -202,136 +228,175 @@
 
   async function loadBoard() {
     const locksBody = $("locks-tbody");
-    try {
-      const [tasksData, locksData] = await Promise.all([api("/api/board/tasks"), api("/api/board/locks")]);
-      state.tasks = pickList(tasksData, ["tasks", "items", "data"]);
+    const [tasksRes, locksRes] = await Promise.allSettled([api("/api/board/tasks"), api("/api/board/locks")]);
+    if (tasksRes.status === "fulfilled") {
+      state.tasks = pickList(tasksRes.value, ["tasks", "items", "data"]);
       renderTasks();
-      const locks = pickList(locksData, ["locks", "items", "data"]);
+    } else {
+      state.tasks = [];
+      $("board-tasks-list").innerHTML = `<div class="empty-state">Unable to load tasks from /api/board/tasks.</div>`;
+    }
+    if (locksRes.status === "fulfilled") {
+      const locks = pickList(locksRes.value, ["locks", "items", "data"]);
       locksBody.innerHTML = locks.length ? locks.map((l) => `<tr>
         <td class="mono">${esc(l.surface_key || l.surface)}</td><td class="mono">${esc(l.project_id || "freewill")}</td>
         <td class="mono">${esc(l.task_id || "--")}</td><td class="mono">${esc(l.owner || "--")}</td><td class="mono">${esc(fmtTime(l.expires_ms))}</td></tr>`).join("")
         : `<tr><td colspan="5" class="empty-cell">No active surface collision locks.</td></tr>`;
-    } catch (_) {
-      state.tasks = []; renderTasks();
+    } else {
       locksBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load surface locks.</td></tr>`;
     }
+    markViewLoaded("board");
   }
 
   async function loadOtel() {
     const rBody = $("rollups-tbody"), eBody = $("errors-tbody");
-    try {
-      const [rData, eData] = await Promise.all([api("/api/otel/rollups"), api("/api/otel/errors")]);
-      const rollups = pickList(rData, ["rollups", "items", "data"]);
+    const [rRes, eRes] = await Promise.allSettled([api("/api/otel/rollups"), api("/api/otel/errors")]);
+    if (rRes.status === "fulfilled") {
+      const rollups = pickList(rRes.value, ["rollups", "items", "data"]);
       rBody.innerHTML = rollups.length ? rollups.map((r) => `<tr>
-        <td class="mono">${esc(r.service || "--")}</td><td class="mono">${esc(r.name || r.operation || "*")}</td>
-        <td class="mono">${esc(r.count ?? 0)}</td><td class="mono">${fmtNum(r.avg_ms)}</td>
+        <td class="mono"><strong>${esc(r.service || "--")}</strong><div class="muted">${esc(r.project_id || "freewill")}</div></td>
+        <td class="mono">${esc(r.name || r.operation || "*")}</td>
+        <td class="mono">${esc(r.count ?? r.span_count ?? 0)}</td><td class="mono">${fmtNum(r.avg_ms)}</td>
         <td class="mono">${fmtNum(r.p50_ms)}</td><td class="mono">${fmtNum(r.p95_ms)}</td><td class="mono">${fmtNum(r.p99_ms)}</td></tr>`).join("")
         : `<tr><td colspan="7" class="empty-cell">No latency rollups yet.</td></tr>`;
+    } else {
+      rBody.innerHTML = `<tr><td colspan="7" class="empty-cell">Unable to load OTel rollups.</td></tr>`;
+    }
 
-      const errs = pickList(eData, ["errors", "items", "data"]);
+    if (eRes.status === "fulfilled") {
+      const errs = pickList(eRes.value, ["errors", "items", "data"]);
       eBody.innerHTML = errs.length ? errs.map((e) => `<tr>
-        <td class="mono">${esc(e.service || "--")}</td><td><strong>${esc(e.error_type || "Error")}</strong>: ${esc(e.message || "")}</td>
+        <td class="mono"><strong>${esc(e.service || "--")}</strong><div class="muted">${esc(e.project_id || "freewill")}</div></td>
+        <td><strong>${esc(e.error_type || "Error")}</strong>: ${esc(e.message || "")}</td>
         <td class="mono">${esc(e.count ?? 1)}</td><td class="mono">${esc(e.recent_15m ?? 0)}</td>
         <td><span class="badge ${e.spike_alert ? "badge-terracotta" : "badge-neutral"}">${e.spike_alert ? "SPIKE" : "NORMAL"}</span></td></tr>`).join("")
         : `<tr><td colspan="5" class="empty-cell">No grouped errors recorded.</td></tr>`;
-    } catch (_) {
-      rBody.innerHTML = `<tr><td colspan="7" class="empty-cell">Unable to load OTel rollups.</td></tr>`;
+    } else {
       eBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load grouped errors.</td></tr>`;
     }
+    markViewLoaded("otel");
   }
 
   async function loadExperiments() {
     const expBody = $("experiments-tbody"), axBody = $("axioms-tbody");
-    try {
-      const [expData, axData] = await Promise.all([api("/api/experiments"), api("/api/axioms")]);
-      const exps = pickList(expData, ["experiments", "items", "data"]);
+    const [expRes, axRes] = await Promise.allSettled([api("/api/experiments"), api("/api/axioms")]);
+    if (expRes.status === "fulfilled") {
+      const exps = pickList(expRes.value, ["experiments", "items", "data"]);
       expBody.innerHTML = exps.length ? exps.map((e) => {
-        const srmBad = Boolean(e.srm_detected || e.srm_alert);
+        const srmBad = Boolean(e.srm_detected || e.srm_alert || e.srm_status === "mismatch" || e.status === "halted_srm");
         return `<tr>
-          <td><strong>${esc(e.name || e.id)}</strong><div class="mono muted">${esc(e.id)}</div></td>
+          <td><strong>${esc(e.name || e.id)}</strong><div class="mono muted">${esc(e.id)} · ${esc(e.project_id || "freewill")}</div></td>
           <td class="mono">${esc(e.surface || "--")}</td>
           <td class="mono">${esc(e.control_weight ?? 50)} / ${esc(e.treatment_weight ?? 50)}</td>
           <td><span class="badge ${srmBad ? "badge-terracotta" : "badge-teal"}">${srmBad ? "SRM ALERT" : "SRM OK"}</span></td>
-          <td><span class="badge badge-cobalt">${esc(e.status || "running")}</span> ${e.winner ? `<span class="mono">${esc(e.winner)}</span>` : ""}</td>
+          <td><span class="badge ${srmBad ? "badge-terracotta" : "badge-cobalt"}">${esc(e.status || "running")}</span> ${e.winner ? `<span class="mono">${esc(e.winner)}</span>` : ""}</td>
           <td><button type="button" class="btn btn-secondary btn-sm" data-exp-eval="${esc(e.id)}">Evaluate</button></td></tr>`;
       }).join("") : `<tr><td colspan="6" class="empty-cell">No experiments configured yet.</td></tr>`;
+    } else {
+      expBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load experiments.</td></tr>`;
+    }
 
-      const axioms = pickList(axData, ["axioms", "items", "data"]);
+    if (axRes.status === "fulfilled") {
+      const axioms = pickList(axRes.value, ["axioms", "items", "data"]);
       axBody.innerHTML = axioms.length ? axioms.map((a) => {
         const pct = Math.round(Math.max(0, Math.min(1, Number(a.confidence ?? a.posterior ?? 0.5))) * 100);
-        const prior = Math.min(0.55, Number(a.prior ?? 0.55));
+        const prior = Math.min(0.55, Number(a.prior ?? a.external_prior ?? 0));
         return `<tr>
-          <td><strong>${esc(a.domain || "core")}</strong>: ${esc(a.statement || a.id)}</td>
-          <td class="mono">&lt;= ${fmtNum(prior, 2)}</td>
+          <td><strong>${esc(a.domain || "core")}</strong>: ${esc(a.statement || a.id)}<div class="mono muted">${esc(a.project_id || "freewill")}</div></td>
+          <td class="mono">${fmtNum(prior, 2)} / 0.55</td>
           <td class="mono"><span class="conf-bar"><span class="conf-fill" style="width:${pct}%"></span></span>${pct}%</td>
           <td class="mono">${esc(a.proven_apps ?? a.apps_applicable ?? 0)}</td>
           <td><span class="badge ${a.status === "playbook_2apps" ? "badge-teal" : "badge-neutral"}">${esc(a.status || "candidate")}</span></td></tr>`;
       }).join("") : `<tr><td colspan="5" class="empty-cell">No Bayesian axioms registered yet.</td></tr>`;
-    } catch (_) {
-      expBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load experiments.</td></tr>`;
+    } else {
       axBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load axioms.</td></tr>`;
     }
+    markViewLoaded("experiments");
   }
 
   function tierBadge(tier) {
     if (tier === "l0_heal" || tier === "l0") return "badge-teal";
-    if (tier === "suppressed_four_stops") return "badge-terracotta";
+    if (tier === "four_stops_gate" || tier === "suppressed_four_stops") return "badge-terracotta";
     if (tier === "strong_ai_wake") return "badge-amber";
     return "badge-cobalt";
   }
 
   async function loadGen3Health() {
     const fBody = $("findings-tbody"), pBody = $("probes-tbody"), iBody = $("incidents-tbody"), rBody = $("rollbacks-tbody");
-    try {
-      const [fData, pData, iData, rData] = await Promise.all([
-        api("/api/gen3/findings"), api("/api/health/probes"), api("/api/health/incidents"), api("/api/health/rollbacks"),
-      ]);
-      const findings = pickList(fData, ["findings", "items", "data"]);
-      fBody.innerHTML = findings.length ? findings.map((f) => `<tr>
-        <td><strong>${esc(f.title || f.fingerprint || f.id)}</strong><div class="mono muted">${esc(f.id)}</div></td>
-        <td class="mono">${esc(f.system_id || "--")}</td>
-        <td><span class="badge ${tierBadge(f.tier_used)}">${esc(f.tier_used || "l0")}</span></td>
-        <td class="mono">${esc(f.state || "detected")}</td>
-        <td>${f.four_stops_action ? `<span class="badge badge-terracotta">LOCKED: ${esc(f.four_stops_action)}</span>` : `<span class="badge badge-neutral">Non-money</span>`}</td></tr>`).join("")
-        : `<tr><td colspan="5" class="empty-cell">No Gen 3 findings recorded.</td></tr>`;
+    const [fRes, pRes, iRes, rRes] = await Promise.allSettled([
+      api("/api/gen3/findings"), api("/api/health/probes"), api("/api/health/incidents?only_open=true"), api("/api/health/rollbacks"),
+    ]);
 
-      const probes = pickList(pData, ["probes", "items", "data"]);
+    if (fRes.status === "fulfilled") {
+      const findings = pickList(fRes.value, ["findings", "items", "data"]);
+      fBody.innerHTML = findings.length ? findings.map((f) => {
+        const locked = Boolean(f.four_stops_action || f.money_gated);
+        const lockLabel = f.four_stops_action || "money_gated";
+        return `<tr>
+          <td><strong>${esc(f.title || f.fingerprint || f.id)}</strong><div class="mono muted">${esc(f.id || f.finding_id)} · ${esc(f.project_id || "freewill")}</div></td>
+          <td class="mono">${esc(f.system_id || "--")}</td>
+          <td><span class="badge ${tierBadge(f.tier_used)}">${esc(f.tier_used || "l0")}</span></td>
+          <td class="mono">${esc(f.state || "detected")}</td>
+          <td>${locked ? `<span class="badge badge-terracotta">LOCKED: ${esc(lockLabel)}</span>` : `<span class="badge badge-neutral">Non-money</span>`}</td></tr>`;
+      }).join("") : `<tr><td colspan="5" class="empty-cell">No Gen 3 findings recorded.</td></tr>`;
+    } else {
+      fBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load Gen 3 findings.</td></tr>`;
+    }
+
+    if (pRes.status === "fulfilled") {
+      const probes = pickList(pRes.value, ["probes", "items", "data"]);
       pBody.innerHTML = probes.length ? probes.map((p) => `<tr>
-        <td><strong>${esc(p.name || p.id)}</strong></td><td class="mono">${esc(p.target || "--")}</td>
+        <td><strong>${esc(p.name || p.id)}</strong><div class="mono muted">${esc(p.project_id || "freewill")}</div></td>
+        <td class="mono">${esc(p.target || "--")}</td>
         <td class="mono">${esc(p.last_latency_ms ?? 0)}ms / ${esc(p.slo_latency_ms ?? 500)}ms</td>
         <td><span class="badge ${p.last_status === "healthy" ? "badge-teal" : p.last_status === "unhealthy" ? "badge-terracotta" : "badge-neutral"}">${esc(p.last_status || "unknown")}</span></td>
         <td>${p.money_gated ? `<span class="badge badge-terracotta">MONEY LOCK</span>` : `<span class="badge badge-neutral">AUTO</span>`}</td>
         <td><button type="button" class="btn btn-secondary btn-sm" data-probe-run="${esc(p.id)}">Run Probe</button></td></tr>`).join("")
         : `<tr><td colspan="6" class="empty-cell">No health probes configured.</td></tr>`;
+    } else {
+      pBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load health probes.</td></tr>`;
+    }
 
-      const incs = pickList(iData, ["incidents", "items", "data"]);
+    if (iRes.status === "fulfilled") {
+      const incs = pickList(iRes.value, ["incidents", "items", "data"]);
       iBody.innerHTML = incs.length ? incs.map((inc) => `<tr>
-        <td><strong>${esc(inc.message || inc.id)}</strong><div class="mono muted">${esc(inc.probe_id || "")}</div></td>
+        <td><strong>${esc(inc.message || inc.id)}</strong><div class="mono muted">${esc(inc.probe_id || "")} · ${esc(inc.project_id || "freewill")}</div></td>
         <td><span class="badge badge-terracotta">${esc(inc.severity || "degraded")}</span></td>
         <td class="mono">${esc(inc.rollback_status || "none")}</td></tr>`).join("")
         : `<tr><td colspan="3" class="empty-cell">No open incidents.</td></tr>`;
+    } else {
+      iBody.innerHTML = `<tr><td colspan="3" class="empty-cell">Unable to load incidents.</td></tr>`;
+    }
 
-      const rbs = pickList(rData, ["rollbacks", "items", "data"]);
+    if (rRes.status === "fulfilled") {
+      const rbs = pickList(rRes.value, ["rollbacks", "items", "data"]);
       rBody.innerHTML = rbs.length ? rbs.map((rb) => `<tr>
-        <td class="mono">${esc(rb.probe_id || "--")}</td><td class="mono">${esc(rb.command || "--")}</td>
+        <td class="mono">${esc(rb.probe_id || "--")}<div class="muted">${esc(rb.project_id || "freewill")}</div></td>
+        <td class="mono">${esc(rb.command || "--")}</td>
         <td><span class="badge ${rb.status === "executed" || rb.status === "succeeded" ? "badge-teal" : rb.status === "blocked_four_stops" ? "badge-terracotta" : "badge-amber"}">${esc(rb.status || "blocked")}</span></td></tr>`).join("")
         : `<tr><td colspan="3" class="empty-cell">No rollback hooks executed.</td></tr>`;
-    } catch (_) {
-      fBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load Gen 3 findings.</td></tr>`;
-      pBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load health probes.</td></tr>`;
-      iBody.innerHTML = `<tr><td colspan="3" class="empty-cell">Unable to load incidents.</td></tr>`;
+    } else {
       rBody.innerHTML = `<tr><td colspan="3" class="empty-cell">Unable to load rollbacks.</td></tr>`;
     }
+    markViewLoaded("gen3");
+  }
+
+  function loadView(viewName) {
+    if (viewName === "overview") return loadApprovals();
+    if (viewName === "loops") return loadLoops();
+    if (viewName === "board") return loadBoard();
+    if (viewName === "otel") return loadOtel();
+    if (viewName === "experiments") return loadExperiments();
+    if (viewName === "gen3") return loadGen3Health();
+    return Promise.resolve();
   }
 
   async function syncActiveView() {
-    await loadPulse();
-    if (state.view === "overview") await loadApprovals();
-    else if (state.view === "loops") await loadLoops();
-    else if (state.view === "board") await loadBoard();
-    else if (state.view === "otel") await loadOtel();
-    else if (state.view === "experiments") await loadExperiments();
-    else if (state.view === "gen3") await loadGen3Health();
+    await Promise.allSettled([loadPulse(), loadView(state.view)]);
+  }
+
+  async function preloadAllViews() {
+    await Promise.allSettled([loadPulse(), loadApprovals(), loadLoops(), loadBoard(), loadOtel(), loadExperiments(), loadGen3Health()]);
   }
 
   function switchView(nextView) {
@@ -366,6 +431,10 @@
     $("btn-kill-switch").addEventListener("click", () => toggleKillSwitch($("ks-reason").value.trim()));
     $("form-kill-switch").addEventListener("submit", (e) => { e.preventDefault(); toggleKillSwitch($("ks-reason").value.trim()); });
     document.querySelectorAll(".nav-item").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
+    document.querySelectorAll(".kpi-card[data-jump-view]").forEach((card) => {
+      card.style.cursor = "pointer";
+      card.addEventListener("click", () => switchView(card.dataset.jumpView));
+    });
 
     $("btn-tick-due").addEventListener("click", async () => {
       try { await api("/api/workflows/tick", { method: "POST", body: {} }); pushActivity("Ticked due workflows"); showToast("Due workflows ticked."); await syncActiveView(); }
@@ -405,8 +474,8 @@
     $("btn-ingest-test").addEventListener("click", async () => {
       const now = Date.now();
       const lines = [
-        JSON.stringify({ kind: "span", project_id: "freewill", service: "mission-control", name: "ui.smoke", duration_ms: 14.2, status: "ok", ts_ms: now }),
-        JSON.stringify({ kind: "error", project_id: "freewill", service: "mission-control", error_type: "SmokeCheck", message: "operator test signal", ts_ms: now }),
+        JSON.stringify({ schema: "freewill.otel.v1", kind: "span", project_id: "freewill", service: "mission-control", name: "ui.smoke", duration_ms: 14.2, status: "ok", ts_ms: now }),
+        JSON.stringify({ schema: "freewill.otel.v1", kind: "error", project_id: "freewill", service: "mission-control", error_type: "SmokeCheck", message: "operator test signal", ts_ms: now }),
       ].join("\n");
       try {
         await api("/v1/otel/jsonl", { method: "POST", headers: { "Content-Type": "application/x-ndjson" }, body: lines });
@@ -469,6 +538,6 @@
   applyTheme(savedTheme);
   bindEvents();
   pushActivity("Mission Control initialized");
-  syncActiveView();
-  setInterval(loadPulse, 15000);
+  preloadAllViews();
+  setInterval(syncActiveView, 15000);
 })();

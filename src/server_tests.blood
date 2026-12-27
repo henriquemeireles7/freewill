@@ -316,13 +316,24 @@ test "http gen3, four-stops approvals, support ingest, and health watch e2e" {
         assert run.status == 200u16
         assert json_get_str(run.body, "status", "") == "unhealthy"
 
-        let incs = route_http_request(mut db, mk_req("GET", "/api/health/incidents", "", ""), ts + 50i64)
+        let incs = route_http_request(mut db, mk_req("GET", "/api/health/incidents", "only_open=true", ""), ts + 50i64)
         assert incs.status == 200u16
         assert incs.body.contains(pid)
 
         let rbs = route_http_request(mut db, mk_req("GET", "/api/health/rollbacks", "", ""), ts + 60i64)
         assert rbs.status == 200u16
         assert rbs.body.contains(pid)
+
+        // Experiments list exposes live SRM status/detection for UI data binding
+        let srm_exp = route_http_request(mut db, mk_req("POST", "/api/experiments", "", "{\"project_id\":\"freewill\",\"name\":\"skew-test\",\"surface\":\"paywall\",\"control_weight\":50,\"treatment_weight\":50}"), ts + 70i64)
+        assert srm_exp.status == 200u16
+        let srm_id = json_get_str(srm_exp.body, "id", "")
+        let _ = route_http_request(mut db, mk_req("POST", "/api/experiments/obs", "", "{\"experiment_id\":\"${srm_id}\",\"project_id\":\"freewill\",\"arm\":\"control\",\"assigned\":800,\"visitors\":800,\"conversions\":40}"), ts + 71i64)
+        let _ = route_http_request(mut db, mk_req("POST", "/api/experiments/obs", "", "{\"experiment_id\":\"${srm_id}\",\"project_id\":\"freewill\",\"arm\":\"treatment\",\"assigned\":200,\"visitors\":200,\"conversions\":10}"), ts + 72i64)
+        let exp_list = route_http_request(mut db, mk_req("GET", "/api/experiments", "", ""), ts + 73i64)
+        assert exp_list.status == 200u16
+        assert exp_list.body.contains("\"srm_detected\":true")
+        assert exp_list.body.contains("\"srm_status\":\"mismatch\"")
     }
 }
 
