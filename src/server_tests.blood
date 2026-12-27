@@ -1,0 +1,327 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// HTTP Server, CSRF Guard, Static UI & Full REST API E2E Tests
+// ---------------------------------------------------------------------------
+
+priv fn mk_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        host_header: "127.0.0.1:8787",
+        body: body.clone(),
+    }
+}
+
+test "http parser, query decoding, header validation, and ipv4" {
+    let raw = "POST /api/board/tasks?project_id=freewill&q=hello+world&tag=core%2Cui HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 13\r\nIdempotency-Key: idem-42\r\nOrigin: http://127.0.0.1:8787\r\nSec-Fetch-Site: same-origin\r\n\r\n{\"title\":\"a\"}"
+    let parsed = parse_http_request(raw)
+    assert parsed is .Some(_)
+    if parsed is .Some(req) {
+        assert req.method == "POST"
+        assert req.path == "/api/board/tasks"
+        assert query_param(req.query, "project_id") == "freewill"
+        assert query_param(req.query, "q") == "hello world"
+        assert query_param(req.query, "tag") == "core,ui"
+        assert req.idempotency_key == "idem-42"
+        assert req.body == "{\"title\":\"a\"}"
+    }
+    let te_raw = "POST /api/workflows HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    assert parse_http_request(te_raw) is .None
+    let dup_cl = "POST /api/workflows HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}"
+    assert parse_http_request(dup_cl) is .None
+    assert parse_ipv4("127.0.0.1").addr == 0x7f00_0001u32
+    assert parse_ipv4("localhost").addr == 0x7f00_0001u32
+    assert parse_ipv4("0.0.0.0").addr == 0u32
+    assert parse_ipv4("10.0.0.5").addr == 0x0a00_0005u32
+}
+
+test "http csrf host and origin guard rejects cross-site with 403" {
+    let cfg = HttpServerConfig { bind_host: "127.0.0.1", port: 8787u16, api_token: "secret-tok-99", extra_hosts: "" }
+    let ok_same = HttpRequest {
+        method: "POST", path: "/api/workflows", query: "",
+        host_header: "127.0.0.1:8787", origin_header: "http://127.0.0.1:8787", fetch_site: "same-origin",
+    }
+    assert api_request_trusted(ok_same, cfg)
+    assert check_http_guard(ok_same, cfg) is .None
+
+    let evil_origin = HttpRequest {
+        method: "POST", path: "/api/workflows", query: "",
+        host_header: "127.0.0.1:8787", origin_header: "https://evil.example", fetch_site: "cross-site",
+    }
+    assert !api_request_trusted(evil_origin, cfg)
+    if check_http_guard(evil_origin, cfg) is .Some(denied) {
+        assert denied.status == 403u16
+    } else {
+        assert false
+    }
+
+    let dns_rebind = HttpRequest {
+        method: "GET", path: "/api/pulse", query: "",
+        host_header: "attacker.example:8787",
+    }
+    assert !api_request_trusted(dns_rebind, cfg)
+    if check_http_guard(dns_rebind, cfg) is .Some(denied) {
+        assert denied.status == 403u16
+    } else {
+        assert false
+    }
+
+    let bearer_req = HttpRequest {
+        method: "POST", path: "/v1/otel/jsonl", query: "",
+        host_header: "collector.internal:8787", auth_header: "Bearer secret-tok-99",
+    }
+    assert api_request_trusted(bearer_req, cfg)
+}
+
+test "http static ui routes and security headers" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        let r_root = route_http_request(mut db, mk_req("GET", "/", "", ""), ts)
+        assert r_root.status == 200u16
+        assert r_root.content_type.contains("text/html")
+        assert r_root.body.contains("freewill")
+        let hdr = http_wire_headers(r_root)
+        assert hdr.contains("X-Content-Type-Options: nosniff")
+        assert hdr.contains("X-Frame-Options: DENY")
+        assert hdr.contains("Referrer-Policy: no-referrer")
+        assert hdr.contains("Content-Security-Policy:")
+
+        let r_css = route_http_request(mut db, mk_req("GET", "/styles.css", "", ""), ts)
+        assert r_css.status == 200u16
+        assert r_css.content_type.contains("text/css")
+
+        let r_js = route_http_request(mut db, mk_req("GET", "/app.js", "", ""), ts)
+        assert r_js.status == 200u16
+        assert r_js.content_type.contains("application/javascript")
+
+        let r_svg = route_http_request(mut db, mk_req("GET", "/favicon.svg", "", ""), ts)
+        assert r_svg.status == 200u16
+        assert r_svg.content_type.contains("image/svg+xml")
+
+        let r_health = route_http_request(mut db, mk_req("GET", "/api/health", "", ""), ts)
+        assert r_health.status == 200u16
+        assert json_get_bool(r_health.body, "ok", false)
+        assert json_get_bool(r_health.body, "four_stops_locked", false)
+    }
+}
+
+test "http loops, webhooks, dlq replay, kill-switch, and pulse cache" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cache = ServerCache {}
+        let ts = 1_700_000_000_000i64
+
+        let p0 = route_http_cached(mut db, mut cache, mk_req("GET", "/api/pulse", "", ""), ts)
+        assert p0.status == 200u16
+        assert json_get_i64(p0.body, "workflows_total", -1i64) == 0i64
+        assert !cache.pulse_json.is_empty()
+
+        let reg = route_http_cached(mut db, mut cache, mk_req("POST", "/api/workflows", "", "{\"project_id\":\"freewill\",\"name\":\"nightly\",\"trigger_kind\":\"cron\",\"cron_interval_ms\":60000,\"step_spec\":\"noop\",\"max_retries\":2}"), ts + 10i64)
+        assert reg.status == 200u16
+        assert cache.pulse_json.is_empty()
+        let wf_id = json_get_str(reg.body, "id", "")
+        assert !wf_id.is_empty()
+
+        let p1 = route_http_cached(mut db, mut cache, mk_req("GET", "/api/pulse", "", ""), ts + 20i64)
+        assert json_get_i64(p1.body, "workflows_total", -1i64) == 1i64
+
+        let list_r = route_http_request(mut db, mk_req("GET", "/api/workflows", "", ""), ts + 30i64)
+        assert list_r.status == 200u16
+        assert list_r.body.contains(wf_id)
+
+        let trig = route_http_request(mut db, mk_req("POST", "/api/workflows/trigger", "", "{\"id\":\"${wf_id}\"}"), ts + 40i64)
+        assert trig.status == 200u16
+        assert json_get_str(trig.body, "status", "") == "succeeded"
+
+        let paused = route_http_request(mut db, mk_req("POST", "/api/workflows/pause", "", "{\"id\":\"${wf_id}\",\"paused\":true}"), ts + 50i64)
+        assert paused.status == 200u16
+        assert json_get_bool(paused.body, "paused", false)
+
+        let wh_reg = route_http_request(mut db, mk_req("POST", "/api/workflows", "", "{\"project_id\":\"freewill\",\"name\":\"hook\",\"trigger_kind\":\"webhook\",\"webhook_path\":\"/stripe-test\",\"step_spec\":\"echo:ok\",\"max_retries\":2}"), ts + 60i64)
+        assert wh_reg.status == 200u16
+        let wh_run = route_http_request(mut db, mk_req("POST", "/webhooks/stripe-test", "", "{\"event\":\"ping\"}"), ts + 70i64)
+        assert wh_run.status == 200u16
+        assert json_get_str(wh_run.body, "status", "") == "succeeded"
+
+        let fail_wf = route_http_request(mut db, mk_req("POST", "/api/workflows", "", "{\"project_id\":\"freewill\",\"name\":\"flaky\",\"trigger_kind\":\"manual\",\"step_spec\":\"fail:boom\",\"max_retries\":1}"), ts + 75i64)
+        assert fail_wf.status == 200u16
+        let fail_id = json_get_str(fail_wf.body, "id", "")
+        let fail_run = route_http_request(mut db, mk_req("POST", "/api/workflows/trigger", "", "{\"id\":\"${fail_id}\"}"), ts + 76i64)
+        assert fail_run.status == 200u16
+        assert json_get_str(fail_run.body, "status", "") == "dead_letter"
+
+        let dlq = route_http_request(mut db, mk_req("GET", "/api/workflows/dlq", "", ""), ts + 77i64)
+        assert dlq.status == 200u16
+        assert dlq.body.contains(fail_id)
+
+        let ks_on = route_http_request(mut db, mk_req("POST", "/api/workflows/kill-switch", "", "{\"active\":true,\"reason\":\"drill\"}"), ts + 80i64)
+        assert ks_on.status == 200u16
+        assert json_get_bool(ks_on.body, "active", false)
+
+        let tick_ks = route_http_request(mut db, mk_req("POST", "/api/workflows/tick", "", "{}"), ts + 90i64)
+        assert tick_ks.status == 200u16
+        assert json_get_bool(tick_ks.body, "skipped_kill_switch", false)
+    }
+}
+
+test "http work board e2e create, claim, locks, done, and pulse" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        let created = route_http_request(mut db, mk_req("POST", "/api/board/tasks", "", "{\"project_id\":\"freewill\",\"title\":\"Ship HTTP server\",\"priority\":90,\"tags_csv\":\"http,core\",\"surface\":\"http/server\"}"), ts)
+        assert created.status == 200u16
+        let tid = json_get_str(created.body, "id", "")
+        assert !tid.is_empty()
+
+        let claimed = route_http_request(mut db, mk_req("POST", "/api/board/claim", "", "{\"id\":\"${tid}\"}"), ts + 10i64)
+        assert claimed.status == 200u16
+        assert json_get_str(claimed.body, "owner", "") == "operator-ui"
+        assert json_get_str(claimed.body, "status", "") == "in_progress"
+
+        let locks = route_http_request(mut db, mk_req("GET", "/api/board/locks", "", ""), ts + 20i64)
+        assert locks.status == 200u16
+        assert locks.body.contains("http/server")
+
+        let done = route_http_request(mut db, mk_req("POST", "/api/board/done", "", "{\"id\":\"${tid}\",\"proof_sha\":\"abc1234\"}"), ts + 30i64)
+        assert done.status == 200u16
+        assert json_get_str(done.body, "status", "") == "done"
+        assert json_get_str(done.body, "proof_sha", "") == "abc1234"
+
+        let listed = route_http_request(mut db, mk_req("GET", "/api/board/tasks", "status=done&tag=http", ""), ts + 40i64)
+        assert listed.status == 200u16
+        assert json_get_bool(listed.body, "ok", false)
+        assert json_get_i64(listed.body, "total", 0i64) == 1i64
+
+        let bp = route_http_request(mut db, mk_req("GET", "/api/board/pulse", "project_id=freewill", ""), ts + 50i64)
+        assert bp.status == 200u16
+        assert json_get_i64(bp.body, "done_count", 0i64) == 1i64
+    }
+}
+
+test "http otel, experiments, and axioms e2e" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        let ndjson = "{\"kind\":\"span\",\"project_id\":\"freewill\",\"service\":\"api\",\"name\":\"req\",\"duration_ms\":12.5,\"status\":\"ok\",\"ts_ms\":1700000000000}\n{\"kind\":\"error\",\"project_id\":\"eddy\",\"service\":\"web\",\"error_type\":\"Timeout\",\"message\":\"upstream timeout\",\"ts_ms\":1700000000000}"
+        let ing = route_http_request(mut db, mk_req("POST", "/v1/otel/jsonl", "", ndjson), ts)
+        assert ing.status == 200u16
+        assert json_get_i64(ing.body, "spans", 0i64) == 1i64
+        assert json_get_i64(ing.body, "errors", 0i64) == 1i64
+
+        let tr = route_http_request(mut db, mk_req("POST", "/v1/traces", "", "{\"project_id\":\"eddy\",\"service\":\"web\",\"name\":\"render\",\"duration_ms\":25.0,\"start_ms\":1700000000100}"), ts)
+        assert tr.status == 200u16
+        let met = route_http_request(mut db, mk_req("POST", "/v1/metrics", "", "{\"project_id\":\"freewill\",\"service\":\"api\",\"name\":\"rps\",\"value\":42.0,\"unit\":\"req/s\"}"), ts)
+        assert met.status == 200u16
+        let er = route_http_request(mut db, mk_req("POST", "/v1/errors", "", "{\"project_id\":\"freewill\",\"service\":\"api\",\"error_kind\":\"Panic\",\"message\":\"bad state\"}"), ts)
+        assert er.status == 200u16
+
+        let rollups_all = route_http_request(mut db, mk_req("GET", "/api/otel/rollups", "", ""), ts)
+        assert rollups_all.status == 200u16
+        assert rollups_all.body.contains("\"span_count\"")
+        assert rollups_all.body.contains("\"count\"")
+        assert rollups_all.body.contains("\"name\":\"*\"")
+        assert rollups_all.body.contains("freewill")
+        assert rollups_all.body.contains("eddy")
+
+        let rollups_iso = route_http_request(mut db, mk_req("GET", "/api/otel/rollups", "project_id=freewill", ""), ts)
+        assert rollups_iso.status == 200u16
+        assert rollups_iso.body.contains("freewill")
+        assert !rollups_iso.body.contains("eddy")
+
+        let spans_all = route_http_request(mut db, mk_req("GET", "/api/otel/spans", "", ""), ts)
+        assert spans_all.status == 200u16
+        assert spans_all.body.contains("render")
+
+        let errs = route_http_request(mut db, mk_req("GET", "/api/otel/errors", "", ""), ts)
+        assert errs.status == 200u16
+        assert errs.body.contains("Timeout")
+
+        let exp = route_http_request(mut db, mk_req("POST", "/api/experiments", "", "{\"project_id\":\"freewill\",\"name\":\"cta-test\",\"surface\":\"hero\",\"control_weight\":50,\"treatment_weight\":50}"), ts)
+        assert exp.status == 200u16
+        let exp_id = json_get_str(exp.body, "id", "")
+
+        let buck = route_http_request(mut db, mk_req("POST", "/api/experiments/bucket", "", "{\"project_id\":\"freewill\",\"experiment_id\":\"${exp_id}\",\"surface\":\"hero\",\"user_id\":\"u-42\"}"), ts)
+        assert buck.status == 200u16
+        assert json_get_str(buck.body, "arm", "") == json_get_str(buck.body, "variant", "")
+        assert !json_get_str(buck.body, "bucket_hash", "").is_empty()
+
+        let obs = route_http_request(mut db, mk_req("POST", "/api/experiments/obs", "", "{\"experiment_id\":\"${exp_id}\",\"project_id\":\"freewill\",\"arm\":\"control\",\"assigned\":120,\"visitors\":120,\"conversions\":12}"), ts)
+        assert obs.status == 200u16
+
+        let ev = route_http_request(mut db, mk_req("POST", "/api/experiments/evaluate", "", "{\"id\":\"${exp_id}\"}"), ts)
+        assert ev.status == 200u16
+        assert json_get_str(ev.body, "decision", "") == json_get_str(ev.body, "status", "")
+
+        let ax = route_http_request(mut db, mk_req("POST", "/api/axioms", "", "{\"project_id\":\"freewill\",\"domain\":\"ui\",\"statement\":\"Fast pulse boosts operator speed\"}"), ts)
+        assert ax.status == 200u16
+        let ax_id = json_get_str(ax.body, "id", "")
+        let ax_ev = route_http_request(mut db, mk_req("POST", "/api/axioms/evidence", "", "{\"axiom_id\":\"${ax_id}\",\"tier\":\"E1\",\"app_id\":\"freewill\",\"note\":\"bench\"}"), ts)
+        assert ax_ev.status == 200u16
+        let ax_list = route_http_request(mut db, mk_req("GET", "/api/axioms", "", ""), ts)
+        assert ax_list.status == 200u16
+        assert ax_list.body.contains("\"prior\"")
+        assert ax_list.body.contains("\"external_prior\"")
+        assert ax_list.body.contains("\"derived_status\"")
+    }
+}
+
+test "http gen3, four-stops approvals, support ingest, and health watch e2e" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        let sup = route_http_request(mut db, mk_req("POST", "/api/support/ingest", "", "{\"project_id\":\"freewill\",\"category\":\"billing\",\"subject\":\"Refund request #101\",\"body\":\"double charge\"}"), ts)
+        assert sup.status == 200u16
+        assert json_get_bool(sup.body, "money_gated", false)
+        assert !json_get_bool(sup.body, "auto_heal_allowed", true)
+        let appr_id = json_get_str(sup.body, "approval_id", "")
+        let find_id = json_get_str(sup.body, "finding_id", "")
+        assert !appr_id.is_empty()
+
+        let finds = route_http_request(mut db, mk_req("GET", "/api/gen3/findings", "", ""), ts)
+        assert finds.status == 200u16
+        assert finds.body.contains("\"finding_id\"")
+        assert finds.body.contains("\"four_stops_action\"")
+
+        let meta = route_http_request(mut db, mk_req("POST", "/api/gen3/meta-review", "", "{\"finding_id\":\"${find_id}\",\"project_id\":\"freewill\",\"q0_eliminate\":\"idempotent checkout\",\"q2_context_score\":5}"), ts + 5i64)
+        assert meta.status == 200u16
+
+        let apprs = route_http_request(mut db, mk_req("GET", "/api/approvals", "", ""), ts)
+        assert apprs.status == 200u16
+        assert apprs.body.contains(appr_id)
+
+        let no_tok = route_http_request(mut db, mk_req("POST", "/api/approvals/decide", "", "{\"id\":\"${appr_id}\",\"decision\":\"approved\",\"approval_token\":\"\"}"), ts + 10i64)
+        assert no_tok.status == 400u16
+
+        let ok_tok = route_http_request(mut db, mk_req("POST", "/api/approvals/decide", "", "{\"id\":\"${appr_id}\",\"decision\":\"approved\",\"approval_token\":\"founder-ok-2026\"}"), ts + 20i64)
+        assert ok_tok.status == 200u16
+        assert json_get_str(ok_tok.body, "status", "") == "approved"
+
+        let pr = route_http_request(mut db, mk_req("POST", "/api/health/probes", "", "{\"project_id\":\"freewill\",\"name\":\"api-probe\",\"kind\":\"http\",\"target\":\"mock://fail\",\"slo_latency_ms\":200,\"fail_threshold\":1,\"money_gated\":false,\"rollback_cmd\":\"echo rollback\"}"), ts + 30i64)
+        assert pr.status == 200u16
+        let pid = json_get_str(pr.body, "id", "")
+
+        let run = route_http_request(mut db, mk_req("POST", "/api/health/probes/run", "", "{\"id\":\"${pid}\"}"), ts + 40i64)
+        assert run.status == 200u16
+        assert json_get_str(run.body, "status", "") == "unhealthy"
+
+        let incs = route_http_request(mut db, mk_req("GET", "/api/health/incidents", "", ""), ts + 50i64)
+        assert incs.status == 200u16
+        assert incs.body.contains(pid)
+
+        let rbs = route_http_request(mut db, mk_req("GET", "/api/health/rollbacks", "", ""), ts + 60i64)
+        assert rbs.status == 200u16
+        assert rbs.body.contains(pid)
+    }
+}

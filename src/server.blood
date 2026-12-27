@@ -1,0 +1,520 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Main HTTP Router: Static UI, Health/Pulse, Workflows, Board & Health Watch
+// ---------------------------------------------------------------------------
+
+const PULSE_CACHE_TTL_MS: i64 = 1_000i64
+
+@derive(std.Json, Eq, Show)
+priv struct ApiHealthPayload {
+    pub ok: bool = true
+    pub name: str = "freewill"
+    pub version: str = "0.1.0"
+    pub four_stops_locked: bool = true
+    pub ts_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct WorkflowsListPayload {
+    pub ok: bool = true
+    pub workflows: Vec<WorkflowRecord>
+}
+
+@derive(std.Json, Eq, Show)
+priv struct DlqListPayload {
+    pub ok: bool = true
+    pub dlq: Vec<DeadLetterRecord>
+}
+
+@derive(std.Json, Eq, Show)
+priv struct BoardTasksPayload {
+    pub ok: bool = true
+    pub tasks: Vec<BoardTask>
+    pub total: i64 = 0i64
+    pub query_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct BoardLocksPayload {
+    pub ok: bool = true
+    pub locks: Vec<SurfaceLock>
+}
+
+@derive(std.Json, Eq, Show)
+priv struct BoardPulsePayload {
+    pub ok: bool = true
+    pub project_id: str = ""
+    pub open_count: i64 = 0i64
+    pub in_progress_count: i64 = 0i64
+    pub blocked_count: i64 = 0i64
+    pub done_count: i64 = 0i64
+    pub active_locks: i64 = 0i64
+    pub query_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ProbesListPayload {
+    pub ok: bool = true
+    pub probes: Vec<HealthProbeRecord>
+}
+
+@derive(std.Json, Eq, Show)
+priv struct IncidentsListPayload {
+    pub ok: bool = true
+    pub incidents: Vec<HealthIncidentRecord>
+}
+
+@derive(std.Json, Eq, Show)
+priv struct RollbacksListPayload {
+    pub ok: bool = true
+    pub rollbacks: Vec<RollbackRecord>
+}
+
+// ---------------------------------------------------------------------------
+// Static UI Assets & Health / Pulse
+// ---------------------------------------------------------------------------
+
+priv fn route_static(req: HttpRequest) -> Option<HttpResponse> {
+    if req.method != "GET" { return .None }
+    if get_web_asset(req.path) is .Some(asset) {
+        let cache = if req.path == "/" || req.path == "/index.html" { "no-cache" } else { "public, max-age=300" }
+        return .Some(http_static(asset.content_type, asset.body, cache))
+    }
+    .None
+}
+
+priv fn route_health_pulse(
+    mut db: bsqlite.Database,
+    mut cache: ServerCache,
+    req: HttpRequest,
+    now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs } {
+    if req.method == "GET" && req.path == "/api/health" {
+        let body = std.json.encode(ApiHealthPayload {
+            ok: true,
+            name: "freewill",
+            version: "0.1.0",
+            four_stops_locked: true,
+            ts_ms: now,
+        })
+        return .Some(http_json(200u16, "OK", body))
+    }
+    if req.method == "GET" && req.path == "/api/pulse" {
+        if !cache.pulse_json.is_empty() && now - cache.pulse_at_ms < PULSE_CACHE_TTL_MS && now >= cache.pulse_at_ms {
+            return .Some(http_json(200u16, "OK", cache.pulse_json))
+        }
+        let res = try {
+            let encoded = std.json.encode(build_pulse(mut db, now)?)
+            cache.pulse_json = encoded.clone()
+            cache.pulse_at_ms = now
+            http_json(200u16, "OK", encoded)
+        } catch {
+            e => http_error(500u16, "pulse query failed: ${e}")
+        }
+        return .Some(res)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 1: Durable Workflows, DLQ, Kill Switch & Webhooks
+// ---------------------------------------------------------------------------
+
+priv fn handle_register_workflow(
+    mut db: bsqlite.Database,
+    body: str,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let wf = register_workflow(
+            mut db,
+            json_get_str(body, "project_id", "freewill"),
+            json_get_str(body, "name", ""),
+            json_get_str(body, "trigger_kind", "cron"),
+            json_get_i64(body, "cron_interval_ms", 60_000i64),
+            json_get_str(body, "webhook_path", ""),
+            json_get_str(body, "step_spec", "noop"),
+            json_get_i64(body, "max_retries", 3i64),
+            json_get_bool(body, "money_gated", false),
+        )?
+        http_json(200u16, "OK", std.json.encode(wf))
+    } catch {
+        LoopError { message } => http_error(400u16, message)
+        e => http_error(500u16, "${e}")
+    }
+}
+
+priv fn handle_trigger_workflow(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let wf_id = json_get_str(req.body, "id", json_get_str(req.body, "workflow_id", ""))
+    let raw_idem = json_get_str(req.body, "idempotency_key", req.idempotency_key)
+    let idem = if raw_idem.trim().is_empty() { make_id("trig") } else { raw_idem }
+    let payload = json_get_str(req.body, "payload_json", "{}")
+    try {
+        let run = trigger_workflow(mut db, wf_id, idem, payload, now)?
+        http_json(200u16, "OK", std.json.encode(run))
+    } catch {
+        LoopError { message } => http_error(400u16, message)
+        e => http_error(500u16, "${e}")
+    }
+}
+
+priv fn dispatch_webhook_candidates(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let raw_idem = if !req.idempotency_key.trim().is_empty() {
+        req.idempotency_key.trim()
+    } else {
+        json_get_str(req.body, "idempotency_key", "")
+    }
+    let idem = if raw_idem.trim().is_empty() { make_id("wh") } else { raw_idem }
+    let payload = if req.body.trim().is_empty() { "{}" } else { req.body.clone() }
+    let suffix = if req.path.len() > 9u64 { req.path[9u64..req.path.len()].clone() } else { "" }
+    let bare = if suffix.starts_with("/") && suffix.len() > 1u64 { suffix[1u64..suffix.len()].clone() } else { suffix.clone() }
+    let candidates: Vec<str> = [req.path.clone(), suffix, bare]
+    for path in candidates {
+        if path.is_empty() { continue }
+        let res: Result<WorkflowRunRecord, str> = try {
+            .Ok(trigger_webhook(mut db, path, idem.clone(), payload.clone(), now)?)
+        } catch {
+            LoopError { message } => {
+                if message == "webhook workflow not found" { .Err("not_found") } else { .Err(message) }
+            }
+            e => .Err("${e}")
+        }
+        match res {
+            .Ok(run) => return http_json(200u16, "OK", std.json.encode(run))
+            .Err(err) => {
+                if err != "not_found" { return http_error(400u16, err) }
+            }
+        }
+    }
+    http_error(404u16, "webhook workflow not found: ${req.path}")
+}
+
+priv fn route_workflows_a(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "GET" && req.path == "/api/workflows" {
+        let proj = query_param(req.query, "project_id")
+        let res = try {
+            let rows = list_workflows(mut db, proj)?
+            http_json(200u16, "OK", std.json.encode(WorkflowsListPayload { ok: true, workflows: rows }))
+        } catch {
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/workflows" {
+        return .Some(handle_register_workflow(mut db, req.body))
+    }
+    if req.method == "POST" && req.path == "/api/workflows/pause" {
+        let id = json_get_str(req.body, "id", json_get_str(req.body, "workflow_id", ""))
+        let paused = json_get_bool(req.body, "paused", true)
+        let res = try {
+            http_json(200u16, "OK", std.json.encode(set_workflow_paused(mut db, id, paused)?))
+        } catch {
+            LoopError { message } => http_error(400u16, message)
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/workflows/trigger" {
+        return .Some(handle_trigger_workflow(mut db, req, now))
+    }
+    .None
+}
+
+priv fn route_workflows_b(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "POST" && req.path == "/api/workflows/tick" {
+        let res = try {
+            http_json(200u16, "OK", std.json.encode(tick_due_workflows(mut db, now)?))
+        } catch {
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/workflows/kill-switch" {
+        let scope = json_get_str(req.body, "scope", "global")
+        let active = json_get_bool(req.body, "active", false)
+        let reason = json_get_str(req.body, "reason", "")
+        let res = try {
+            http_json(200u16, "OK", std.json.encode(set_kill_switch(mut db, scope, active, reason, now)?))
+        } catch {
+            LoopError { message } => http_error(400u16, message)
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    if req.method == "GET" && req.path == "/api/workflows/dlq" {
+        let proj = query_param(req.query, "project_id")
+        let res = try {
+            let rows = list_dead_letters(mut db, proj)?
+            http_json(200u16, "OK", std.json.encode(DlqListPayload { ok: true, dlq: rows }))
+        } catch {
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/workflows/dlq/replay" {
+        let id = json_get_str(req.body, "id", json_get_str(req.body, "dlq_id", ""))
+        let res = try {
+            http_json(200u16, "OK", std.json.encode(replay_dead_letter(mut db, id, now)?))
+        } catch {
+            LoopError { message } => http_error(400u16, message)
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path.starts_with("/webhooks/") {
+        return .Some(dispatch_webhook_candidates(mut db, req, now))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 2: Unified Work Board
+// ---------------------------------------------------------------------------
+
+priv fn handle_board_done(
+    mut db: bsqlite.Database,
+    body: str,
+    now: i64,
+) -> HttpResponse needs { std.sys.Fs } {
+    let id = json_get_str(body, "id", json_get_str(body, "task_id", ""))
+    let raw_owner = json_get_str(body, "owner", "").trim()
+    let owner = if raw_owner.is_empty() {
+        try { get_task(mut db, id)?.owner } catch { BoardError { .. } => "" }
+    } else {
+        raw_owner
+    }
+    try {
+        let task = complete_task(
+            mut db,
+            id,
+            owner,
+            json_get_str(body, "proof_sha", ""),
+            json_get_str(body, "result", ""),
+            json_get_str(body, "unchecked", ""),
+            now,
+        )?
+        http_json(200u16, "OK", std.json.encode(task))
+    } catch {
+        BoardError { message } => http_error(400u16, message)
+    }
+}
+
+priv fn route_board_writes(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "POST" && req.path == "/api/board/tasks" {
+        let res = try {
+            let task = create_task(
+                mut db,
+                json_get_str(req.body, "project_id", "freewill"),
+                json_get_str(req.body, "parent_id", ""),
+                json_get_str(req.body, "title", ""),
+                json_get_str(req.body, "owner", ""),
+                json_get_i64(req.body, "priority", 50i64),
+                json_get_str(req.body, "tags_csv", ""),
+                json_get_str(req.body, "surface", ""),
+                json_get_str(req.body, "why", ""),
+                now,
+            )?
+            http_json(200u16, "OK", std.json.encode(task))
+        } catch {
+            BoardError { message } => http_error(400u16, message)
+        }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/board/claim" {
+        let id = json_get_str(req.body, "id", json_get_str(req.body, "task_id", ""))
+        let raw_owner = json_get_str(req.body, "owner", "").trim()
+        let owner = if raw_owner.is_empty() { "operator-ui" } else { raw_owner }
+        let ttl = json_get_i64(req.body, "ttl_ms", json_get_i64(req.body, "lock_ttl_ms", 300_000i64))
+        let res = try {
+            http_json(200u16, "OK", std.json.encode(claim_task(mut db, id, owner, ttl, now)?))
+        } catch {
+            BoardError { message } => http_error(400u16, message)
+        }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/board/done" {
+        return .Some(handle_board_done(mut db, req.body, now))
+    }
+    .None
+}
+
+priv fn route_board_reads(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } {
+    if req.method == "GET" && req.path == "/api/board/tasks" {
+        let res = try {
+            let found = search_tasks(
+                mut db,
+                query_param(req.query, "project_id"),
+                query_param(req.query, "status"),
+                query_param(req.query, "owner"),
+                query_param(req.query, "tag"),
+                query_param(req.query, "q"),
+                query_i64(req.query, "limit", 100i64),
+            )?
+            http_json(200u16, "OK", std.json.encode(BoardTasksPayload {
+                ok: true,
+                tasks: found.tasks,
+                total: found.total,
+                query_ms: found.query_ms,
+            }))
+        } catch {
+            BoardError { message } => http_error(400u16, message)
+        }
+        return .Some(res)
+    }
+    if req.method == "GET" && req.path == "/api/board/locks" {
+        let res = try {
+            let locks = list_surface_locks(mut db, query_param(req.query, "project_id"), now)?
+            http_json(200u16, "OK", std.json.encode(BoardLocksPayload { ok: true, locks: locks }))
+        } catch {
+            BoardError { message } => http_error(400u16, message)
+        }
+        return .Some(res)
+    }
+    if req.method == "GET" && req.path == "/api/board/pulse" {
+        let res = try {
+            let p = get_board_pulse(mut db, query_param(req.query, "project_id"), now)?
+            http_json(200u16, "OK", std.json.encode(BoardPulsePayload {
+                ok: true,
+                project_id: p.project_id,
+                open_count: p.open_count,
+                in_progress_count: p.in_progress_count,
+                blocked_count: p.blocked_count,
+                done_count: p.done_count,
+                active_locks: p.active_locks,
+                query_ms: p.query_ms,
+            }))
+        } catch {
+            BoardError { message } => http_error(400u16, message)
+        }
+        return .Some(res)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 6: Health Watch (Probes, Incidents, Rollbacks)
+// ---------------------------------------------------------------------------
+
+priv fn route_health_watch(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
+    if req.method == "GET" && req.path == "/api/health/probes" {
+        let res = try {
+            let probes = list_health_probes(mut db, query_param(req.query, "project_id"))?
+            http_json(200u16, "OK", std.json.encode(ProbesListPayload { ok: true, probes: probes }))
+        } catch {
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/health/probes" {
+        let res = try {
+            let probe = register_health_probe(
+                mut db,
+                json_get_str(req.body, "project_id", "freewill"),
+                json_get_str(req.body, "name", ""),
+                json_get_str(req.body, "kind", "http"),
+                json_get_str(req.body, "target", ""),
+                json_get_i64(req.body, "slo_latency_ms", 500i64),
+                json_get_i64(req.body, "fail_threshold", 2i64),
+                json_get_bool(req.body, "money_gated", false),
+                json_get_str(req.body, "rollback_cmd", ""),
+            )?
+            http_json(200u16, "OK", std.json.encode(probe))
+        } catch {
+            HealthError { message } => http_error(400u16, message)
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/health/probes/run" {
+        let id = json_get_str(req.body, "id", json_get_str(req.body, "probe_id", ""))
+        let res = try {
+            http_json(200u16, "OK", std.json.encode(run_health_probe(mut db, id, now)?))
+        } catch {
+            HealthError { message } => http_error(400u16, message)
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    if req.method == "GET" && req.path == "/api/health/incidents" {
+        let only_open = query_bool(req.query, "only_open", false)
+        let res = try {
+            let incidents = list_health_incidents(mut db, query_param(req.query, "project_id"), only_open)?
+            http_json(200u16, "OK", std.json.encode(IncidentsListPayload { ok: true, incidents: incidents }))
+        } catch {
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    if req.method == "GET" && req.path == "/api/health/rollbacks" {
+        let res = try {
+            let rollbacks = list_rollbacks(mut db, query_param(req.query, "project_id"))?
+            http_json(200u16, "OK", std.json.encode(RollbacksListPayload { ok: true, rollbacks: rollbacks }))
+        } catch {
+            e => http_error(500u16, "${e}")
+        }
+        return .Some(res)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Request Routing (With Pulse Cache Invalidation)
+// ---------------------------------------------------------------------------
+
+pub fn route_http_cached(
+    mut db: bsqlite.Database,
+    mut cache: ServerCache,
+    req: HttpRequest,
+    now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if req.method != "GET" {
+        cache.pulse_json = ""
+        cache.pulse_at_ms = 0i64
+    }
+    if route_static(req) is .Some(res) { return res }
+    if route_health_pulse(mut db, mut cache, req, now) is .Some(res) { return res }
+    if route_workflows_a(mut db, req, now) is .Some(res) { return res }
+    if route_workflows_b(mut db, req, now) is .Some(res) { return res }
+    if route_board_reads(mut db, req, now) is .Some(res) { return res }
+    if route_board_writes(mut db, req, now) is .Some(res) { return res }
+    if route_health_watch(mut db, req, now) is .Some(res) { return res }
+    if route_server_api(mut db, req, now) is .Some(res) { return res }
+    http_error(404u16, "Route not found: ${req.method} ${req.path}")
+}
+
+pub fn route_http_request(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let cache = ServerCache {}
+    route_http_cached(mut db, mut cache, req, now)
+}

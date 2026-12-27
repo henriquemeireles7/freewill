@@ -205,11 +205,53 @@ priv fn dispatch_health(
     .None
 }
 
+priv fn parse_serve_port(raw: str, fallback: u16) -> u16 {
+    let n = try { std.num.parse_u64(raw.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return fallback }
+    if n == 0u64 || n > 65535u64 { return fallback }
+    n.to_u16()
+}
+
+priv fn parse_serve_args(args: [str]) -> (str, u16) {
+    let host = "127.0.0.1"
+    let port: u16 = 8787u16
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].trim()
+        if a == "--host" && i + 1u64 < args.len() {
+            host = args[i + 1u64].trim()
+            i += 2u64
+        } else if a.starts_with("--host=") {
+            host = a[7u64..a.len()].trim()
+            i += 1u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            port = parse_serve_port(args[i + 1u64], port)
+            i += 2u64
+        } else if a.starts_with("--port=") {
+            port = parse_serve_port(a[7u64..a.len()], port)
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    (host, port)
+}
+
 pub fn dispatch_loops_health(
     mut db: bsqlite.Database,
     cmd: str,
     args: [str],
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if cmd == "serve" {
+        let (host, port) = parse_serve_args(args)
+        return .Some(run_http_server(mut db, host, port))
+    }
+    if cmd == "http-eval" {
+        let raw = arg_or(args, 0u64, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n")
+        return match move parse_http_request(raw) {
+            .Some(req) => .Some(route_http_request(mut db, req, now_ms()).body)
+            .None => .Some(err_json("malformed http request"))
+        }
+    }
     if dispatch_loops_a(mut db, cmd, args) is .Some(res) {
         return .Some(res)
     }

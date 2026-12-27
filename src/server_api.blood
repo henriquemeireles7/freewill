@@ -1,0 +1,460 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// HTTP API Routes: OTel, Experiments, Axioms, Gen 3, Approvals & Support
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+priv struct OtelIngestHttpPayload { pub ok: bool = true, pub spans: i64 = 0i64, pub metrics: i64 = 0i64, pub errors: i64 = 0i64, pub rejected: i64 = 0i64 }
+
+@derive(std.Json, Eq, Show)
+priv struct HttpRollupItem {
+    pub project_id: str, pub service: str, pub name: str = "*", pub count: i64 = 0i64, pub span_count: i64 = 0i64,
+    pub error_count: i64 = 0i64, pub avg_ms: f64 = 0.0, pub p50_ms: f64 = 0.0, pub p95_ms: f64 = 0.0, pub p99_ms: f64 = 0.0,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct OtelRollupsPayload { pub ok: bool = true, pub rollups: Vec<HttpRollupItem> }
+
+@derive(std.Json, Eq, Show)
+priv struct OtelErrorsPayload { pub ok: bool = true, pub errors: Vec<OtelErrorGroup> }
+
+@derive(std.Json, Eq, Show)
+priv struct OtelSpansPayload { pub ok: bool = true, pub spans: Vec<OtelSpan> }
+
+@derive(std.Json, Eq, Show)
+priv struct ExperimentsListPayload { pub ok: bool = true, pub experiments: Vec<ExperimentRecord> }
+
+@derive(std.Json, Eq, Show)
+priv struct HttpBucketResponse {
+    pub ok: bool = true, pub project_id: str, pub experiment_id: str, pub surface: str, pub unit_id: str,
+    pub arm: str, pub variant: str, pub roll: f64, pub bucket_hash: str, pub expected_share: f64,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HttpVerdictResponse {
+    pub ok: bool = true, pub experiment_id: str, pub decision: str, pub status: str, pub winner: str = "",
+    pub control_visitors: i64 = 0i64, pub control_conversions: i64 = 0i64, pub treatment_visitors: i64 = 0i64,
+    pub treatment_conversions: i64 = 0i64, pub control_rate: f64 = 0.0, pub treatment_rate: f64 = 0.0,
+    pub lift_rel: f64 = 0.0, pub z_score: f64 = 0.0, pub obf_bound: f64 = 0.0, pub posterior_win_prob: f64 = 0.5,
+    pub srm_status: str = "ok", pub srm_p_value: f64 = 1.0,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HttpAxiomItem {
+    pub id: str, pub project_id: str, pub domain: str, pub statement: str, pub expected_lift_usd: f64 = 100.0,
+    pub apps_applicable: i64 = 1i64, pub test_token_cost: i64 = 150_000i64, pub status: str = "candidate",
+    pub derived_status: str = "candidate", pub last_tested_ms: i64 = 0i64, pub prior: f64 = 0.0,
+    pub external_prior: f64 = 0.0, pub internal_delta: f64 = 0.0, pub decay_factor: f64 = 1.0,
+    pub confidence: f64 = 0.0, pub proven_apps: i64 = 0i64, pub rank_score: f64 = 0.0,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AxiomsListPayload { pub ok: bool = true, pub axioms: Vec<HttpAxiomItem> }
+
+@derive(std.Json, Eq, Show)
+priv struct HttpGen3Finding {
+    pub id: str, pub finding_id: str, pub project_id: str, pub system_id: str, pub fingerprint: str, pub title: str,
+    pub severity: i64 = 2i64, pub state: str = "detected", pub tier_used: str = "l0_check", pub four_stops_action: str = "",
+    pub money_gated: bool = false, pub auto_heal_allowed: bool = false, pub approval_id: str = "", pub context_packet_json: str = "{}",
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Gen3FindingsPayload { pub ok: bool = true, pub findings: Vec<HttpGen3Finding> }
+
+@derive(std.Json, Eq, Show)
+priv struct ApprovalsListPayload { pub ok: bool = true, pub approvals: Vec<ApprovalRecord> }
+
+@derive(std.Json, Eq, Show)
+priv struct SupportIngestPayload {
+    pub ok: bool = true, pub project_id: str, pub category: str, pub task_id: str, pub finding_id: str,
+    pub approval_id: str = "", pub money_gated: bool = false, pub auto_heal_allowed: bool = false,
+    pub state: str = "", pub tier_used: str = "",
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Project Resolution & Row Mappers
+// ---------------------------------------------------------------------------
+
+priv fn resolve_target_projects(
+    mut db: bsqlite.Database, table_name: str, requested: str,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let trimmed = requested.trim()
+    if !trimmed.is_empty() { return [trimmed] }
+    let rs = db.query("SELECT DISTINCT project_id FROM ${table_name} ORDER BY project_id ASC")?
+    let out: Vec<str> = []
+    for row in rs.rows {
+        let p = row_str(row, 0u64).trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+priv fn to_http_axiom(a: AxiomRecord) -> HttpAxiomItem {
+    HttpAxiomItem {
+        id: a.id.clone(), project_id: a.project_id.clone(), domain: a.domain.clone(), statement: a.statement.clone(),
+        expected_lift_usd: a.expected_lift_usd, apps_applicable: a.apps_applicable, test_token_cost: a.test_token_cost,
+        status: a.status.clone(), derived_status: a.status.clone(), last_tested_ms: a.last_tested_ms,
+        prior: a.external_prior, external_prior: a.external_prior, internal_delta: a.internal_delta,
+        decay_factor: a.decay_factor, confidence: a.confidence, proven_apps: a.proven_apps, rank_score: a.rank_score,
+    }
+}
+
+priv fn to_http_finding(f: Gen3RouteDecision) -> HttpGen3Finding {
+    let action = json_get_str(f.context_packet_json, "four_stops_action", "")
+    HttpGen3Finding {
+        id: f.finding_id.clone(), finding_id: f.finding_id.clone(), project_id: f.project_id.clone(),
+        system_id: f.system_id.clone(), fingerprint: f.fingerprint.clone(), title: f.title.clone(),
+        severity: f.severity, state: f.state.clone(), tier_used: f.tier_used.clone(),
+        four_stops_action: action, money_gated: f.money_gated, auto_heal_allowed: f.auto_heal_allowed,
+        approval_id: f.approval_id.clone(), context_packet_json: f.context_packet_json.clone(),
+    }
+}
+
+priv fn event_ts_ms(body: str, now: i64) -> i64 {
+    let ts = json_get_i64(body, "ts_ms", 0i64)
+    if ts > 0i64 { return ts }
+    let st = json_get_i64(body, "start_ms", 0i64)
+    if st > 0i64 { return st }
+    let tm = json_get_i64(body, "timestamp_ms", 0i64)
+    if tm > 0i64 { return tm }
+    now
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 3: OTel HTTP Ingestion & Queries
+// ---------------------------------------------------------------------------
+
+priv fn route_otel_ingest(
+    mut db: bsqlite.Database, req: HttpRequest, now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "POST" && req.path == "/v1/otel/jsonl" {
+        let wrapped = json_get_str(req.body, "jsonl", "")
+        let payload = if !wrapped.is_empty() { wrapped } else { req.body.clone() }
+        let q_proj = query_param(req.query, "project_id").trim()
+        let def_proj = if !q_proj.is_empty() { q_proj } else if !payload.contains("\"project_id\"") { "freewill" } else { "" }
+        let res = try {
+            let r = ingest_otel_jsonl(mut db, payload, def_proj, now)?
+            http_json(200u16, "OK", std.json.encode(OtelIngestHttpPayload { ok: true, spans: r.spans, metrics: r.metrics, errors: r.errors, rejected: r.rejected }))
+        } catch { e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/v1/traces" {
+        let res = try {
+            let s = ingest_span(
+                mut db, json_get_str(req.body, "project_id", "freewill"), json_get_str(req.body, "trace_id", ""),
+                json_get_str(req.body, "parent_span_id", ""), json_get_str(req.body, "service", json_get_str(req.body, "service_name", "")),
+                json_get_str(req.body, "name", json_get_str(req.body, "operation", "")), json_get_str(req.body, "status", "ok"),
+                json_get_f64(req.body, "duration_ms", 0.0), json_get_str(req.body, "attrs_json", "{}"), event_ts_ms(req.body, now),
+            )?
+            http_json(200u16, "OK", std.json.encode(s))
+        } catch { OtelError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/v1/metrics" {
+        let res = try {
+            let m = ingest_metric(
+                mut db, json_get_str(req.body, "project_id", "freewill"), json_get_str(req.body, "service", json_get_str(req.body, "service_name", "")),
+                json_get_str(req.body, "name", ""), json_get_f64(req.body, "value", 0.0), json_get_str(req.body, "unit", ""),
+                json_get_str(req.body, "labels_json", "{}"), event_ts_ms(req.body, now),
+            )?
+            http_json(200u16, "OK", std.json.encode(m))
+        } catch { OtelError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/v1/errors" {
+        let res = try {
+            let g = ingest_error(
+                mut db, json_get_str(req.body, "project_id", "freewill"), json_get_str(req.body, "service", json_get_str(req.body, "service_name", "")),
+                json_get_str(req.body, "error_type", json_get_str(req.body, "error_kind", "Error")),
+                json_get_str(req.body, "message", ""), event_ts_ms(req.body, now),
+            )?
+            http_json(200u16, "OK", std.json.encode(g))
+        } catch { OtelError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    .None
+}
+
+priv fn handle_otel_rollups(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    let svc = query_param(req.query, "service")
+    try {
+        let projs = resolve_target_projects(mut db, "fw_otel_spans", query_param(req.query, "project_id"))?
+        let items: Vec<HttpRollupItem> = []
+        for pid in projs {
+            for r in query_latency_rollups(mut db, pid, svc.clone())? {
+                items.push(HttpRollupItem {
+                    project_id: r.project_id.clone(), service: r.service.clone(), name: "*", count: r.span_count,
+                    span_count: r.span_count, error_count: r.error_count, avg_ms: r.avg_ms,
+                    p50_ms: r.p50_ms, p95_ms: r.p95_ms, p99_ms: r.p99_ms,
+                })
+            }
+        }
+        http_json(200u16, "OK", std.json.encode(OtelRollupsPayload { ok: true, rollups: items }))
+    } catch { OtelError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+}
+
+priv fn handle_otel_errors(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    let spikes = query_bool(req.query, "spikes_only", false)
+    try {
+        let projs = resolve_target_projects(mut db, "fw_otel_errors", query_param(req.query, "project_id"))?
+        let errs: Vec<OtelErrorGroup> = []
+        for pid in projs { for g in list_error_groups(mut db, pid, spikes)? { errs.push(g.clone()) } }
+        http_json(200u16, "OK", std.json.encode(OtelErrorsPayload { ok: true, errors: errs }))
+    } catch { OtelError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+}
+
+priv fn handle_otel_spans(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    let lim = query_i64(req.query, "limit", 50i64)
+    try {
+        let projs = resolve_target_projects(mut db, "fw_otel_spans", query_param(req.query, "project_id"))?
+        let spans: Vec<OtelSpan> = []
+        for pid in projs { for s in list_recent_spans(mut db, pid, lim)? { spans.push(s.clone()) } }
+        http_json(200u16, "OK", std.json.encode(OtelSpansPayload { ok: true, spans: spans }))
+    } catch { OtelError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+}
+
+priv fn route_otel_query(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } {
+    if req.method != "GET" { return .None }
+    if req.path == "/api/otel/rollups" { return .Some(handle_otel_rollups(mut db, req)) }
+    if req.path == "/api/otel/errors" { return .Some(handle_otel_errors(mut db, req)) }
+    if req.path == "/api/otel/spans" { return .Some(handle_otel_spans(mut db, req)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 4: Experiments & Bayesian Axioms
+// ---------------------------------------------------------------------------
+
+priv fn handle_bucket_request(body: str) -> HttpResponse {
+    let proj = json_get_str(body, "project_id", "freewill")
+    let exp_id = json_get_str(body, "experiment_id", json_get_str(body, "id", ""))
+    let surface = json_get_str(body, "surface", "")
+    let unit_id = json_get_str(body, "unit_id", json_get_str(body, "user_id", ""))
+    let cw = json_get_i64(body, "control_weight", 50i64)
+    let tw = json_get_i64(body, "treatment_weight", 50i64)
+    let salt = json_get_str(body, "salt", "v1")
+    try {
+        let b = bucket_unit(proj, exp_id, surface, unit_id, cw, tw, salt.clone())?
+        let total = cw + tw
+        let share = if total > 0i64 { round4((if b.arm == "control" { cw } else { tw }).to_f64() / total.to_f64()) } else { 0.5 }
+        let bhash = sha256_short("${b.project_id}|${b.experiment_id}|${b.surface}|${b.unit_id}|${salt}", 16u64)
+        http_json(200u16, "OK", std.json.encode(HttpBucketResponse {
+            ok: true, project_id: b.project_id, experiment_id: b.experiment_id, surface: b.surface, unit_id: b.unit_id,
+            arm: b.arm.clone(), variant: b.arm, roll: b.roll, bucket_hash: bhash, expected_share: share,
+        }))
+    } catch { ExperimentError { message } => http_error(400u16, message) }
+}
+
+priv fn handle_eval_experiment(mut db: bsqlite.Database, body: str) -> HttpResponse needs { std.sys.Fs } {
+    let exp_id = json_get_str(body, "id", json_get_str(body, "experiment_id", ""))
+    let days = json_get_i64(body, "elapsed_days", 7i64)
+    let breached = json_get_bool(body, "guardrail_breached", false)
+    try {
+        let v = evaluate_experiment(mut db, exp_id, days, breached)?
+        http_json(200u16, "OK", std.json.encode(HttpVerdictResponse {
+            ok: true, experiment_id: v.experiment_id, decision: v.status.clone(), status: v.status, winner: v.winner,
+            control_visitors: v.control_visitors, control_conversions: v.control_conversions,
+            treatment_visitors: v.treatment_visitors, treatment_conversions: v.treatment_conversions,
+            control_rate: v.control_rate, treatment_rate: v.treatment_rate, lift_rel: v.lift_rel, z_score: v.z_score,
+            obf_bound: v.obf_bound, posterior_win_prob: v.posterior_win_prob, srm_status: v.srm_status, srm_p_value: v.srm_p_value,
+        }))
+    } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+}
+
+priv fn route_experiments(
+    mut db: bsqlite.Database, req: HttpRequest, now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "GET" && req.path == "/api/experiments" {
+        let res = try {
+            let projs = resolve_target_projects(mut db, "fw_experiments", query_param(req.query, "project_id"))?
+            let exps: Vec<ExperimentRecord> = []
+            for pid in projs { for e in list_experiments(mut db, pid)? { exps.push(e.clone()) } }
+            http_json(200u16, "OK", std.json.encode(ExperimentsListPayload { ok: true, experiments: exps }))
+        } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/experiments" {
+        let res = try {
+            let exp = create_experiment(
+                mut db, json_get_str(req.body, "project_id", "freewill"), json_get_str(req.body, "name", ""),
+                json_get_str(req.body, "surface", ""), json_get_str(req.body, "metric", "conversion"),
+                json_get_f64(req.body, "alpha", 0.05), json_get_i64(req.body, "min_per_arm", 100i64),
+                json_get_i64(req.body, "max_visitors", 5000i64), json_get_i64(req.body, "control_weight", 50i64),
+                json_get_i64(req.body, "treatment_weight", 50i64), now,
+            )?
+            http_json(200u16, "OK", std.json.encode(exp))
+        } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/experiments/bucket" { return .Some(handle_bucket_request(req.body)) }
+    if req.method == "POST" && req.path == "/api/experiments/obs" {
+        let res = try {
+            let id = record_experiment_obs(
+                mut db, json_get_str(req.body, "experiment_id", json_get_str(req.body, "id", "")),
+                json_get_str(req.body, "project_id", "freewill"), json_get_str(req.body, "arm", "control"),
+                json_get_i64(req.body, "assigned", 0i64), json_get_i64(req.body, "visitors", 0i64),
+                json_get_i64(req.body, "conversions", 0i64), json_get_i64(req.body, "revenue_cents", 0i64), now,
+            )?
+            http_json(200u16, "OK", std.json.encode(OkPayload { ok: true, id: id, message: "recorded" }))
+        } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/experiments/evaluate" { return .Some(handle_eval_experiment(mut db, req.body)) }
+    .None
+}
+
+priv fn route_axioms(
+    mut db: bsqlite.Database, req: HttpRequest, now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "GET" && req.path == "/api/axioms" {
+        let domain = query_param(req.query, "domain")
+        let excl = query_bool(req.query, "exclude_disproven", true)
+        let res = try {
+            let projs = resolve_target_projects(mut db, "fw_axioms", query_param(req.query, "project_id"))?
+            let items: Vec<HttpAxiomItem> = []
+            for pid in projs { for a in rank_axioms(mut db, pid, domain.clone(), excl, now)? { items.push(to_http_axiom(a)) } }
+            http_json(200u16, "OK", std.json.encode(AxiomsListPayload { ok: true, axioms: items }))
+        } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/axioms" {
+        let res = try {
+            let a = create_axiom(
+                mut db, json_get_str(req.body, "project_id", "freewill"), json_get_str(req.body, "domain", "core"),
+                json_get_str(req.body, "statement", ""), json_get_f64(req.body, "expected_lift_usd", 100.0),
+                json_get_i64(req.body, "apps_applicable", 1i64), json_get_i64(req.body, "test_token_cost", 150_000i64), now,
+            )?
+            http_json(200u16, "OK", std.json.encode(to_http_axiom(a)))
+        } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/axioms/evidence" {
+        let raw_ev_id = json_get_str(req.body, "evidence_id", "").trim()
+        let ev_id = if raw_ev_id.is_empty() { make_id("ev") } else { raw_ev_id }
+        let res = try {
+            let a = record_axiom_evidence(
+                mut db, json_get_str(req.body, "axiom_id", json_get_str(req.body, "id", "")), ev_id,
+                json_get_str(req.body, "tier", "E1"), json_get_str(req.body, "app_id", ""), json_get_str(req.body, "note", ""), now,
+            )?
+            http_json(200u16, "OK", std.json.encode(to_http_axiom(a)))
+        } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 5: Gen 3 Findings, Meta-Review, Four-Stops Approvals & Support
+// ---------------------------------------------------------------------------
+
+priv fn route_gen3_findings(
+    mut db: bsqlite.Database, req: HttpRequest, now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "GET" && req.path == "/api/gen3/findings" {
+        let lim = query_i64(req.query, "limit", 50i64)
+        let res = try {
+            let projs = resolve_target_projects(mut db, "fw_gen3_findings", query_param(req.query, "project_id"))?
+            let items: Vec<HttpGen3Finding> = []
+            for pid in projs { for f in list_gen3_findings(mut db, pid, lim)? { items.push(to_http_finding(f)) } }
+            http_json(200u16, "OK", std.json.encode(Gen3FindingsPayload { ok: true, findings: items }))
+        } catch { Gen3Error { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/gen3/findings" {
+        let res = try {
+            let d = route_gen3_finding(
+                mut db, json_get_str(req.body, "project_id", "freewill"), json_get_str(req.body, "system_id", "core"),
+                json_get_str(req.body, "title", ""), json_get_i64(req.body, "severity", 2i64),
+                json_get_bool(req.body, "blocks_sales", false), json_get_str(req.body, "four_stops_action", ""),
+                json_get_str(req.body, "heal_action", ""), json_get_bool(req.body, "triaged_noise", false),
+                json_get_str(req.body, "raw_detail", json_get_str(req.body, "detail", "")), now,
+            )?
+            http_json(200u16, "OK", std.json.encode(to_http_finding(d)))
+        } catch { Gen3Error { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/gen3/meta-review" {
+        let res = try {
+            let m = record_meta_review(
+                mut db, json_get_str(req.body, "finding_id", json_get_str(req.body, "id", "")),
+                json_get_str(req.body, "project_id", "freewill"), json_get_str(req.body, "q0_eliminate", ""),
+                json_get_str(req.body, "q1_better_check", ""), json_get_i64(req.body, "q2_context_score", 4i64),
+                json_get_str(req.body, "q3_self_heal", ""), json_get_bool(req.body, "q4_propagate", false), now,
+            )?
+            http_json(200u16, "OK", std.json.encode(m))
+        } catch { Gen3Error { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    .None
+}
+
+priv fn route_approvals(
+    mut db: bsqlite.Database, req: HttpRequest, now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "GET" && req.path == "/api/approvals" {
+        let only_pending = query_bool(req.query, "only_pending", false)
+        let res = try {
+            let projs = resolve_target_projects(mut db, "fw_approvals", query_param(req.query, "project_id"))?
+            let items: Vec<ApprovalRecord> = []
+            for pid in projs { for a in list_approvals(mut db, pid, only_pending)? { items.push(a.clone()) } }
+            http_json(200u16, "OK", std.json.encode(ApprovalsListPayload { ok: true, approvals: items }))
+        } catch { Gen3Error { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    if req.method == "POST" && req.path == "/api/approvals/decide" {
+        let id = json_get_str(req.body, "id", json_get_str(req.body, "approval_id", ""))
+        let decision = json_get_str(req.body, "decision", "")
+        let token = json_get_str(req.body, "approval_token", "")
+        let raw_by = json_get_str(req.body, "decided_by", "").trim()
+        let decided_by = if raw_by.is_empty() { "operator-ui" } else { raw_by }
+        let res = try {
+            http_json(200u16, "OK", std.json.encode(decide_approval(mut db, id, decision, token, decided_by, now)?))
+        } catch { Gen3Error { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+        return .Some(res)
+    }
+    .None
+}
+
+priv fn route_support(
+    mut db: bsqlite.Database, req: HttpRequest, now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method != "POST" || req.path != "/api/support/ingest" { return .None }
+    let proj = json_get_str(req.body, "project_id", "freewill")
+    let raw_cat = ascii_lower(json_get_str(req.body, "category", "general").trim())
+    let category = if raw_cat.is_empty() { "general" } else { raw_cat }
+    let subject = sanitize_text(json_get_str(req.body, "subject", json_get_str(req.body, "title", "")), 160u64)
+    if subject.is_empty() { return .Some(http_error(400u16, "support ticket subject/title is required")) }
+    let detail = json_get_str(req.body, "body", json_get_str(req.body, "message", ""))
+    let is_money = category == "billing" || category == "refund" || category == "payment" || category == "pricing" || category == "payout"
+    let sys_id = if is_money { "billing" } else { "support" }
+    let fs_action = if is_money { if category == "refund" { "refund" } else { "payment" } } else { "" }
+    let tags = if is_money { "support,${category},four-stops" } else { "support,${category}" }
+    let sev = json_get_i64(req.body, "severity", if is_money { 1i64 } else { 2i64 })
+    let res = try {
+        let decision = route_gen3_finding(mut db, proj.clone(), sys_id, subject.clone(), sev, is_money, fs_action, "", false, detail, now)?
+        let task = create_task(mut db, proj.clone(), "", "[support/${category}] ${subject}", "", if is_money { 90i64 } else { 50i64 }, tags, "", "support ingest finding=${decision.finding_id}", now)?
+        http_json(200u16, "OK", std.json.encode(SupportIngestPayload {
+            ok: true, project_id: proj, category: category, task_id: task.id, finding_id: decision.finding_id,
+            approval_id: decision.approval_id, money_gated: decision.money_gated,
+            auto_heal_allowed: decision.auto_heal_allowed, state: decision.state, tier_used: decision.tier_used,
+        }))
+    } catch { Gen3Error { message } => http_error(400u16, message), BoardError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
+    .Some(res)
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point Called By server.blood
+// ---------------------------------------------------------------------------
+
+pub fn route_server_api(
+    mut db: bsqlite.Database, req: HttpRequest, now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if route_otel_ingest(mut db, req, now) is .Some(res) { return .Some(res) }
+    if route_otel_query(mut db, req) is .Some(res) { return .Some(res) }
+    if route_experiments(mut db, req, now) is .Some(res) { return .Some(res) }
+    if route_axioms(mut db, req, now) is .Some(res) { return .Some(res) }
+    if route_gen3_findings(mut db, req, now) is .Some(res) { return .Some(res) }
+    if route_approvals(mut db, req, now) is .Some(res) { return .Some(res) }
+    route_support(mut db, req, now)
+}
