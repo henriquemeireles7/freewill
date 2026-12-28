@@ -32,6 +32,16 @@ Lock {
       caps: [.Clock, .Fs, .Random]
     }
     LockedDep {
+      name: "bloodkit.proc"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.1"
+      commit: "f417cdd6b10b20f3696be84e351458477483e8e6"
+      hash: "blake3:2b1060a34ad278b9adc29e806b44169185431ec31583e85a67c94e291a4650a5"
+      path: "packages/proc"
+      caps: [.Clock, .Env, .Fs, .Process]
+    }
+    LockedDep {
       name: "bloodkit.resilience"
       url: "https://github.com/henriquemeireles7/bloodkit.git"
       version: "0.1.1"

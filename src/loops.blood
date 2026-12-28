@@ -339,11 +339,12 @@ priv fn persist_new_run(
     }
 }
 
-pub fn trigger_workflow(
+pub fn trigger_workflow_strict(
     mut db: bsqlite.Database,
     workflow_id: str,
     idempotency_key: str,
     payload_json: str,
+    require_server_secret: bool,
     now: i64,
 ) -> WorkflowRunRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, LoopError } {
     let .Some(wf) = get_workflow_by_id(mut db, workflow_id)? else { fail LoopError { message: "workflow not found" } }
@@ -355,7 +356,7 @@ pub fn trigger_workflow(
     if wf.money_gated {
         let token = json_get_str(payload_json, "approval_token", "").trim()
         let _digest = try {
-            consume_standalone_approval_token(mut db, wf.project_id, wf.id, "money_workflow", wf.name, token, "operator", now)?
+            consume_standalone_approval_token_strict(mut db, wf.project_id, "${wf.id}:${idem_key}", "money_workflow", wf.name, token, "operator", require_server_secret, now)?
         } catch {
             Gen3Error { message } => fail LoopError { message: "money_gated workflow: ${message}" }
             e => fail e
@@ -369,6 +370,16 @@ pub fn trigger_workflow(
         sanitize_text(payload_json, 4096u64)
     }
     persist_new_run(mut db, wf, idem_key, clean_payload, now, false)?
+}
+
+pub fn trigger_workflow(
+    mut db: bsqlite.Database,
+    workflow_id: str,
+    idempotency_key: str,
+    payload_json: str,
+    now: i64,
+) -> WorkflowRunRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, LoopError } {
+    trigger_workflow_strict(mut db, workflow_id, idempotency_key, payload_json, false, now)?
 }
 
 pub fn trigger_webhook(

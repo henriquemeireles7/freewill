@@ -471,7 +471,7 @@ priv fn route_board_reads(
 
 priv fn handle_probe_run(
     mut db: bsqlite.Database, req: HttpRequest, now: i64,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
     let id = json_get_str(req.body, "id", json_get_str(req.body, "probe_id", ""))
     let want_proj = req_scoped_project(req)
     if !want_proj.is_empty() {
@@ -490,7 +490,7 @@ priv fn route_health_watch(
     mut db: bsqlite.Database,
     req: HttpRequest,
     now: i64,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
     if req.method == "GET" && req.path == "/api/health/probes" {
         let res = try {
             let probes = list_health_probes(mut db, query_param(req.query, "project_id"))?

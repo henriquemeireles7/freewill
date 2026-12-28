@@ -112,12 +112,12 @@ priv fn exec_propose(mut db: bsqlite.Database, c: Option<std.json.Cursor>, ts: i
     std.json.encode(res)
 }
 
-priv fn exec_decide(mut db: bsqlite.Database, c: Option<std.json.Cursor>, ts: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { DecisionError } {
-    let res = decide_decision(
+priv fn exec_decide(mut db: bsqlite.Database, c: Option<std.json.Cursor>, require_server_secret: bool, ts: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let res = decide_decision_strict(
         mut db, d_str2(c, "decision_id", "id", ""), d_str2(c, "chosen_option_id", "option_id", ""),
         d_str(c, "founder_why", ""), d_str(c, "approval_token", ""),
         d_str(c, "decided_by", "founder"), d_bool(c, "spawn_task", true),
-        d_bool(c, "auto_decide", false), ts,
+        d_bool(c, "auto_decide", false), require_server_secret, ts,
     )?
     std.json.encode(res)
 }
@@ -249,7 +249,7 @@ priv fn route_decisions_writes(mut db: bsqlite.Database, req: HttpRequest, now: 
     let did = d_str2(c, "decision_id", "id", "")
     if req.path == "/api/decisions/decide" {
         if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
-        return .Some(try { dec_ok(req, exec_decide(mut db, c, now)?) } catch { e => dec_http_err(req, e) })
+        return .Some(try { dec_ok(req, exec_decide(mut db, c, false, now)?) } catch { e => dec_http_err(req, e) })
     }
     if req.path == "/api/decisions/vote" {
         if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
@@ -297,7 +297,7 @@ pub fn dispatch_mcp_decisions(
     if name == "freewill.decisions_feed" {
         return .Some(try { (true, std.json.encode(get_decisions_feed(mut db, d_str2(args, "app", "project_id", ""), d_str(args, "bucket", ""), d_i64(args, "limit", 10i64), d_bool(args, "include_suppressed", false), ts)?)) } catch { e => (false, dec_err_json(e)) })
     }
-    if name == "freewill.decide" { return .Some(try { (true, exec_decide(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.decide" { return .Some(try { (true, exec_decide(mut db, args, true, ts)?) } catch { e => (false, dec_err_json(e)) }) }
     if name == "freewill.vote_decision" { return .Some(try { (true, exec_vote(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
     if name == "freewill.skip_decision" { return .Some(try { (true, std.json.encode(skip_decision(mut db, d_str2(args, "decision_id", "id", ""), ts)?)) } catch { e => (false, dec_err_json(e)) }) }
     if name == "freewill.ask_decision" { return .Some(try { (true, exec_ask(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }

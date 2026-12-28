@@ -82,7 +82,7 @@ priv fn tool_wf_list(mut db: bsqlite.Database, args: Option<std.json.Cursor>) ->
 priv fn tool_wf_trigger(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let wf_id = d_str2(args, "id", "workflow_id", "")
     try {
-        let run = trigger_workflow(mut db, wf_id, d_str(args, "idempotency_key", ""), d_str(args, "payload_json", "{}"), ts)?
+        let run = trigger_workflow_strict(mut db, wf_id, d_str(args, "idempotency_key", ""), d_str(args, "payload_json", "{}"), true, ts)?
         (true, std.json.encode(run))
     } catch {
         LoopError { message } => (false, message)
@@ -377,7 +377,7 @@ priv fn tool_approval_decide(mut db: bsqlite.Database, args: Option<std.json.Cur
     let apr_id = d_str2(args, "id", "approval_id", "")
     let who = d_str(args, "decided_by", "operator")
     try {
-        let a = decide_approval(mut db, apr_id, d_str(args, "decision", ""), d_str(args, "approval_token", ""), who, ts)?
+        let a = decide_approval_strict(mut db, apr_id, d_str(args, "decision", ""), d_str(args, "approval_token", ""), who, true, ts)?
         (true, std.json.encode(a))
     } catch {
         Gen3Error { message } => (false, message)
@@ -409,7 +409,7 @@ priv fn tool_health_register(mut db: bsqlite.Database, args: Option<std.json.Cur
     }
 }
 
-priv fn tool_health_run(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
+priv fn tool_health_run(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
     let pid = d_str2(args, "id", "probe_id", "")
     try {
         (true, std.json.encode(run_health_probe(mut db, pid, ts)?))

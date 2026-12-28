@@ -483,15 +483,21 @@ pub fn record_meta_review(
     }
 }
 
-priv fn verify_and_hash_fresh_approval_token(
+priv fn verify_and_hash_fresh_approval_token_with_secret(
     mut db: bsqlite.Database,
     approval_token: str,
-) -> str needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error, Gen3Error } {
+    configured_secret: str,
+    require_server_secret: bool,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, Gen3Error } {
     let tok_trim = approval_token.trim()
+    let secret_trim = configured_secret.trim()
+    if require_server_secret && secret_trim.is_empty() {
+        fail Gen3Error { message: "Four-Stops approval over MCP requires FREEWILL_APPROVAL_TOKEN to be configured on the server" }
+    }
     if tok_trim.len() < MIN_APPROVAL_TOKEN_LEN || !is_strong_approval_token(tok_trim) {
         fail Gen3Error { message: "approved decision requires strong approval_token (min 8 non-trivial chars)" }
     }
-    if !verify_approval_secret_env(tok_trim) {
+    if !secret_trim.is_empty() && !ct_eq(tok_trim, secret_trim) {
         fail Gen3Error { message: "approval_token verification failed" }
     }
     let tok_digest = "sha256:${sha256_short(tok_trim, 32u64)}"
@@ -503,14 +509,16 @@ priv fn verify_and_hash_fresh_approval_token(
     tok_digest
 }
 
-pub fn decide_approval(
+pub fn decide_approval_with_secret(
     mut db: bsqlite.Database,
     approval_id: str,
     decision: str,
     approval_token: str,
     decided_by: str,
+    configured_secret: str,
+    require_server_secret: bool,
     now: i64,
-) -> ApprovalRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Gen3Error } {
+) -> ApprovalRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Gen3Error } {
     let dec = ascii_lower(decision.trim())
     if dec != "approved" && dec != "rejected" {
         fail Gen3Error { message: "decision must be approved or rejected" }
@@ -520,7 +528,7 @@ pub fn decide_approval(
         fail Gen3Error { message: "decided_by is required" }
     }
     let tok_digest = if dec == "approved" {
-        verify_and_hash_fresh_approval_token(mut db, approval_token)?
+        verify_and_hash_fresh_approval_token_with_secret(mut db, approval_token, configured_secret, require_server_secret)?
     } else {
         ""
     }
@@ -569,9 +577,33 @@ pub fn decide_approval(
     }
 }
 
+pub fn decide_approval_strict(
+    mut db: bsqlite.Database,
+    approval_id: str,
+    decision: str,
+    approval_token: str,
+    decided_by: str,
+    require_server_secret: bool,
+    now: i64,
+) -> ApprovalRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Gen3Error } {
+    let secret = (std.sys.Env.var("FREEWILL_APPROVAL_TOKEN") ?? "").trim()
+    decide_approval_with_secret(mut db, approval_id, decision, approval_token, decided_by, secret, require_server_secret, now)?
+}
+
+pub fn decide_approval(
+    mut db: bsqlite.Database,
+    approval_id: str,
+    decision: str,
+    approval_token: str,
+    decided_by: str,
+    now: i64,
+) -> ApprovalRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Gen3Error } {
+    decide_approval_strict(mut db, approval_id, decision, approval_token, decided_by, false, now)?
+}
+
 /// Validates, checks single-use replay against fw_approvals, and records a hashed
 /// standalone approval token for money-gated workflows or standalone APPROVAL decisions.
-pub fn consume_standalone_approval_token(
+pub fn consume_standalone_approval_token_strict(
     mut db: bsqlite.Database,
     project_id: str,
     ref_id: str,
@@ -579,9 +611,11 @@ pub fn consume_standalone_approval_token(
     title: str,
     approval_token: str,
     decided_by: str,
+    require_server_secret: bool,
     now: i64,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Gen3Error } {
-    let tok_digest = verify_and_hash_fresh_approval_token(mut db, approval_token)?
+    let secret = (std.sys.Env.var("FREEWILL_APPROVAL_TOKEN") ?? "").trim()
+    let tok_digest = verify_and_hash_fresh_approval_token_with_secret(mut db, approval_token, secret, require_server_secret)?
     let clean_who = sanitize_text(if decided_by.trim().is_empty() { "founder" } else { decided_by.clone() }, 128u64)
     let id = make_id("apr")
     let ins: Vec<bsqlite.OwnedVal> = [

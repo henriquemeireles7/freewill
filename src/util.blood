@@ -183,12 +183,6 @@ pub fn is_strong_approval_token(token: str) -> bool {
     distinct >= 4u64
 }
 
-pub fn verify_approval_secret_env(token: str) -> bool needs { std.sys.Env } {
-    let expected = (std.sys.Env.var("FREEWILL_APPROVAL_TOKEN") ?? "").trim()
-    if expected.is_empty() { return true }
-    ct_eq(token.trim(), expected)
-}
-
 @inline
 priv fn is_secret_dash_prefix(bs: [u8], i: u64) -> bool {
     if i < 2u64 { return false }

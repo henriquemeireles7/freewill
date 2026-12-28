@@ -456,3 +456,128 @@ test "sec-12: cross-tenant receipt overwrite and X-Freewill-Project isolation on
         assert route_http_request(mut db, x_lineage, now + 22i64).status == 403u16
     }
 }
+
+test "sec-13: FREEWILL_API_TOKEN fails closed on both non-loopback and loopback hosts" {
+    let pub_cfg = HttpServerConfig { bind_host: "0.0.0.0", port: 8787u16, api_token: "srv-secret-tok-99", extra_hosts: "" }
+    let local_tok_cfg = HttpServerConfig { bind_host: "127.0.0.1", port: 8787u16, api_token: "srv-secret-tok-99", extra_hosts: "" }
+    let pub_no_tok = HttpServerConfig { bind_host: "0.0.0.0", port: 8787u16, api_token: "", extra_hosts: "" }
+
+    // Spoofed Host: localhost:<port> with empty Origin MUST be rejected when api_token is set.
+    let spoof_local = HttpRequest { method: "GET", path: "/api/pulse", query: "", host_header: "localhost:8787" }
+    assert !api_request_trusted(spoof_local, pub_cfg)
+    assert !api_request_trusted(spoof_local, local_tok_cfg)
+    assert !api_request_trusted(spoof_local, pub_no_tok)
+    assert check_http_guard(spoof_local, pub_cfg) is .Some(_)
+    assert check_http_guard(spoof_local, local_tok_cfg) is .Some(_)
+
+    // Local decisions Origin MUST NOT bypass FREEWILL_API_TOKEN.
+    let dec_bypass = HttpRequest {
+        method: "GET", path: "/api/decisions/feed", query: "",
+        host_header: "127.0.0.1:8787", origin_header: "http://localhost:3000",
+    }
+    assert !api_request_trusted(dec_bypass, local_tok_cfg)
+    assert !api_request_trusted(dec_bypass, pub_cfg)
+
+    // Wrong Bearer token rejected; exact Bearer token accepted.
+    let wrong_tok = HttpRequest {
+        method: "POST", path: "/api/workflows", query: "",
+        host_header: "localhost:8787", auth_header: "Bearer wrong-token",
+    }
+    assert !api_request_trusted(wrong_tok, pub_cfg)
+    assert !api_request_trusted(wrong_tok, local_tok_cfg)
+
+    let ok_tok = HttpRequest {
+        method: "POST", path: "/api/workflows", query: "",
+        host_header: "localhost:8787", auth_header: "Bearer srv-secret-tok-99",
+    }
+    assert api_request_trusted(ok_tok, pub_cfg)
+    assert api_request_trusted(ok_tok, local_tok_cfg)
+}
+
+test "sec-14: process probe scrubs child env via bloodkit.proc and blocks echo/true/false flag injection" {
+    provide { std.sys.Host } {
+        // Sensitive env pairs MUST be scrubbed by bloodkit.proc before child spawn.
+        let hostile_env: Vec<(str, str)> = [
+            ("PATH", "/usr/bin:/bin"),
+            ("FREEWILL_API_TOKEN", "canary-api-secret"),
+            ("FREEWILL_APPROVAL_TOKEN", "canary-apr-secret"),
+            ("AWS_SECRET_ACCESS_KEY", "canary-aws"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+        ]
+        let scrubbed = bloodkit.proc.filter_env_pairs(hostile_env.view_of())
+        assert scrubbed.len() == 1u64
+        assert scrubbed[0u64] == "PATH=/usr/bin:/bin"
+
+        // build_scrubbed_process_command MUST populate cmd.env with scrubbed entries.
+        let built = build_scrubbed_process_command("echo healthy", 1_000_000_000u64)
+        assert built is .Some(_)
+        if built is .Some(cmd) {
+            assert cmd.env is .Some(_)
+            if cmd.env is .Some(entries) {
+                for kv in entries {
+                    assert !kv.starts_with("FREEWILL_")
+                    assert !kv.starts_with("LD_PRELOAD=")
+                }
+            }
+        }
+
+        // Tightened echo/true/false allowlist rejects leading-dash flags and extra args.
+        assert !is_safe_process_command("echo -e hello")
+        assert !is_safe_process_command("echo --version")
+        assert !is_safe_process_command("true extra")
+        assert !is_safe_process_command("false extra")
+        assert build_scrubbed_process_command("sh -c env", 1_000_000_000u64) is .None
+        assert is_safe_process_command("true")
+        assert is_safe_process_command("echo healthy")
+    }
+}
+
+test "sec-15: MCP callers cannot self-approve Four-Stops gates without server-configured secret" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_760_000_600_000i64
+
+        // 1. MCP approval_decide MUST fail closed when FREEWILL_APPROVAL_TOKEN is unset.
+        let fnd = route_gen3_finding(mut db, "scaly", "billing", "Payout batch", 4i64, true, "payout", "", false, "batch 9", now)?
+        let .Some(mcp_apr) = handle_mcp_line(
+            mut db,
+            mcp_call_req(901i64, "approval_decide", "{\"id\":\"${fnd.approval_id}\",\"decision\":\"approved\",\"approval_token\":\"agent-invented-99\",\"decided_by\":\"agent\"}"),
+        ) else { assert false; return }
+        let (ok_apr, txt_apr) = mcp_extract_result(mcp_apr)
+        assert !ok_apr
+        assert txt_apr.contains("FREEWILL_APPROVAL_TOKEN")
+
+        // 2. MCP freewill.decide MUST fail closed on linked Four-Stops APPROVAL cards.
+        let feed = get_decisions_feed(mut db, "scaly", "APPROVALS", 10i64, false, now + 1i64)?
+        assert !feed.items.is_empty()
+        let apr_dec_id = feed.items[0u64].decision.id.clone()
+        let .Some(mcp_dec) = handle_mcp_line(
+            mut db,
+            mcp_call_req(902i64, "freewill.decide", "{\"decision_id\":\"${apr_dec_id}\",\"chosen_option_id\":\"A\",\"approval_token\":\"agent-invented-88\",\"decided_by\":\"agent\"}"),
+        ) else { assert false; return }
+        let (ok_dec, txt_dec) = mcp_extract_result(mcp_dec)
+        assert !ok_dec
+        assert txt_dec.contains("FREEWILL_APPROVAL_TOKEN")
+
+        // 3. MCP workflow_trigger MUST fail closed on money_gated workflows without server secret.
+        let wf = register_workflow(mut db, "scaly", "payout-sync", "manual", 0i64, "", "ok:done", 1i64, true)?
+        let .Some(mcp_wf) = handle_mcp_line(
+            mut db,
+            mcp_call_req(903i64, "workflow_trigger", "{\"id\":\"${wf.id}\",\"idempotency_key\":\"mcp-k1\",\"payload_json\":\"{\\\"approval_token\\\":\\\"agent-invented-77\\\"}\"}"),
+        ) else { assert false; return }
+        let (ok_wf, txt_wf) = mcp_extract_result(mcp_wf)
+        assert !ok_wf
+        assert txt_wf.contains("FREEWILL_APPROVAL_TOKEN")
+
+        // 4. With configured server secret, wrong token fails and exact server secret succeeds.
+        let wrong_sec = try {
+            let _ = decide_approval_with_secret(mut db, fnd.approval_id, "approved", "agent-invented-99", "founder", "srv-fourstops-secret-42", true, now + 10i64)?
+            false
+        } catch { Gen3Error { .. } => true, _ => false }
+        assert wrong_sec
+
+        let ok_sec = decide_approval_with_secret(mut db, fnd.approval_id, "approved", "srv-fourstops-secret-42", "founder", "srv-fourstops-secret-42", true, now + 20i64)?
+        assert ok_sec.status == "approved"
+    }
+}

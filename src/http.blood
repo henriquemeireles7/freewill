@@ -316,8 +316,10 @@ priv fn has_valid_bearer(auth_header: str, expected: str) -> bool {
 }
 
 pub fn api_request_trusted(req: HttpRequest, cfg: HttpServerConfig) -> bool {
-    if !cfg.api_token.is_empty() && has_valid_bearer(req.auth_header, cfg.api_token) { return true }
-    if !cfg.api_token.is_empty() && !is_loopback_bind(cfg.bind_host) { return false }
+    if !cfg.api_token.is_empty() {
+        return has_valid_bearer(req.auth_header, cfg.api_token)
+    }
+    if !is_loopback_bind(cfg.bind_host) { return false }
     if !api_host_allowed(req.host_header, cfg.port, cfg.bind_host, cfg.extra_hosts) { return false }
     if req.path.starts_with("/api/decisions") && !req.origin_header.is_empty() && is_local_decisions_origin(req.origin_header) {
         return true

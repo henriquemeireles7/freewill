@@ -148,27 +148,16 @@ priv fn is_safe_service_ident(tok: str) -> bool {
     true
 }
 
-/// Strict allowlist for local health probes and non-money auto-rollback commands.
-/// Prevents arbitrary OS command execution and option/flag injection (e.g. systemctl -H/--host/--root).
-pub fn is_safe_process_command(cmdline: str) -> bool {
-    let trimmed = cmdline.trim()
-    if trimmed.is_empty() || trimmed.len() > 256u64 || has_shell_metachar(trimmed) {
-        return false
+priv fn all_safe_service_idents(tokens: [str], start: u64) -> bool {
+    let idx = start
+    while idx < tokens.len() {
+        if !is_safe_service_ident(tokens[idx]) { return false }
+        idx += 1u64
     }
-    let tokens = split_command_tokens(trimmed)
-    if tokens.is_empty() || tokens.len() > 8u64 { return false }
-    let bin = tokens[0u64].clone()
-    if bin.contains("/") { return false }
-    if bin == "echo" || bin == "true" || bin == "false" {
-        return true
-    }
-    if bin == "pgrep" {
-        return tokens.len() == 2u64 && is_safe_service_ident(tokens[1u64])
-    }
-    if bin == "freewill" {
-        let sub_ok = tokens.len() >= 2u64 && (tokens[1u64] == "doctor" || tokens[1u64] == "pulse" || tokens[1u64] == "version")
-        return sub_ok && (tokens.len() == 2u64 || (tokens.len() == 3u64 && tokens[2u64] == "--json"))
-    }
+    true
+}
+
+priv fn is_safe_service_control_cmd(bin: str, tokens: [str]) -> bool {
     if bin == "systemctl" {
         return tokens.len() == 3u64
             && (tokens[1u64] == "is-active" || tokens[1u64] == "status" || tokens[1u64] == "restart")
@@ -181,6 +170,27 @@ pub fn is_safe_process_command(cmdline: str) -> bool {
             && is_safe_service_ident(tokens[2u64])
     }
     false
+}
+
+/// Strict allowlist for local health probes and non-money auto-rollback commands.
+/// Prevents arbitrary OS command execution and option/flag injection (e.g. systemctl -H/--host/--root).
+pub fn is_safe_process_command(cmdline: str) -> bool {
+    let trimmed = cmdline.trim()
+    if trimmed.is_empty() || trimmed.len() > 256u64 || has_shell_metachar(trimmed) {
+        return false
+    }
+    let tokens = split_command_tokens(trimmed)
+    if tokens.is_empty() || tokens.len() > 8u64 { return false }
+    let bin = tokens[0u64].clone()
+    if bin.contains("/") { return false }
+    if bin == "true" || bin == "false" { return tokens.len() == 1u64 }
+    if bin == "echo" { return tokens.len() >= 2u64 && tokens.len() <= 5u64 && all_safe_service_idents(tokens.view_of(), 1u64) }
+    if bin == "pgrep" { return tokens.len() == 2u64 && is_safe_service_ident(tokens[1u64]) }
+    if bin == "freewill" {
+        let sub_ok = tokens.len() >= 2u64 && (tokens[1u64] == "doctor" || tokens[1u64] == "pulse" || tokens[1u64] == "version")
+        return sub_ok && (tokens.len() == 2u64 || (tokens.len() == 3u64 && tokens[2u64] == "--json"))
+    }
+    is_safe_service_control_cmd(bin, tokens.view_of())
 }
 
 // ---------------------------------------------------------------------------
@@ -276,14 +286,11 @@ priv fn split_command_tokens(cmdline: str) -> Vec<str> {
     out
 }
 
-priv fn run_process_command(cmdline: str, timeout_ns: u64) -> (bool, i64, str) needs { std.sys.Clock, std.sys.Process } {
-    if !is_safe_process_command(cmdline) {
-        return (false, 0i64, "blocked unsafe process command")
-    }
+/// Builds an allowlisted child command with sensitive parent env vars scrubbed via `bloodkit.proc`.
+pub fn build_scrubbed_process_command(cmdline: str, timeout_ns: u64) -> Option<std.sys.Command> needs { std.sys.Env } {
+    if !is_safe_process_command(cmdline) { return .None }
     let tokens = split_command_tokens(cmdline)
-    if tokens.is_empty() {
-        return (false, 0i64, "empty command")
-    }
+    if tokens.is_empty() { return .None }
     let cmd = std.sys.command(tokens[0u64].clone())
     let i: u64 = 1u64
     while i < tokens.len() {
@@ -291,6 +298,14 @@ priv fn run_process_command(cmdline: str, timeout_ns: u64) -> (bool, i64, str) n
         i += 1u64
     }
     cmd.timeout_ns = timeout_ns
+    bloodkit.proc.scrub_child_env(mut cmd)
+    .Some(cmd)
+}
+
+priv fn run_process_command(cmdline: str, timeout_ns: u64) -> (bool, i64, str) needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let .Some(cmd) = build_scrubbed_process_command(cmdline, timeout_ns) else {
+        return (false, 0i64, "blocked unsafe process command")
+    }
     let t0 = now_ms()
     try {
         let out = std.sys.Process.run_status(cmd)?
@@ -301,7 +316,8 @@ priv fn run_process_command(cmdline: str, timeout_ns: u64) -> (bool, i64, str) n
             _ => false
         }
         let raw_msg = if !out.stdout.trim().is_empty() { out.stdout } else { out.stderr }
-        let msg = sanitize_text(raw_msg, 256u64)
+        let (capped, _) = bloodkit.proc.truncate_output_utf8(raw_msg, 256u64)
+        let msg = sanitize_text(capped, 256u64)
         (ok, lat, if msg.is_empty() { if ok { "process ok" } else { "process nonzero" } } else { msg })
     } catch {
         std.sys.IoError { .. } => {
@@ -311,7 +327,7 @@ priv fn run_process_command(cmdline: str, timeout_ns: u64) -> (bool, i64, str) n
     }
 }
 
-pub fn execute_probe_target(kind: str, target: str) -> (bool, i64, str) needs { std.sys.Clock, std.sys.Net, std.sys.Process } {
+pub fn execute_probe_target(kind: str, target: str) -> (bool, i64, str) needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Process } {
     let t = target.trim()
     if t == "mock://ok" {
         return (true, 12i64, "mock ok")
@@ -515,7 +531,7 @@ priv fn maybe_run_rollback(
     probe: HealthProbeRecord,
     incident_id: str,
     now: i64,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
     let cmd = probe.rollback_cmd.trim()
     if cmd.is_empty() {
         return "none"
@@ -555,7 +571,7 @@ pub fn run_health_probe(
     mut db: bsqlite.Database,
     probe_id: str,
     now: i64,
-) -> ProbeCheckResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } fails { bsqlite.Error, HealthError } {
+) -> ProbeCheckResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } fails { bsqlite.Error, HealthError } {
     let .Some(probe) = get_probe_by_id(mut db, probe_id)? else {
         fail HealthError { message: "health probe not found" }
     }

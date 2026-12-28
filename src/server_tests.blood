@@ -38,20 +38,20 @@ test "http parser, query decoding, header validation, and ipv4" {
 }
 
 test "http csrf host and origin guard rejects cross-site with 403" {
-    let cfg = HttpServerConfig { bind_host: "127.0.0.1", port: 8787u16, api_token: "secret-tok-99", extra_hosts: "" }
+    let cfg_local = HttpServerConfig { bind_host: "127.0.0.1", port: 8787u16, api_token: "", extra_hosts: "" }
     let ok_same = HttpRequest {
         method: "POST", path: "/api/workflows", query: "",
         host_header: "127.0.0.1:8787", origin_header: "http://127.0.0.1:8787", fetch_site: "same-origin",
     }
-    assert api_request_trusted(ok_same, cfg)
-    assert check_http_guard(ok_same, cfg) is .None
+    assert api_request_trusted(ok_same, cfg_local)
+    assert check_http_guard(ok_same, cfg_local) is .None
 
     let evil_origin = HttpRequest {
         method: "POST", path: "/api/workflows", query: "",
         host_header: "127.0.0.1:8787", origin_header: "https://evil.example", fetch_site: "cross-site",
     }
-    assert !api_request_trusted(evil_origin, cfg)
-    if check_http_guard(evil_origin, cfg) is .Some(denied) {
+    assert !api_request_trusted(evil_origin, cfg_local)
+    if check_http_guard(evil_origin, cfg_local) is .Some(denied) {
         assert denied.status == 403u16
     } else {
         assert false
@@ -61,18 +61,21 @@ test "http csrf host and origin guard rejects cross-site with 403" {
         method: "GET", path: "/api/pulse", query: "",
         host_header: "attacker.example:8787",
     }
-    assert !api_request_trusted(dns_rebind, cfg)
-    if check_http_guard(dns_rebind, cfg) is .Some(denied) {
+    assert !api_request_trusted(dns_rebind, cfg_local)
+    if check_http_guard(dns_rebind, cfg_local) is .Some(denied) {
         assert denied.status == 403u16
     } else {
         assert false
     }
 
+    // When api_token is set, fail closed: same-origin without Bearer is rejected; valid Bearer passes.
+    let cfg_tok = HttpServerConfig { bind_host: "127.0.0.1", port: 8787u16, api_token: "secret-tok-99", extra_hosts: "" }
+    assert !api_request_trusted(ok_same, cfg_tok)
     let bearer_req = HttpRequest {
         method: "POST", path: "/v1/otel/jsonl", query: "",
         host_header: "collector.internal:8787", auth_header: "Bearer secret-tok-99",
     }
-    assert api_request_trusted(bearer_req, cfg)
+    assert api_request_trusted(bearer_req, cfg_tok)
 }
 
 test "http static ui routes and security headers" {

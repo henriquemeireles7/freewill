@@ -216,13 +216,19 @@ test "mcp security invariants enforce four-stops on support ingest and approval 
         let .Some(ra_bad) = handle_mcp_line(mut db, mcp_call_req(71i64, "approval_decide", "{\"id\":\"${apr_id}\",\"decision\":\"approved\",\"approval_token\":\"\",\"decided_by\":\"founder\"}")) else { assert false; return }
         let (oka_bad, txta_bad) = mcp_extract_result(ra_bad)
         assert !oka_bad
-        assert txta_bad.contains("approval_token")
+        assert txta_bad.contains("FREEWILL_APPROVAL_TOKEN") || txta_bad.contains("approval_token")
 
-        // Approving with a valid token succeeds
-        let .Some(ra_ok) = handle_mcp_line(mut db, mcp_call_req(72i64, "approval_decide", "{\"id\":\"${apr_id}\",\"decision\":\"approved\",\"approval_token\":\"founder-signoff-001\",\"decided_by\":\"founder\"}")) else { assert false; return }
-        let (oka_ok, txta_ok) = mcp_extract_result(ra_ok)
-        assert oka_ok
-        assert json_get_str(txta_ok, "status", "") == "approved"
+        // MCP caller MUST NOT self-approve with an arbitrary string when FREEWILL_APPROVAL_TOKEN is unset
+        let .Some(ra_self) = handle_mcp_line(mut db, mcp_call_req(72i64, "approval_decide", "{\"id\":\"${apr_id}\",\"decision\":\"approved\",\"approval_token\":\"founder-signoff-001\",\"decided_by\":\"founder\"}")) else { assert false; return }
+        let (oka_self, txta_self) = mcp_extract_result(ra_self)
+        assert !oka_self
+        assert txta_self.contains("FREEWILL_APPROVAL_TOKEN")
+
+        // Rejecting via MCP safely keeps the money action blocked
+        let .Some(ra_rej) = handle_mcp_line(mut db, mcp_call_req(74i64, "approval_decide", "{\"id\":\"${apr_id}\",\"decision\":\"rejected\",\"approval_token\":\"\",\"decided_by\":\"founder\"}")) else { assert false; return }
+        let (oka_rej, txta_rej) = mcp_extract_result(ra_rej)
+        assert oka_rej
+        assert json_get_str(txta_rej, "status", "") == "rejected"
 
         // Invalid project_id or empty summary rejected with isError: true
         let .Some(r_inv) = handle_mcp_line(mut db, mcp_call_req(73i64, "freewill.support.ingest", "{\"project_id\":\"BAD PROJECT\",\"summary\":\"oops\"}")) else { assert false; return }
