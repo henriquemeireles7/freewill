@@ -289,7 +289,7 @@ test "crm gdpr export receipt proof covers a count for every section" {
         for i in 0u64..names.len() { assert base[i].section == names[i] }
         assert base[11u64].count == 2u64 && base[13u64].count == 2u64 && base[3u64].count == exp.timeline.len()
         let input = gdpr_counts_proof_input(base.clone())
-        assert input.starts_with("v2|contact=1|") && !input.contains("example.com") && !input.contains("Export Person")
+        assert input.starts_with("v3|contact=1|") && !input.contains("example.com") && !input.contains("Export Person")
         let base_proof = gdpr_receipt_proof("eddy", cid.clone(), "export", input, t0 + 1i64)
         assert exp.receipt.sha256_proof == base_proof
 

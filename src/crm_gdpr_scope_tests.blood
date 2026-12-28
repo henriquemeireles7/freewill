@@ -1,0 +1,135 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// GDPR IV (cl-b584): Revenue Events on Forget, Project-Scoped LTV Copy
+// ---------------------------------------------------------------------------
+
+// Every row of every table that mentions the project (ids carry it), as
+// sorted text, so two calls compare byte for byte.
+priv fn sc_rows_of(mut crm: bsqlite.Database, proj: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    for t in crm.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?.rows {
+        let name = row_str(t, 0u64)
+        for r in crm.query("SELECT * FROM ${name}")?.rows {
+            let cells: Vec<str> = []
+            for v in r.vals { cells.push(hd_val_text(v)) }
+            let line = "${name}|${std.text.join(cells, "|")}"
+            if line.contains(proj) { out.push(line) }
+        }
+    }
+    out.sort()
+    out
+}
+
+// The rows hd_seed_contact writes, minus the contact row itself: another
+// project holding data under the same contact id (fw_contacts.id is unique).
+priv fn sc_plant_shadow(mut crm: bsqlite.Database, proj: str, cid: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stmts: Vec<str> = [
+        "INSERT INTO fw_identities (project_id, kind, value_norm, contact_id) VALUES (?1, 'email', ?2 || '@example.com', ?2)",
+        "INSERT INTO fw_consents (id, project_id, contact_id, channel, status, updated_s) VALUES (?1 || '_cons', ?1, ?2, 'email', 'granted', 1)",
+        "INSERT INTO fw_suppressions (project_id, channel, address_norm, reason) VALUES (?1, 'email', ?2 || '@example.com', 'unsubscribed')",
+        "INSERT INTO fw_threads (id, project_id, contact_id, channel) VALUES (?1 || '_thr', ?1, ?2, 'email')",
+        "INSERT INTO fw_messages (id, project_id, thread_id, contact_id, channel, direction, body_text, created_s) VALUES (?1 || '_m1', ?1, ?1 || '_thr', ?2, 'email', 'in', 'Shadow hello', 1)",
+        "INSERT INTO fw_timeline (id, project_id, contact_id, kind, summary, created_s) VALUES (?1 || '_t1', ?1, ?2, 'note', 'Shadow note', 1)",
+        "INSERT INTO fw_attributions (contact_id, project_id, touch_kind, utm_source) VALUES (?2, ?1, 'first', 'shadow')",
+        "INSERT INTO fw_revenue_events (id, project_id, contact_id, provider, external_event_id, amount_cents, currency, status, created_s) VALUES (?1 || '_rev_won', ?1, ?2, 'stripe', ?1 || '_evt_won', 4900, 'USD', 'paid', 1), (?1 || '_rev_a', ?1, ?2, 'stripe', ?1 || '_evt_a', 1000, 'USD', 'paid', 2)",
+        "INSERT INTO fw_deals (id, project_id, pipeline_id, stage_key, status, contact_id, owner_id, title, amount_cents, won_s, revenue_event_id) VALUES (?1 || '_deal', ?1, 'pipe', 'won', 'won', ?2, 'rep.bo', 'Shadow deal', 5000, 10, ?1 || '_rev_won')",
+        "INSERT INTO fw_deliveries (id, project_id, campaign_id, contact_id, idempotency_key) VALUES (?1 || '_dl', ?1, 'camp1', ?2, ?1 || '_k1')",
+        "INSERT INTO fw_feedback (id, project_id, contact_id, title, created_s) VALUES (?1 || '_fb', ?1, ?2, 'Shadow idea', 1)",
+        "INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1 || '_fb', ?2, 900)",
+        "INSERT INTO fw_referrals (code, project_id, owner_contact_id) VALUES (?1 || '_ref', ?1, ?2)",
+        "INSERT INTO fw_contact_accounts (project_id, contact_id, account_id, role, is_primary, created_s) VALUES (?1, ?2, 'acc1', 'buyer', 1, 1)",
+        "INSERT INTO fw_record_owners (project_id, record_kind, record_id, owner_id, assigned_s) VALUES (?1, 'contact', ?2, 'rep.bo', 1)",
+        "INSERT INTO fw_tickets (id, project_id, contact_id, subject) VALUES (?1 || '_tkt', ?1, ?2, 'Shadow ticket')",
+        "INSERT INTO fw_custom_field_values (project_id, record_kind, record_id, key, value_text) VALUES (?1, 'contact', ?2, 'plan', 'silver')",
+    ]
+    for s in stmts { hd_exec(mut crm, s, proj.clone(), cid.clone())? }
+}
+
+priv fn sc_weight(mut crm: bsqlite.Database, fb_id: str, cid: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    hd_count(mut crm, "SELECT COALESCE(MAX(weight_cents), -1) FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2", fb_id, cid)?
+}
+
+test "crm feedback LTV copy rewrites only the votes on the contact's own project's feedback" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s = 1_767_800_000i64
+        let c = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Ltv Person", email: "ltv.person@example.com" }, now_s)?
+        let fb = create_feedback(mut crm, "eddy", c.id.clone(), "Bulk edit", "", now_s)?
+        // Another project's item carries a vote under the same contact id
+        hd_exec(mut crm, "INSERT INTO fw_feedback (id, project_id, contact_id, title) VALUES ('stucky_fb', ?1, 'stucky_owner' || substr(?2, 1, 0), 'Foreign idea')", "stucky", c.id.clone())?
+        hd_exec(mut crm, "INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES ('stucky_fb' || substr(?1, 1, 0), ?2, 900)", "stucky", c.id.clone())?
+        assert hd_tally(mut crm, "stucky_fb")? == "1/900"
+
+        let _ = record_revenue_event(mut crm, "eddy", c.id.clone(), "stripe", "evt_ltv_1", 2500i64, "USD", "paid", now_s)?
+        // Both ranking reads flush the queue; only eddy's vote follows the LTV
+        let top = top_feedback_by_ltv(mut crm, "eddy", 5i64)?
+        assert top.len() == 1u64 && top[0u64].id == fb.id && top[0u64].total_ltv_cents == 2500i64
+        assert sc_weight(mut crm, fb.id.clone(), c.id.clone())? == 2500i64
+        let _ = top_feedback_by_ltv(mut crm, "stucky", 5i64)?
+        assert sc_weight(mut crm, "stucky_fb", c.id.clone())? == 900i64
+        assert hd_tally(mut crm, "stucky_fb")? == "1/900"
+        assert !crm_feedback_tally_drifted(mut crm)?
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_feedback_ltv_pending WHERE ?1 = ?1 AND ?2 = ?2", "", "")? == 0i64
+
+        // A refund flushes the same way, and the open-time flush is scoped too
+        let _ = record_revenue_event(mut crm, "eddy", c.id.clone(), "stripe", "evt_ltv_2", 1000i64, "USD", "refunded", now_s + 1i64)?
+        let _ = crm_feedback_flush_ltv(mut crm)?
+        assert sc_weight(mut crm, fb.id.clone(), c.id.clone())? == 1500i64 && sc_weight(mut crm, "stucky_fb", c.id.clone())? == 900i64
+        assert hd_tally(mut crm, "stucky_fb")? == "1/900" && hd_tally(mut crm, fb.id.clone())? == "1/1500"
+    }
+}
+
+test "crm gdpr forget keeps another project's same-id rows byte-identical and keeps won revenue only, anonymized" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cid = "ctc_shared"
+        let now = 1_767_800_100i64
+        hd_seed_contact(mut crm, "eddy", cid)?
+        sc_plant_shadow(mut crm, "stucky", cid)?
+        let before = sc_rows_of(mut crm, "stucky")?
+        assert before.len() > 15u64
+        let fc_before = sales_forecast(mut crm, "eddy", "USD", 0i64, 100i64)?
+        assert fc_before.commit_cents == 4900i64 && fc_before.won_count == 1i64
+
+        // The export lists every revenue event that forget then touches
+        let exp = export_contact(mut crm, "eddy", cid, now)?
+        assert exp.revenue_events.len() == 3u64
+        for r in exp.revenue_events { assert r.project_id == "eddy" && r.contact_id == cid }
+        assert std.json.encode(exp.receipt.sections).contains("{\"section\":\"revenue_events\",\"count\":3}")
+
+        let rec = forget_contact(mut crm, "eddy", cid, now)?
+        assert hd_section(rec, "revenue_events") == 2u64 && hd_section(rec, "revenue_events_anonymized") == 1u64
+        let after = sc_rows_of(mut crm, "stucky")?
+        assert after.len() == before.len()
+        for i in 0u64..before.len() { assert after[i] == before[i] }
+
+        // Kept: the won deal's event, with no contact or provider id left
+        let kept = crm.query("SELECT id, contact_id, provider, external_event_id, amount_cents, currency, status FROM fw_revenue_events WHERE project_id = 'eddy'")?
+        assert kept.rows.len() == 1u64
+        let k = kept.rows[0u64]
+        assert row_str(k, 0u64) == "eddy_rev_won" && row_str(k, 1u64) == "" && row_str(k, 2u64) == "stripe"
+        assert row_str(k, 3u64) == "forgotten:eddy_rev_won" && row_i64(k, 4u64) == 4900i64 && row_str(k, 5u64) == "USD" && row_str(k, 6u64) == "paid"
+        // No revenue row still names the contact id or its provider event ids
+        for line in sc_rows_of(mut crm, "eddy")? {
+            if line.starts_with("fw_revenue_events|") { assert !line.contains(cid) && !line.contains("eddy_evt") }
+        }
+        // Won revenue is unchanged; the anonymized deal still points at it
+        let fc_after = sales_forecast(mut crm, "eddy", "USD", 0i64, 100i64)?
+        assert fc_after.commit_cents == fc_before.commit_cents && fc_after.won_count == 1i64
+        // The anonymized event cannot be re-linked or impersonated
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_deals WHERE project_id = ?1 AND revenue_event_id = 'eddy_rev_won' AND contact_id = '' AND ?2 = ?2", "eddy", cid)? == 1i64
+        let n = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "New Person", email: "new.person@example.com" }, now)?
+        let bad: Option<CrmRevenueEvent> = try record_revenue_event(mut crm, "eddy", n.id.clone(), "stripe", "forgotten:eddy_rev_x", 100i64, "USD", "paid", now)
+        assert bad is .None
+        let ok = record_revenue_event(mut crm, "eddy", n.id.clone(), "stripe", "eddy_evt_won", 100i64, "USD", "paid", now)?
+        assert !ok.idempotent_replay && ok.contact_id == n.id
+        // Forget for the same id in the other project finds no contact there
+        let none: Option<CrmGdprReceipt> = try forget_contact(mut crm, "stucky", cid, now)
+        assert none is .None
+        let still = sc_rows_of(mut crm, "stucky")?
+        assert still.len() == before.len()
+    }
+}

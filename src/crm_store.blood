@@ -153,6 +153,13 @@ pub fn init_crm_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
     init_crm_accounts_schema(mut db)?
     init_crm_sales_schema(mut db)?
     init_crm_support_schema(mut db)?
+    upgrade_crm_gdpr_indexes(mut db)?
+}
+
+priv fn upgrade_crm_gdpr_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let idx = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_crm_deals_revenue'")?
+    if !idx.rows.is_empty() && row_i64(idx.rows[0u64], 0u64) >= 1i64 { return }
+    let _ = db.exec("BEGIN IMMEDIATE; CREATE INDEX IF NOT EXISTS idx_crm_deals_revenue ON fw_deals(project_id, revenue_event_id); COMMIT;")?
 }
 
 priv fn init_crm_core_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -534,18 +541,39 @@ priv fn crm_write_txn(mut db: bsqlite.Database, upgrade: bool) needs { std.sys.F
     }
 }
 
+// fw_feedback_votes has no project_id and another project may hold votes
+// under the same contact id, so a weight is rewritten only on votes for the
+// contact's own project's feedback (cl-b584). bsqlite scans the table on
+// UPDATE with a non-PK WHERE + EXISTS, so we read the contact's votes via
+// idx_crm_fb_votes_contact, check each item's project_id by PK, and update
+// by PRIMARY KEY (feedback_id, contact_id).
+priv fn crm_feedback_apply_one_ltv(
+    mut db: bsqlite.Database, cid: str, ltv: i64, proj: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cp: Vec<bsqlite.OwnedVal> = [sql_text(cid.clone())]
+    let votes = db.query_params("SELECT feedback_id, weight_cents FROM fw_feedback_votes WHERE contact_id = ?1", cp.view_of())?
+    for vr in votes.rows {
+        if row_i64(vr, 1u64) == ltv { continue }
+        let fb_id = row_str(vr, 0u64)
+        let fp: Vec<bsqlite.OwnedVal> = [sql_text(fb_id.clone()), sql_text(proj.clone())]
+        let f = db.query_params("SELECT 1 FROM fw_feedback WHERE id = ?1 AND project_id = ?2 LIMIT 1", fp.view_of())?
+        if f.rows.is_empty() { continue }
+        let up: Vec<bsqlite.OwnedVal> = [sql_int(ltv), sql_text(fb_id), sql_text(cid.clone())]
+        let _ = db.exec_params("UPDATE fw_feedback_votes SET weight_cents = ?1 WHERE feedback_id = ?2 AND contact_id = ?3", up.view_of())?
+    }
+}
+
 priv fn crm_feedback_apply_ltv(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let pend = db.query("SELECT contact_id FROM fw_feedback_ltv_pending")?
     for r in pend.rows {
         let cid = row_str(r, 0u64)
         let cp: Vec<bsqlite.OwnedVal> = [sql_text(cid.clone())]
-        let c = db.query_params("SELECT ltv_cents FROM fw_contacts WHERE id = ?1", cp.view_of())?
+        let c = db.query_params("SELECT ltv_cents, project_id FROM fw_contacts WHERE id = ?1", cp.view_of())?
         if !c.rows.is_empty() {
-            let vp: Vec<bsqlite.OwnedVal> = [sql_int(row_i64(c.rows[0u64], 0u64)), sql_text(cid.clone())]
-            let _ = db.exec_params("UPDATE fw_feedback_votes SET weight_cents = ?1 WHERE contact_id = ?2 AND weight_cents IS NOT ?1", vp.view_of())?
+            crm_feedback_apply_one_ltv(mut db, cid, row_i64(c.rows[0u64], 0u64), row_str(c.rows[0u64], 1u64))?
         }
-        let _ = db.exec_params("DELETE FROM fw_feedback_ltv_pending WHERE contact_id = ?1", cp.view_of())?
     }
+    let _ = db.exec("DELETE FROM fw_feedback_ltv_pending")?
 }
 
 // Copies queued LTV changes into the votes (and so the tally). A lock-free

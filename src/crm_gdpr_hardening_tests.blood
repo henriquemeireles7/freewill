@@ -34,7 +34,9 @@ priv fn hd_seed_contact(mut crm: bsqlite.Database, proj: str, cid: str) needs { 
         "INSERT INTO fw_referrals (code, project_id, owner_contact_id) VALUES (?1 || '_ref', ?1, ?2)",
         "INSERT INTO fw_contact_accounts (project_id, contact_id, account_id, role, is_primary, created_s) VALUES (?1, ?2, 'acc1', 'buyer', 1, 1)",
         "INSERT INTO fw_record_owners (project_id, record_kind, record_id, owner_id, assigned_s) VALUES (?1, 'contact', ?2, 'rep.ana', 1)",
-        "INSERT INTO fw_deals (id, project_id, pipeline_id, stage_key, contact_id, title) VALUES (?1 || '_deal', ?1, 'pipe', 'new', ?2, 'Deal for person')",
+        // One event backs the won deal (kept, anonymized), two are unlinked (deleted)
+        "INSERT INTO fw_revenue_events (id, project_id, contact_id, provider, external_event_id, amount_cents, currency, status, created_s) VALUES (?1 || '_rev_won', ?1, ?2, 'stripe', ?1 || '_evt_won', 4900, 'USD', 'paid', 1), (?1 || '_rev_a', ?1, ?2, 'stripe', ?1 || '_evt_a', 1000, 'USD', 'paid', 2), (?1 || '_rev_b', ?1, ?2, 'lastlink', ?1 || '_evt_b', 300, 'USD', 'refunded', 3)",
+        "INSERT INTO fw_deals (id, project_id, pipeline_id, stage_key, status, contact_id, owner_id, title, amount_cents, won_s, revenue_event_id) VALUES (?1 || '_deal', ?1, 'pipe', 'won', 'won', ?2, 'rep.ana', 'Deal for person', 5000, 10, ?1 || '_rev_won')",
         "INSERT INTO fw_tickets (id, project_id, contact_id, subject) VALUES (?1 || '_tkt', ?1, ?2, 'Cannot log in')",
         "INSERT INTO fw_custom_field_values (project_id, record_kind, record_id, key, value_text) VALUES (?1, 'contact', ?2, 'plan', 'gold'), (?1, 'deal', ?1 || '_deal', 'budget', 'big'), (?1, 'ticket', ?1 || '_tkt', 'device', 'laptop')",
     ]
@@ -107,16 +109,21 @@ test "crm gdpr forget rolls back every table and writes no receipt when a step f
         hd_exec(mut crm, "INSERT INTO fw_feedback (id, project_id, contact_id, title) VALUES ('stucky_fb', ?1, 'owner2' || substr(?2, 1, 0), 'Foreign idea')", "stucky", cid)?
         hd_exec(mut crm, "INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES ('stucky_fb' || substr(?1, 1, 0), ?2, 900)", "stucky", cid)?
         hd_exec(mut crm, "INSERT INTO fw_timeline (id, project_id, contact_id, kind, summary) VALUES ('stucky_t1', ?1, ?2, 'note', 'Foreign event')", "stucky", cid)?
+        hd_exec(mut crm, "INSERT INTO fw_revenue_events (id, project_id, contact_id, provider, external_event_id, amount_cents) VALUES ('stucky_rev', ?1, ?2, 'stripe', 'stucky_evt', 700)", "stucky", cid)?
         assert hd_tally(mut crm, "eddy_fb")? == "2/1200" && hd_tally(mut crm, "eddy_fb_by")? == "2/1200"
         // An LTV change not yet copied into the votes queues the contact id
         hd_exec(mut crm, "UPDATE fw_contacts SET ltv_cents = 900 WHERE project_id = ?1 AND id = ?2", "eddy", cid)?
         let pending = "SELECT COUNT(*) FROM fw_feedback_ltv_pending WHERE contact_id = ?2 AND ?1 = ?1"
         assert hd_count(mut crm, pending, "eddy", cid)? == 1i64
 
-        // Each point fails later in the erase order: after the votes (whose
-        // deletes already moved the tallies), after the pillar deletes, at the
-        // contact row, and at the receipt insert itself.
-        let points: Vec<str> = ["DELETE ON fw_feedback", "UPDATE ON fw_deals", "DELETE ON fw_contacts", "INSERT ON fw_gdpr_receipts"]
+        // Each point fails later in the erase order: at the revenue delete,
+        // at the revenue anonymize (after the unlinked events are deleted),
+        // after the votes (whose deletes already moved the tallies), after
+        // the pillar deletes, at the contact row, and at the receipt insert.
+        let points: Vec<str> = [
+            "DELETE ON fw_revenue_events", "UPDATE ON fw_revenue_events", "DELETE ON fw_feedback",
+            "UPDATE ON fw_deals", "DELETE ON fw_contacts", "INSERT ON fw_gdpr_receipts",
+        ]
         for at in points {
             hd_inject(mut crm, at)?
             assert hd_forget_fails_unchanged(mut crm, cid)?
@@ -143,6 +150,12 @@ test "crm gdpr forget rolls back every table and writes no receipt when a step f
         assert hd_tally(mut crm, "stucky_fb")? == "1/900"
         assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_feedback_votes WHERE feedback_id = 'stucky_fb' AND contact_id = ?2 AND ?1 = ?1", "stucky", cid)? == 1i64
         assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2", "stucky", cid)? == 1i64
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_revenue_events WHERE project_id = ?1 AND contact_id = ?2 AND external_event_id = 'stucky_evt'", "stucky", cid)? == 1i64
+        // Revenue: unlinked events deleted, the won deal's event kept with no
+        // contact and no provider event id
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_revenue_events WHERE project_id = ?1 AND (contact_id = ?2 OR external_event_id LIKE 'eddy_evt%')", "eddy", cid)? == 0i64
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_revenue_events WHERE project_id = ?1 AND id = 'eddy_rev_won' AND contact_id = '' AND external_event_id = 'forgotten:eddy_rev_won' AND amount_cents = 4900 AND ?2 = ?2", "eddy", cid)? == 1i64
+        assert hd_section(rec, "revenue_events") == 2u64 && hd_section(rec, "revenue_events_anonymized") == 1u64
     }
 }
 
@@ -166,17 +179,18 @@ test "crm gdpr forget receipt hashes per-section erase counts, project and conta
         assert ra.sha256_proof == rb.sha256_proof && ra.sections == rb.sections && ra.id != rb.id
 
         let names: Vec<str> = [
-            "identities", "consents", "messages", "threads", "timeline", "attributions", "feedback_votes_cast",
-            "feedback_votes_received", "feedback", "deliveries", "referrals", "suppressions", "deal_ticket_custom_fields",
-            "account_links", "record_owners", "custom_fields", "tickets", "deals", "contact",
+            "identities", "consents", "messages", "threads", "timeline", "attributions", "revenue_events",
+            "revenue_events_anonymized", "feedback_votes_cast", "feedback_votes_received", "feedback", "deliveries",
+            "referrals", "suppressions", "deal_ticket_custom_fields", "account_links", "record_owners", "custom_fields",
+            "tickets", "deals", "contact",
         ]
         assert ra.sections.len() == names.len()
         for i in 0u64..names.len() { assert ra.sections[i].section == names[i] }
-        let want: Vec<u64> = [2u64, 1u64, 2u64, 1u64, 3u64, 1u64, 2u64, 1u64, 1u64, 1u64, 1u64, 1u64, 2u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64]
+        let want: Vec<u64> = [2u64, 1u64, 2u64, 1u64, 3u64, 1u64, 2u64, 1u64, 2u64, 1u64, 1u64, 1u64, 1u64, 1u64, 2u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64]
         for i in 0u64..want.len() { assert ra.sections[i].count == want[i] }
         // Anyone holding the receipt can recompute the proof; no PII in it
         let input = gdpr_counts_proof_input(ra.sections.clone())
-        assert input.starts_with("v2|identities=2|") && !input.contains("example.com") && !input.contains("Rollback")
+        assert input.starts_with("v3|identities=2|") && !input.contains("example.com") && !input.contains("Rollback")
         assert gdpr_receipt_proof("eddy", "ctc_same", "forget", input.clone(), now) == ra.sha256_proof
         assert gdpr_receipt_proof("eddy", "ctc_same", "forget", input.clone(), now) == ra.sha256_proof
         assert hd_count(mut a, "SELECT COUNT(*) FROM fw_gdpr_receipts WHERE id = ?1 AND sha256_proof = ?2", ra.id.clone(), ra.sha256_proof.clone())? == 1i64
@@ -186,6 +200,12 @@ test "crm gdpr forget receipt hashes per-section erase counts, project and conta
         hd_exec(mut b, "DELETE FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2 AND summary = 'Met'", "zeta", "ctc_other")?
         let rc = forget_contact(mut b, "zeta", "ctc_other", now)?
         assert hd_section(rc, "timeline") == 2u64 && rc.sha256_proof != ra.sha256_proof
+        // So does one revenue event fewer, deleted or anonymized
+        hd_seed_contact(mut b, "theta", "ctc_rev")?
+        hd_exec(mut b, "DELETE FROM fw_revenue_events WHERE project_id = ?1 AND contact_id = ?2 AND id = ?1 || '_rev_a'", "theta", "ctc_rev")?
+        let rd = forget_contact(mut b, "theta", "ctc_rev", now)?
+        assert hd_section(rd, "revenue_events") == 1u64 && hd_section(rd, "revenue_events_anonymized") == 1u64
+        assert rd.sha256_proof != ra.sha256_proof && rd.sha256_proof != rc.sha256_proof
         // Same counts but another project or contact: the hash differs too
         let same_counts = gdpr_counts_proof_input(ra.sections.clone())
         assert gdpr_receipt_proof("zeta", "ctc_same", "forget", same_counts.clone(), now) != ra.sha256_proof

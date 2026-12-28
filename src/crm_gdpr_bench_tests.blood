@@ -1,0 +1,104 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// GDPR Forget/Export Bench (cl-b584): 2 Projects x 3000 Contacts, Full Rows
+// ---------------------------------------------------------------------------
+
+// One contact with a row in every section forget touches; ids carry the
+// contact id so thousands fit in one project.
+priv fn gb_seed_contact(mut crm: bsqlite.Database, proj: str, cid: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stmts: Vec<str> = [
+        "INSERT INTO fw_contacts (id, project_id, full_name, email_norm, phone_e164, ltv_cents, created_s, updated_s) VALUES (?2, ?1, 'Bench Person', ?2 || '@example.com', '+1555' || ?2, 5900, 1, 1)",
+        "INSERT INTO fw_identities (project_id, kind, value_norm, contact_id) VALUES (?1, 'email', ?2 || '@example.com', ?2), (?1, 'phone', '+1555' || ?2, ?2)",
+        "INSERT INTO fw_consents (id, project_id, contact_id, channel, status, updated_s) VALUES (?2 || '_cons', ?1, ?2, 'email', 'granted', 1)",
+        "INSERT INTO fw_threads (id, project_id, contact_id, channel) VALUES (?2 || '_thr', ?1, ?2, 'email')",
+        "INSERT INTO fw_messages (id, project_id, thread_id, contact_id, channel, direction, body_text, created_s) VALUES (?2 || '_m1', ?1, ?2 || '_thr', ?2, 'email', 'in', 'Hello', 1), (?2 || '_m2', ?1, ?2 || '_thr', ?2, 'email', 'out', 'Hi', 2)",
+        "INSERT INTO fw_timeline (id, project_id, contact_id, kind, summary, created_s) VALUES (?2 || '_t1', ?1, ?2, 'note', 'Called', 1), (?2 || '_t2', ?1, ?2, 'note', 'Emailed', 2), (?2 || '_t3', ?1, ?2, 'note', 'Met', 3)",
+        "INSERT INTO fw_attributions (contact_id, project_id, touch_kind, utm_source) VALUES (?2, ?1, 'first', 'newsletter')",
+        "INSERT INTO fw_deliveries (id, project_id, campaign_id, contact_id, idempotency_key) VALUES (?2 || '_dl', ?1, 'camp1', ?2, ?2 || '_k1')",
+        "INSERT INTO fw_feedback (id, project_id, contact_id, title, created_s) VALUES (?2 || '_fb', ?1, ?2, 'Dark mode', 1)",
+        "INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?2 || '_fb', ?2, 5900)",
+        "INSERT INTO fw_referrals (code, project_id, owner_contact_id) VALUES (?2 || '_ref', ?1, ?2)",
+        "INSERT INTO fw_record_owners (project_id, record_kind, record_id, owner_id, assigned_s) VALUES (?1, 'contact', ?2, 'rep.ana', 1)",
+        "INSERT INTO fw_revenue_events (id, project_id, contact_id, provider, external_event_id, amount_cents, currency, status, created_s) VALUES (?2 || '_rev_won', ?1, ?2, 'stripe', ?2 || '_evt_won', 4900, 'USD', 'paid', 1), (?2 || '_rev_a', ?1, ?2, 'stripe', ?2 || '_evt_a', 1000, 'USD', 'paid', 2), (?2 || '_rev_b', ?1, ?2, 'lastlink', ?2 || '_evt_b', 300, 'USD', 'refunded', 3)",
+        "INSERT INTO fw_deals (id, project_id, pipeline_id, stage_key, status, contact_id, owner_id, title, amount_cents, won_s, revenue_event_id) VALUES (?2 || '_deal', ?1, 'pipe', 'won', 'won', ?2, 'rep.ana', 'Deal', 5000, 10, ?2 || '_rev_won')",
+        "INSERT INTO fw_tickets (id, project_id, contact_id, subject) VALUES (?2 || '_tkt', ?1, ?2, 'Cannot log in')",
+    ]
+    for s in stmts { hd_exec(mut crm, s, proj.clone(), cid.clone())? }
+}
+
+priv fn gb_seed(mut crm: bsqlite.Database, proj: str, n: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = crm.exec("BEGIN IMMEDIATE")?
+    for i in 0i64..n { gb_seed_contact(mut crm, proj.clone(), "${proj}_c${i}")? }
+    let _ = crm.exec("COMMIT")?
+}
+
+test "crm gdpr perf: forget and export per contact at 2 projects x 3000 full contacts" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_000_000i64
+        let n: i64 = 3000i64
+        gb_seed(mut crm, "gbench", n)?
+        gb_seed(mut crm, "gshadow", n)?
+
+        let exp_runs: Vec<f64> = []
+        let fgt_runs: Vec<f64> = []
+        for r in 0i64..5i64 {
+            let t0 = std.sys.Clock.wall().ns
+            for k in 0i64..40i64 {
+                let js = export_contact_json_capped(mut crm, "gbench", "gbench_c${r * 40i64 + k}", now_s, gdpr_export_cap(0i64))?
+                assert js is .Full(_)
+            }
+            exp_runs.push((std.sys.Clock.wall().ns - t0).to_f64() / 40000.0)
+            let t1 = std.sys.Clock.wall().ns
+            for k in 0i64..40i64 {
+                let rc = forget_contact(mut crm, "gbench", "gbench_c${r * 40i64 + k}", now_s)?
+                assert rc.sections.len() == 21u64
+            }
+            fgt_runs.push((std.sys.Clock.wall().ns - t1).to_f64() / 40000.0)
+        }
+        let exp_us = bench_median(mut exp_runs)
+        let fgt_us = bench_median(mut fgt_runs)
+        std.sys.Stdio.eprintln("crm_gdpr_bench export_us=${round4(exp_us)} forget_us=${round4(fgt_us)}")
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_revenue_events WHERE project_id = ?1 AND ?2 = ?2", "gshadow", "")? == n * 3i64
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_revenue_events WHERE project_id = ?1 AND contact_id = ?2", "gbench", "")? == 200i64
+        assert exp_us > 0.0 && fgt_us > 0.0
+    }
+}
+
+test "crm gdpr perf: feedback apply_ltv batch flush at 2 projects x 3000 contacts" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let n: i64 = 3000i64
+        gb_seed(mut crm, "gbench", n)?
+        gb_seed(mut crm, "gshadow", n)?
+        // Plant cross-project votes for the same contact ids so every contact has
+        // both a same-project vote and a foreign-project vote.
+        let _ = crm.exec("BEGIN IMMEDIATE")?
+        for i in 0i64..200i64 {
+            hd_exec(mut crm, "INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1, ?2, 900)", "gshadow_c${i}_fb", "gbench_c${i}")?
+        }
+        let _ = crm.exec("COMMIT")?
+        let runs: Vec<f64> = []
+        for r in 0i64..5i64 {
+            let _ = crm.exec("BEGIN IMMEDIATE")?
+            for i in 0i64..200i64 {
+                let p: Vec<bsqlite.OwnedVal> = [sql_int(6000i64 + r * 100i64), sql_text("gbench_c${i}")]
+                let _ = crm.exec_params("UPDATE fw_contacts SET ltv_cents = ?1 WHERE project_id = 'gbench' AND id = ?2", p.view_of())?
+            }
+            let _ = crm.exec("COMMIT")?
+            let t0 = std.sys.Clock.wall().ns
+            let flushed = crm_feedback_flush_ltv(mut crm)?
+            runs.push((std.sys.Clock.wall().ns - t0).to_f64() / 1000.0)
+            assert flushed
+        }
+        let flush_us = bench_median(mut runs)
+        std.sys.Stdio.eprintln("crm_ltv_flush_bench batch200_us=${round4(flush_us)}")
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2 AND weight_cents = 900", "gshadow_c0_fb", "gbench_c0")? == 1i64
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2 AND weight_cents = 6400", "gbench_c0_fb", "gbench_c0")? == 1i64
+        assert !crm_feedback_tally_drifted(mut crm)?
+        assert flush_us > 0.0
+    }
+}

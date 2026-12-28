@@ -1,0 +1,201 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// GDPR / LGPD Atomic Forget (Zero Residual PII, Anonymized Won Revenue)
+// ---------------------------------------------------------------------------
+
+// Returns the raw-address rows touched: hashed in place, or deleted when the
+// hashed row already exists.
+priv fn scrub_contact_suppressions(mut db: bsqlite.Database, c: CrmContact) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let addrs: Vec<str> = [c.email_norm.clone(), c.phone_e164.clone(), c.whatsapp_id.clone(), c.ig_handle.clone()]
+    let n = 0i64
+    for addr in addrs {
+        if addr.is_empty() { continue }
+        let hashed = "sha256:${sha256_hex(addr)}"
+        let up: Vec<bsqlite.OwnedVal> = [sql_text(hashed), sql_text(c.project_id.clone()), sql_text(addr)]
+        n += db.exec_params("UPDATE OR IGNORE fw_suppressions SET address_norm = ?1 WHERE project_id = ?2 AND address_norm = ?3", up.view_of())?
+        let dp: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(addr)]
+        n += db.exec_params("DELETE FROM fw_suppressions WHERE project_id = ?1 AND address_norm = ?2", dp.view_of())?
+    }
+    n
+}
+
+pub fn gdpr_section_count(section: str, n: i64) -> CrmGdprSectionCount {
+    CrmGdprSectionCount { section: section.clone(), count: if n > 0i64 { n.to_u64() } else { 0u64 } }
+}
+
+// Revenue events on forget (cl-b584). An event linked as a won deal's
+// revenue (fw_deals.revenue_event_id, same project) is kept but anonymized:
+// contact_id is cleared and the provider's event id (a Stripe or Lastlink
+// key that re-identifies the payer at the provider) becomes
+// "forgotten:<rev id>". Amount, currency, status, provider and time stay, so
+// the forecast's won revenue (crm_sales_api.blood) and the kept anonymized
+// deal still add up. Every other event of the contact is deleted: nothing in
+// crm.db aggregates unlinked events (LTV lives on the contact row, which is
+// deleted), and the provider's own ledger stays the bookkeeping record. A
+// deal without a contact cannot link an event, so an anonymized event is
+// never re-attached to anyone. Delete first, then anonymize what is left.
+pub const GDPR_FORGOTTEN_EVENT_PREFIX: str = "forgotten:"
+
+// Fetches the contact's revenue events via idx_crm_rev_contact, checks deal
+// links via idx_crm_deals_revenue, then deletes unlinked events and anonymizes
+// linked ones by PRIMARY KEY (bsqlite scans the table on DELETE ... NOT EXISTS).
+priv fn forget_contact_revenue_events(
+    mut db: bsqlite.Database, proj: str, cid: str,
+) -> (i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid)]
+    let rs = db.query_params("SELECT id FROM fw_revenue_events WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let to_del: Vec<str> = []
+    let to_anon: Vec<str> = []
+    for r in rs.rows {
+        let rev_id = row_str(r, 0u64)
+        let dp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(rev_id.clone())]
+        let linked = db.query_params("SELECT 1 FROM fw_deals WHERE project_id = ?1 AND revenue_event_id = ?2 LIMIT 1", dp.view_of())?
+        if linked.rows.is_empty() { to_del.push(rev_id) } else { to_anon.push(rev_id) }
+    }
+    let deleted = 0i64
+    for id in to_del {
+        let rp: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+        deleted += db.exec_params("DELETE FROM fw_revenue_events WHERE id = ?1", rp.view_of())?
+    }
+    let anonymized = 0i64
+    for id in to_anon {
+        let rp: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+        anonymized += db.exec_params("UPDATE fw_revenue_events SET contact_id = '', external_event_id = 'forgotten:' || id WHERE id = ?1", rp.view_of())?
+    }
+    (deleted, anonymized)
+}
+
+// bsqlite scans the table on DELETE with a non-unique secondary index, so
+// forget fetches keys through the secondary index and deletes each row by PK.
+priv fn gdpr_del_by_id(
+    mut db: bsqlite.Database, sel_sql: str, del_sql: str, p: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(sel_sql, p)?
+    let n = 0i64
+    for r in rs.rows {
+        let kp: Vec<bsqlite.OwnedVal> = [sql_text(row_str(r, 0u64))]
+        n += db.exec_params(del_sql, kp.view_of())?
+    }
+    n
+}
+
+priv fn forget_contact_identities(mut db: bsqlite.Database, proj: str, cid: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid)]
+    let rs = db.query_params("SELECT kind, value_norm FROM fw_identities WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let n = 0i64
+    for r in rs.rows {
+        let kp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(row_str(r, 0u64)), sql_text(row_str(r, 1u64))]
+        n += db.exec_params("DELETE FROM fw_identities WHERE project_id = ?1 AND kind = ?2 AND value_norm = ?3", kp.view_of())?
+    }
+    n
+}
+
+priv fn forget_contact_referrals(mut db: bsqlite.Database, proj: str, cid: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid)]
+    let rs = db.query_params("SELECT code FROM fw_referrals WHERE project_id = ?1 AND owner_contact_id = ?2", p.view_of())?
+    let n = 0i64
+    for r in rs.rows {
+        let kp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(row_str(r, 0u64))]
+        n += db.exec_params("DELETE FROM fw_referrals WHERE project_id = ?1 AND code = ?2", kp.view_of())?
+    }
+    n
+}
+
+// fw_feedback_votes has no project_id, so cast votes are checked against
+// fw_feedback by PK before deleting by (feedback_id, contact_id). Votes on
+// the contact's own items are deleted before the items themselves so every
+// delete fires trg_crm_fbt_del and a failure on fw_feedback rolls them back.
+priv fn forget_contact_feedback(
+    mut db: bsqlite.Database, proj: str, cid: str,
+) -> (i64, i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cp: Vec<bsqlite.OwnedVal> = [sql_text(cid.clone())]
+    let cast_rows = db.query_params("SELECT feedback_id FROM fw_feedback_votes WHERE contact_id = ?1", cp.view_of())?
+    let cast = 0i64
+    for r in cast_rows.rows {
+        let fb_id = row_str(r, 0u64)
+        let fp: Vec<bsqlite.OwnedVal> = [sql_text(fb_id.clone()), sql_text(proj.clone())]
+        let own = db.query_params("SELECT 1 FROM fw_feedback WHERE id = ?1 AND project_id = ?2 LIMIT 1", fp.view_of())?
+        if own.rows.is_empty() { continue }
+        let vp: Vec<bsqlite.OwnedVal> = [sql_text(fb_id), sql_text(cid.clone())]
+        cast += db.exec_params("DELETE FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2", vp.view_of())?
+    }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
+    let items = db.query_params("SELECT id FROM fw_feedback WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let recv = 0i64
+    for r in items.rows {
+        let fb_id = row_str(r, 0u64)
+        let fp: Vec<bsqlite.OwnedVal> = [sql_text(fb_id.clone())]
+        let voters = db.query_params("SELECT contact_id FROM fw_feedback_votes WHERE feedback_id = ?1", fp.view_of())?
+        for vr in voters.rows {
+            let vp: Vec<bsqlite.OwnedVal> = [sql_text(fb_id.clone()), sql_text(row_str(vr, 0u64))]
+            recv += db.exec_params("DELETE FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2", vp.view_of())?
+        }
+    }
+    let fb_del = 0i64
+    for r in items.rows {
+        let fp: Vec<bsqlite.OwnedVal> = [sql_text(row_str(r, 0u64))]
+        fb_del += db.exec_params("DELETE FROM fw_feedback WHERE id = ?1", fp.view_of())?
+    }
+    (cast, recv, fb_del)
+}
+
+// One count per section in a fixed order; the forget receipt hashes them
+// with the project, contact and second.
+priv fn forget_contact_rows(mut db: bsqlite.Database, c: CrmContact) -> Vec<CrmGdprSectionCount> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(c.id.clone())]
+    let out: Vec<CrmGdprSectionCount> = [
+        gdpr_section_count("identities", forget_contact_identities(mut db, c.project_id.clone(), c.id.clone())?),
+        gdpr_section_count("consents", db.exec_params("DELETE FROM fw_consents WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?),
+        gdpr_section_count("messages", gdpr_del_by_id(mut db, "SELECT id FROM fw_messages WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_messages WHERE id = ?1", p.view_of())?),
+        gdpr_section_count("threads", gdpr_del_by_id(mut db, "SELECT id FROM fw_threads WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_threads WHERE id = ?1", p.view_of())?),
+        gdpr_section_count("timeline", gdpr_del_by_id(mut db, "SELECT id FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_timeline WHERE id = ?1", p.view_of())?),
+        gdpr_section_count("attributions", db.exec_params("DELETE FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?),
+    ]
+    let (rev_del, rev_anon) = forget_contact_revenue_events(mut db, c.project_id.clone(), c.id.clone())?
+    out.push(gdpr_section_count("revenue_events", rev_del))
+    out.push(gdpr_section_count("revenue_events_anonymized", rev_anon))
+    let (fb_cast, fb_recv, fb_del) = forget_contact_feedback(mut db, c.project_id.clone(), c.id.clone())?
+    out.push(gdpr_section_count("feedback_votes_cast", fb_cast))
+    out.push(gdpr_section_count("feedback_votes_received", fb_recv))
+    out.push(gdpr_section_count("feedback", fb_del))
+    out.push(gdpr_section_count("deliveries", gdpr_del_by_id(mut db, "SELECT id FROM fw_deliveries WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_deliveries WHERE id = ?1", p.view_of())?))
+    out.push(gdpr_section_count("referrals", forget_contact_referrals(mut db, c.project_id.clone(), c.id.clone())?))
+    out.push(gdpr_section_count("suppressions", scrub_contact_suppressions(mut db, c.clone())?))
+    // Must run before forget_contact_deals: it finds the deal/ticket custom
+    // field values through the contact_id that call clears on deals.
+    for sc in forget_contact_accounts(mut db, c.project_id.clone(), c.id.clone())? { out.push(sc.clone()) }
+    out.push(gdpr_section_count("tickets", scrub_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?))
+    out.push(gdpr_section_count("deals", forget_contact_deals(mut db, c.project_id.clone(), c.id.clone())?))
+    out.push(gdpr_section_count("contact", db.exec_params("DELETE FROM fw_contacts WHERE project_id = ?1 AND id = ?2", p.view_of())?))
+    out
+}
+
+// A COMMIT that fails (a deferred constraint, a busy or full disk) leaves the
+// transaction open on the shared connection; roll it back so the half-done
+// erase is neither kept open nor committed later by an unrelated write.
+pub fn gdpr_commit_or_rollback(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let res: Result<bool, bsqlite.Error> = try { let _ = db.exec("COMMIT")?; .Ok(true) } catch { e => .Err(e) }
+    if res is .Err(_) { let _ = try db.exec("ROLLBACK") }
+    let _ = res?
+}
+
+pub fn forget_contact(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    now_s: i64,
+) -> CrmGdprReceipt needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<CrmGdprReceipt, bsqlite.Error> = try {
+        let counts = forget_contact_rows(mut db, c.clone())?
+        let rec = gdpr_new_receipt(c.project_id.clone(), c.id.clone(), "forget", counts, now_s)
+        gdpr_insert_receipt(mut db, rec.clone())?
+        .Ok(rec)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(rec) => { gdpr_commit_or_rollback(mut db)?; rec }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
