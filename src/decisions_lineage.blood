@@ -4,6 +4,95 @@ namespace freewill
 // Decisions: Vote, Skip, Ask, Settings, Commit Receipts & End-to-Bottom Lineage
 // ---------------------------------------------------------------------------
 
+@derive(std.Json, Eq, Show)
+pub struct DecisionVoteRecord {
+    pub id: str
+    pub decision_id: str
+    pub template_id: str = ""
+    pub vote: i64 = 1i64
+    pub reason: str = ""
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DecisionSettingsRecord {
+    pub id: str = "default"
+    pub target_features: i64 = 40i64
+    pub target_quality: i64 = 25i64
+    pub target_speed_safety: i64 = 20i64
+    pub target_approvals: i64 = 15i64
+    pub autonomy_json: str = "{}"
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CommitReceiptRecord {
+    pub sha: str
+    pub project_id: str
+    pub task_id: str = ""
+    pub decision_id: str = ""
+    pub agent: str = ""
+    pub verified_json: str = "{}"
+    pub latency_ms: i64 = 0i64
+    pub revenue_delta_cents: i64 = 0i64
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VoteResult {
+    pub ok: bool = true
+    pub vote: DecisionVoteRecord
+    pub template_net_score: i64 = 0i64
+    pub template_downvotes: i64 = 0i64
+    pub template_suppressed: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AskResult {
+    pub ok: bool = true
+    pub decision: DecisionRecord
+    pub task: BoardTask
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineageOtelSummary {
+    pub span_count: i64 = 0i64
+    pub error_count: i64 = 0i64
+    pub avg_ms: f64 = 0.0
+    pub p95_ms: f64 = 0.0
+    pub error_groups: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DecisionLineage {
+    pub ok: bool = true
+    pub decision: DecisionRecord
+    pub options: Vec<DecisionOptionRecord>
+    pub votes: Vec<DecisionVoteRecord>
+    pub taste_rule: Option<TasteRuleRecord>
+    pub tasks: Vec<BoardTask>
+    pub commit_receipts: Vec<CommitReceiptRecord>
+    pub otel_summary: LineageOtelSummary
+    pub experiments: Vec<ExperimentRecord>
+    pub financial_return_cents: i64 = 0i64
+}
+
+pub fn row_to_settings(r: bsqlite.OutRow) -> DecisionSettingsRecord {
+    DecisionSettingsRecord {
+        id: row_str(r, 0u64), target_features: row_i64(r, 1u64), target_quality: row_i64(r, 2u64),
+        target_speed_safety: row_i64(r, 3u64), target_approvals: row_i64(r, 4u64),
+        autonomy_json: row_str(r, 5u64), updated_at: row_i64(r, 6u64),
+    }
+}
+
+pub fn row_to_receipt(row: bsqlite.OutRow) -> CommitReceiptRecord {
+    CommitReceiptRecord {
+        sha: row_str(row, 0u64), project_id: row_str(row, 1u64), task_id: row_str(row, 2u64),
+        decision_id: row_str(row, 3u64), agent: row_str(row, 4u64), verified_json: row_str(row, 5u64),
+        latency_ms: row_i64(row, 6u64), revenue_delta_cents: row_i64(row, 7u64), created_at: row_i64(row, 8u64),
+    }
+}
+
 pub fn vote_decision(
     mut db: bsqlite.Database, decision_id: str, vote: i64, reason: str, now: i64,
 ) -> VoteResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
@@ -65,19 +154,12 @@ pub fn ask_decision(
 }
 
 pub fn get_decision_settings(mut db: bsqlite.Database) -> DecisionSettingsRecord needs { std.sys.Fs } fails { DecisionError } {
-    let empty: Vec<bsqlite.OwnedVal> = []
-    let rs = dec_db_query(
+    let rs = dec_db_query0(
         mut db,
         "SELECT id, target_features, target_quality, target_speed_safety, target_approvals, autonomy_json, updated_at FROM fw_decision_settings WHERE id = 'default' LIMIT 1",
-        empty.view_of(),
     )?
     if rs.rows.is_empty() { return DecisionSettingsRecord {} }
-    let r = rs.rows[0u64]
-    DecisionSettingsRecord {
-        id: row_str(r, 0u64), target_features: row_i64(r, 1u64), target_quality: row_i64(r, 2u64),
-        target_speed_safety: row_i64(r, 3u64), target_approvals: row_i64(r, 4u64),
-        autonomy_json: row_str(r, 5u64), updated_at: row_i64(r, 6u64),
-    }
+    row_to_settings(rs.rows[0u64])
 }
 
 pub fn update_decision_settings(
@@ -118,10 +200,22 @@ pub fn record_commit_receipt(
     if !is_valid_project_id(project_id) { fail dec_err("invalid_project_id", "invalid project_id '${project_id}'", "Pass a valid lowercase project_id") }
     let clean_task = sanitize_text(task_id, 128u64)
     let clean_dec = sanitize_text(decision_id, 128u64)
-    if clean_dec.is_empty() && !clean_task.is_empty() {
+    if !clean_task.is_empty() {
         let tp: Vec<bsqlite.OwnedVal> = [sql_text(clean_task.clone())]
-        let trs = dec_db_query(mut db, "SELECT decision_id FROM fw_tasks WHERE id = ?1", tp.view_of())?
-        if !trs.rows.is_empty() { clean_dec = row_str(trs.rows[0u64], 0u64) }
+        let trs = dec_db_query(mut db, "SELECT project_id, decision_id FROM fw_tasks WHERE id = ?1", tp.view_of())?
+        if !trs.rows.is_empty() {
+            if row_str(trs.rows[0u64], 0u64) != project_id {
+                fail dec_err("cross_tenant_task", "task_id '${clean_task}' belongs to a different project", "Use a task_id belonging to '${project_id}'")
+            }
+            if clean_dec.is_empty() { clean_dec = row_str(trs.rows[0u64], 1u64) }
+        }
+    }
+    if !clean_dec.is_empty() {
+        let dp: Vec<bsqlite.OwnedVal> = [sql_text(clean_dec.clone())]
+        let drs = dec_db_query(mut db, "SELECT project_id FROM fw_decisions WHERE id = ?1", dp.view_of())?
+        if !drs.rows.is_empty() && row_str(drs.rows[0u64], 0u64) != project_id {
+            fail dec_err("cross_tenant_decision", "decision_id '${clean_dec}' belongs to a different project", "Use a decision_id belonging to '${project_id}'")
+        }
     }
     let clean_agent = sanitize_text(agent, 96u64)
     let raw_ver = sanitize_text(verified_json, 2048u64)
@@ -143,30 +237,30 @@ pub fn record_commit_receipt(
     }
 }
 
-priv fn lineage_otel_summary(mut db: bsqlite.Database, project_id: str, since_ms: i64) -> LineageOtelSummary needs { std.sys.Fs } fails { DecisionError } {
+priv fn lineage_otel_summary(
+    mut db: bsqlite.Database, project_id: str, since_ms: i64, error_groups: i64,
+) -> LineageOtelSummary needs { std.sys.Fs } fails { DecisionError } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_int(since_ms)]
-    let sp_rs = dec_db_query(mut db, "SELECT status, duration_ms FROM fw_otel_spans WHERE project_id = ?1 AND ts_ms >= ?2", p.view_of())?
-    let durs: Vec<f64> = Vec.with_capacity(sp_rs.rows.len())
+    let sp_rs = dec_db_query(
+        mut db,
+        "SELECT duration_ms, (status = 'error' OR status = 'err' OR status = 'ERROR' OR status = 'ERR') FROM fw_otel_spans WHERE project_id = ?1 AND ts_ms >= ?2 ORDER BY duration_ms ASC",
+        p.view_of(),
+    )?
+    let n = sp_rs.rows.len()
     let sum: f64 = 0.0
     let errs: i64 = 0i64
     for row in sp_rs.rows {
-        let st = ascii_lower(row_str(row, 0u64))
-        if st == "error" || st == "err" { errs += 1i64 }
-        let d = row_f64(row, 1u64)
-        durs.push(d)
-        sum += d
+        sum += row_f64(row, 0u64)
+        errs += row_i64(row, 1u64)
     }
-    let avg = if durs.is_empty() { 0.0 } else { round4(sum / durs.len().to_f64()) }
-    let p95 = if durs.is_empty() {
+    let avg = if n == 0u64 { 0.0 } else { round4(sum / n.to_f64()) }
+    let p95 = if n == 0u64 {
         0.0
     } else {
-        durs.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
-        let idx = std.f64.floor(0.95 * (durs.len() - 1u64).to_f64()).to_u64()
-        round4(durs[if idx < durs.len() { idx } else { durs.len() - 1u64 }])
+        let idx = std.f64.floor(0.95 * (n - 1u64).to_f64()).to_u64()
+        round4(row_f64(sp_rs.rows[if idx < n { idx } else { n - 1u64 }], 0u64))
     }
-    let eg_rs = dec_db_query(mut db, "SELECT COUNT(*) FROM fw_otel_errors WHERE project_id = ?1 AND last_seen_ms >= ?2", p.view_of())?
-    let err_groups = if eg_rs.rows.is_empty() { 0i64 } else { row_i64(eg_rs.rows[0u64], 0u64) }
-    LineageOtelSummary { span_count: durs.len().to_i64(), error_count: errs, avg_ms: avg, p95_ms: p95, error_groups: err_groups }
+    LineageOtelSummary { span_count: n.to_i64(), error_count: errs, avg_ms: avg, p95_ms: p95, error_groups: error_groups }
 }
 
 priv fn lineage_experiments_and_rev(
@@ -175,22 +269,61 @@ priv fn lineage_experiments_and_rev(
     let ep: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_int(since_ms)]
     let exp_rs = dec_db_query(
         mut db,
-        "SELECT e.id, e.project_id, e.name, e.surface, e.metric, e.alpha, e.min_per_arm, e.max_visitors, e.control_weight, e.treatment_weight, e.status, e.winner, e.created_ms, COALESCE(SUM(CASE WHEN o.arm = 'treatment' THEN o.revenue_cents ELSE 0 END), 0), COALESCE(SUM(CASE WHEN o.arm = 'control' THEN o.revenue_cents ELSE 0 END), 0) FROM fw_experiments e LEFT JOIN fw_exp_observations o ON o.experiment_id = e.id WHERE e.project_id = ?1 AND e.created_ms >= ?2 GROUP BY e.id ORDER BY e.created_ms DESC LIMIT 20",
+        "SELECT id, project_id, name, surface, metric, alpha, min_per_arm, max_visitors, control_weight, treatment_weight, status, winner, created_ms, COALESCE((SELECT SUM(CASE WHEN arm = 'treatment' THEN revenue_cents WHEN arm = 'control' THEN -revenue_cents ELSE 0 END) FROM fw_exp_observations WHERE experiment_id = fw_experiments.id), 0) FROM fw_experiments WHERE project_id = ?1 AND created_ms >= ?2 ORDER BY created_ms DESC LIMIT 20",
         ep.view_of(),
     )?
     let exps: Vec<ExperimentRecord> = Vec.with_capacity(exp_rs.rows.len())
     let rev_delta: i64 = 0i64
     for row in exp_rs.rows {
         exps.push(row_to_experiment(row))
-        rev_delta += row_i64(row, 13u64) - row_i64(row, 14u64)
+        rev_delta += row_i64(row, 13u64)
     }
     (exps, rev_delta)
 }
 
+priv fn fetch_lineage_receipts(
+    mut db: bsqlite.Database, dec_id: str, tasks: [BoardTask],
+) -> (Vec<CommitReceiptRecord>, i64) needs { std.sys.Fs } fails { DecisionError } {
+    let cols = "sha, project_id, task_id, decision_id, agent, verified_json, latency_ms, revenue_delta_cents, created_at"
+    let rp: Vec<bsqlite.OwnedVal> = Vec.with_capacity(1u64 + tasks.len())
+    rp.push(sql_text(dec_id.clone()))
+    let sql = if tasks.is_empty() {
+        "SELECT ${cols} FROM fw_commit_receipts WHERE decision_id = ?1 ORDER BY created_at DESC"
+    } else if tasks.len() == 1u64 {
+        rp.push(sql_text(tasks[0u64].id.clone()))
+        "SELECT ${cols} FROM fw_commit_receipts WHERE decision_id = ?1 OR task_id = ?2 ORDER BY created_at DESC"
+    } else {
+        let phs: Vec<str> = Vec.with_capacity(tasks.len())
+        for i in 0u64..tasks.len() {
+            rp.push(sql_text(tasks[i].id.clone()))
+            phs.push("?${i + 2u64}")
+        }
+        "SELECT ${cols} FROM fw_commit_receipts WHERE decision_id = ?1 OR task_id IN (${std.text.join(phs, ",")}) ORDER BY created_at DESC"
+    }
+    let rc_rs = dec_db_query(mut db, sql, rp.view_of())?
+    let receipts: Vec<CommitReceiptRecord> = Vec.with_capacity(rc_rs.rows.len())
+    let rev_cents: i64 = 0i64
+    for row in rc_rs.rows {
+        let r = row_to_receipt(row)
+        rev_cents += r.revenue_delta_cents
+        receipts.push(r)
+    }
+    (receipts, rev_cents)
+}
+
 pub fn get_decision_lineage(mut db: bsqlite.Database, decision_id: str) -> DecisionLineage needs { std.sys.Fs } fails { DecisionError } {
-    let dec = fetch_decision(mut db, decision_id)?
+    let did = decision_id.trim()
+    if did.is_empty() { fail dec_err("missing_decision_id", "decision_id is required", "Pass a valid dec_... id") }
+    let dp: Vec<bsqlite.OwnedVal> = [sql_text(did.clone())]
+    let dec_rs = dec_db_query(
+        mut db,
+        "SELECT ${DECISION_COLS}, (SELECT COUNT(*) FROM fw_otel_errors WHERE project_id = fw_decisions.project_id AND last_seen_ms >= fw_decisions.created_at) FROM fw_decisions WHERE id = ?1",
+        dp.view_of(),
+    )?
+    if dec_rs.rows.is_empty() { fail dec_err("not_found", "decision not found: ${did}", "Check decision_id via /api/decisions/feed or /api/decisions/log") }
+    let dec = row_to_decision(dec_rs.rows[0u64])
+    let error_groups = row_i64(dec_rs.rows[0u64], 22u64)
     let options = list_decision_options(mut db, dec.id)?
-    let dp: Vec<bsqlite.OwnedVal> = [sql_text(dec.id.clone())]
     let v_rs = dec_db_query(mut db, "SELECT id, decision_id, template_id, vote, reason, created_at FROM fw_decision_votes WHERE decision_id = ?1 ORDER BY created_at DESC", dp.view_of())?
     let votes: Vec<DecisionVoteRecord> = Vec.with_capacity(v_rs.rows.len())
     for row in v_rs.rows {
@@ -202,19 +335,8 @@ pub fn get_decision_lineage(mut db: bsqlite.Database, decision_id: str) -> Decis
         if tr_rs.rows.is_empty() { .None } else { .Some(row_to_taste_rule(tr_rs.rows[0u64])) }
     } else { .None }
     let tasks = try { list_tasks_by_decision(mut db, dec.id)? } catch { BoardError { message } => fail dec_err("db_error", message, "Retry lineage lookup") }
-    let rc_rs = dec_db_query(
-        mut db,
-        "SELECT sha, project_id, task_id, decision_id, agent, verified_json, latency_ms, revenue_delta_cents, created_at FROM fw_commit_receipts WHERE decision_id = ?1 OR task_id IN (SELECT id FROM fw_tasks WHERE decision_id = ?1) ORDER BY created_at DESC",
-        dp.view_of(),
-    )?
-    let receipts: Vec<CommitReceiptRecord> = Vec.with_capacity(rc_rs.rows.len())
-    let rev_cents: i64 = 0i64
-    for row in rc_rs.rows {
-        let r = row_to_receipt(row)
-        rev_cents += r.revenue_delta_cents
-        receipts.push(r)
-    }
-    let otel = lineage_otel_summary(mut db, dec.project_id, dec.created_at)?
+    let (receipts, rev_cents) = fetch_lineage_receipts(mut db, dec.id, tasks.view_of())?
+    let otel = lineage_otel_summary(mut db, dec.project_id, dec.created_at, error_groups)?
     let (exps, exp_rev) = lineage_experiments_and_rev(mut db, dec.project_id, dec.created_at)?
     DecisionLineage {
         ok: true, decision: dec, options: options, votes: votes, taste_rule: tr_opt,

@@ -89,7 +89,16 @@ priv fn resolve_target_projects(
 ) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let trimmed = requested.trim()
     if !trimmed.is_empty() { return [trimmed] }
-    let rs = db.query("SELECT DISTINCT project_id FROM ${table_name} ORDER BY project_id ASC")?
+    let sql = match table_name {
+        "fw_otel_spans" => "SELECT DISTINCT project_id FROM fw_otel_spans ORDER BY project_id ASC"
+        "fw_otel_errors" => "SELECT DISTINCT project_id FROM fw_otel_errors ORDER BY project_id ASC"
+        "fw_experiments" => "SELECT DISTINCT project_id FROM fw_experiments ORDER BY project_id ASC"
+        "fw_axioms" => "SELECT DISTINCT project_id FROM fw_axioms ORDER BY project_id ASC"
+        "fw_gen3_findings" => "SELECT DISTINCT project_id FROM fw_gen3_findings ORDER BY project_id ASC"
+        "fw_approvals" => "SELECT DISTINCT project_id FROM fw_approvals ORDER BY project_id ASC"
+        _ => return []
+    }
+    let rs = db.query(sql)?
     let out: Vec<str> = []
     for row in rs.rows {
         let p = row_str(row, 0u64).trim()

@@ -8,6 +8,7 @@ namespace freewill
 priv struct DecisionSettingsPayload {
     pub ok: bool = true
     pub settings: DecisionSettingsRecord
+    pub bucket_mix: Vec<BucketMixStat>
     pub shadow_stats: Vec<ShadowBucketStat>
 }
 
@@ -34,6 +35,10 @@ priv fn dec_with_cors(req: HttpRequest, res: HttpResponse) -> HttpResponse {
     out
 }
 
+priv fn dec_ok(req: HttpRequest, json_body: str) -> HttpResponse {
+    dec_with_cors(req, http_json(200u16, "OK", json_body))
+}
+
 priv fn dec_http_err(req: HttpRequest, e: DecisionError) -> HttpResponse {
     let status: u16 = if e.violation == "not_found" { 404u16 }
         else if e.violation == "already_decided" || e.violation == "not_open" { 409u16 }
@@ -44,6 +49,10 @@ priv fn dec_http_err(req: HttpRequest, e: DecisionError) -> HttpResponse {
     dec_with_cors(req, http_json(status, text, dec_err_json(e)))
 }
 
+priv fn body_cursor(body: str) -> Option<std.json.Cursor> {
+    if body.trim().is_empty() { .None } else { .Some(std.json.Cursor.new(body)) }
+}
+
 priv fn cur_str(c: std.json.Cursor, key: str, fallback: str) -> str {
     try { c.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
 }
@@ -51,13 +60,14 @@ priv fn cur_str(c: std.json.Cursor, key: str, fallback: str) -> str {
 priv fn cur_raw_or_str(c: std.json.Cursor, key: str, fallback: str) -> str {
     try {
         match c.get_field(key)? {
-            .Some(f) => match f.kind()? {
-                .Str => f.as_str()?
-                _ => std.text.from_utf8_lossy(f.raw()?)
-            }
+            .Some(f) => match f.kind()? { .Str => f.as_str()?, _ => std.text.from_utf8_lossy(f.raw()?) }
             .None => fallback.clone()
         }
     } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn opt_raw_or_str(c_opt: Option<std.json.Cursor>, key: str, fallback: str) -> str {
+    match c_opt { .Some(c) => cur_raw_or_str(c, key, fallback), .None => fallback.clone() }
 }
 
 priv fn parse_options_from_cursor(root: std.json.Cursor) -> Vec<DecisionOptionInput> {
@@ -69,114 +79,113 @@ priv fn parse_options_from_cursor(root: std.json.Cursor) -> Vec<DecisionOptionIn
         let item_opt: Option<std.json.Cursor> = try { .Some(arr.index(idx)?) } catch { std.json.Bad { .. } => .None }
         let .Some(it) = item_opt else { break }
         out.push(DecisionOptionInput {
-            id: cur_str(it, "id", ""),
-            label: cur_str(it, "label", ""),
-            title: cur_str(it, "title", ""),
-            summary: cur_str(it, "summary", ""),
+            id: cur_str(it, "id", ""), label: cur_str(it, "label", ""),
+            title: cur_str(it, "title", ""), summary: cur_str(it, "summary", ""),
             evidence_json: cur_raw_or_str(it, "evidence_json", "{}"),
-            preview_type: cur_str(it, "preview_type", "text"),
-            preview_data: cur_str(it, "preview_data", ""),
-            spawned_task_title: cur_str(it, "spawned_task_title", ""),
-            spawned_task_tags: cur_str(it, "spawned_task_tags", ""),
+            preview_type: cur_str(it, "preview_type", "text"), preview_data: cur_str(it, "preview_data", ""),
+            spawned_task_title: cur_str(it, "spawned_task_title", ""), spawned_task_tags: cur_str(it, "spawned_task_tags", ""),
         })
         idx += 1u64
     }
     out
 }
 
-priv fn parse_options_from_body(body: str) -> Vec<DecisionOptionInput> {
-    if body.trim().is_empty() { return [] }
-    parse_options_from_cursor(std.json.Cursor.new(body))
+priv fn query_param2(q: str, k1: str, k2: str) -> str {
+    let v = query_param(q, k1)
+    if v.trim().is_empty() { query_param(q, k2) } else { v }
 }
 
-priv fn json_raw_or_str(body: str, key: str, fallback: str) -> str {
-    if body.trim().is_empty() { return fallback.clone() }
-    cur_raw_or_str(std.json.Cursor.new(body), key, fallback)
+// ---------------------------------------------------------------------------
+// Shared Cursor Executors (Single Source of Truth for HTTP + MCP)
+// ---------------------------------------------------------------------------
+
+priv fn exec_propose(mut db: bsqlite.Database, c: Option<std.json.Cursor>, ts: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let opts: Vec<DecisionOptionInput> = match c { .Some(cur) => parse_options_from_cursor(cur), .None => [] }
+    let proj = d_str(c, "project_id", "freewill")
+    let res = propose_decision(
+        mut db, proj.clone(), d_str(c, "app_id", proj), d_str(c, "format", "CHOICE"),
+        d_str(c, "bucket", "FEATURES"), d_str(c, "title", ""), d_str(c, "context", ""),
+        d_str(c, "proposer_agent", ""), d_str(c, "template_id", ""),
+        d_str(c, "recommended_option_id", ""), d_f64(c, "expected_impact", 0.5),
+        opts.view_of(), d_str(c, "approval_id", ""), ts,
+    )?
+    std.json.encode(res)
+}
+
+priv fn exec_decide(mut db: bsqlite.Database, c: Option<std.json.Cursor>, ts: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let res = decide_decision(
+        mut db, d_str2(c, "decision_id", "id", ""), d_str2(c, "chosen_option_id", "option_id", ""),
+        d_str(c, "founder_why", ""), d_str(c, "approval_token", ""),
+        d_str(c, "decided_by", "founder"), d_bool(c, "spawn_task", true),
+        d_bool(c, "auto_decide", false), ts,
+    )?
+    std.json.encode(res)
+}
+
+priv fn exec_vote(mut db: bsqlite.Database, c: Option<std.json.Cursor>, ts: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    std.json.encode(vote_decision(mut db, d_str2(c, "decision_id", "id", ""), d_i64(c, "vote", 0i64), d_str(c, "reason", ""), ts)?)
+}
+
+priv fn exec_ask(mut db: bsqlite.Database, c: Option<std.json.Cursor>, ts: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let proj = d_str(c, "project_id", "freewill")
+    std.json.encode(ask_decision(
+        mut db, proj.clone(), d_str(c, "app_id", proj), d_str2(c, "title", "question", ""),
+        d_str(c, "context", ""), d_str(c, "bucket", "FEATURES"), d_str(c, "proposer_agent", "founder"), ts,
+    )?)
+}
+
+priv fn exec_receipt(mut db: bsqlite.Database, c: Option<std.json.Cursor>, ts: i64) -> CommitReceiptRecord needs { std.sys.Fs } fails { DecisionError } {
+    record_commit_receipt(
+        mut db, d_str(c, "sha", ""), d_str(c, "project_id", "freewill"), d_str(c, "task_id", ""),
+        d_str(c, "decision_id", ""), d_str(c, "agent", ""), opt_raw_or_str(c, "verified_json", "{}"),
+        d_i64(c, "latency_ms", 0i64), d_i64(c, "revenue_delta_cents", 0i64), ts,
+    )?
 }
 
 // ---------------------------------------------------------------------------
 // HTTP Route Handlers
 // ---------------------------------------------------------------------------
 
-priv fn handle_http_propose(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let opts = parse_options_from_body(req.body)
-    let proj = json_get_str(req.body, "project_id", "freewill")
-    let app = json_get_str(req.body, "app_id", proj.clone())
-    try {
-        let res = propose_decision(
-            mut db, proj, app, json_get_str(req.body, "format", "CHOICE"), json_get_str(req.body, "bucket", "FEATURES"),
-            json_get_str(req.body, "title", ""), json_get_str(req.body, "context", ""),
-            json_get_str(req.body, "proposer_agent", ""), json_get_str(req.body, "template_id", ""),
-            json_get_str(req.body, "recommended_option_id", ""), json_get_f64(req.body, "expected_impact", 0.5),
-            opts.view_of(), json_get_str(req.body, "approval_id", ""), now,
-        )?
-        dec_with_cors(req, http_json(200u16, "OK", std.json.encode(res)))
-    } catch { e => dec_http_err(req, e) }
-}
-
-priv fn handle_http_decide(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let did = json_get_str(req.body, "decision_id", json_get_str(req.body, "id", ""))
-    let chosen = json_get_str(req.body, "chosen_option_id", json_get_str(req.body, "option_id", ""))
-    try {
-        let res = decide_decision(
-            mut db, did, chosen, json_get_str(req.body, "founder_why", ""),
-            json_get_str(req.body, "approval_token", ""), json_get_str(req.body, "decided_by", "founder"),
-            json_get_bool(req.body, "spawn_task", true), json_get_bool(req.body, "auto_decide", false), now,
-        )?
-        dec_with_cors(req, http_json(200u16, "OK", std.json.encode(res)))
-    } catch { e => dec_http_err(req, e) }
-}
-
 priv fn handle_http_settings(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> HttpResponse needs { std.sys.Fs } {
-    if req.method == "GET" {
-        return try {
-            let s = get_decision_settings(mut db)?
-            let stats = compute_shadow_stats(mut db, s.clone())?
-            dec_with_cors(req, http_json(200u16, "OK", std.json.encode(DecisionSettingsPayload { ok: true, settings: s, shadow_stats: stats })))
-        } catch { e => dec_http_err(req, e) }
-    }
     try {
-        let cur = get_decision_settings(mut db)?
-        let tf = json_get_i64(req.body, "target_features", cur.target_features)
-        let tq = json_get_i64(req.body, "target_quality", cur.target_quality)
-        let ts = json_get_i64(req.body, "target_speed_safety", cur.target_speed_safety)
-        let ta = json_get_i64(req.body, "target_approvals", cur.target_approvals)
-        let aj = json_raw_or_str(req.body, "autonomy_json", cur.autonomy_json)
-        let updated = update_decision_settings(mut db, tf, tq, ts, ta, aj, now)?
-        let stats = compute_shadow_stats(mut db, updated.clone())?
-        dec_with_cors(req, http_json(200u16, "OK", std.json.encode(DecisionSettingsPayload { ok: true, settings: updated, shadow_stats: stats })))
+        let s = if req.method == "GET" {
+            get_decision_settings(mut db)?
+        } else {
+            let cur = get_decision_settings(mut db)?
+            let c = body_cursor(req.body)
+            update_decision_settings(
+                mut db, d_i64(c, "target_features", cur.target_features),
+                d_i64(c, "target_quality", cur.target_quality),
+                d_i64(c, "target_speed_safety", cur.target_speed_safety),
+                d_i64(c, "target_approvals", cur.target_approvals),
+                opt_raw_or_str(c, "autonomy_json", cur.autonomy_json), now,
+            )?
+        }
+        let (mix, stats) = load_mix_and_shadow_stats(mut db, s.clone())?
+        dec_ok(req, std.json.encode(DecisionSettingsPayload { ok: true, settings: s, bucket_mix: mix, shadow_stats: stats }))
     } catch { e => dec_http_err(req, e) }
 }
 
 priv fn route_decisions_reads(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if req.path == "/api/decisions/feed" && req.method == "GET" {
-        let app = query_param(req.query, "app")
-        let app_q = if app.trim().is_empty() { query_param(req.query, "project_id") } else { app }
-        let res = try {
+        return .Some(try {
             let f = get_decisions_feed(
-                mut db, app_q, query_param(req.query, "bucket"),
+                mut db, query_param2(req.query, "app", "project_id"), query_param(req.query, "bucket"),
                 query_i64(req.query, "limit", 10i64), query_bool(req.query, "include_suppressed", false), now,
             )?
-            dec_with_cors(req, http_json(200u16, "OK", std.json.encode(f)))
-        } catch { e => dec_http_err(req, e) }
-        return .Some(res)
+            dec_ok(req, std.json.encode(f))
+        } catch { e => dec_http_err(req, e) })
     }
     if req.path == "/api/decisions/log" && req.method == "GET" {
-        let app = query_param(req.query, "app")
-        let app_q = if app.trim().is_empty() { query_param(req.query, "project_id") } else { app }
-        let res = try {
-            let lg = list_decisions_log(mut db, query_param(req.query, "status"), app_q, query_i64(req.query, "limit", 50i64))?
-            dec_with_cors(req, http_json(200u16, "OK", std.json.encode(lg)))
-        } catch { e => dec_http_err(req, e) }
-        return .Some(res)
+        return .Some(try {
+            let lg = list_decisions_log(mut db, query_param(req.query, "status"), query_param2(req.query, "app", "project_id"), query_i64(req.query, "limit", 50i64))?
+            dec_ok(req, std.json.encode(lg))
+        } catch { e => dec_http_err(req, e) })
     }
     if req.path == "/api/decisions/lineage" && req.method == "GET" {
-        let id = query_param(req.query, "id")
-        let did = if id.trim().is_empty() { query_param(req.query, "decision_id") } else { id }
-        let res = try {
-            dec_with_cors(req, http_json(200u16, "OK", std.json.encode(get_decision_lineage(mut db, did)?)))
-        } catch { e => dec_http_err(req, e) }
-        return .Some(res)
+        return .Some(try {
+            dec_ok(req, std.json.encode(get_decision_lineage(mut db, query_param2(req.query, "id", "decision_id"))?))
+        } catch { e => dec_http_err(req, e) })
     }
     if req.path == "/api/decisions/settings" && (req.method == "GET" || req.method == "POST") {
         return .Some(handle_http_settings(mut db, req, now))
@@ -186,45 +195,16 @@ priv fn route_decisions_reads(mut db: bsqlite.Database, req: HttpRequest, now: i
 
 priv fn route_decisions_writes(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if req.method != "POST" { return .None }
-    if req.path == "/api/decisions/propose" { return .Some(handle_http_propose(mut db, req, now)) }
-    if req.path == "/api/decisions/decide" { return .Some(handle_http_decide(mut db, req, now)) }
-    if req.path == "/api/decisions/vote" {
-        let did = json_get_str(req.body, "decision_id", json_get_str(req.body, "id", ""))
-        let res = try {
-            let v = vote_decision(mut db, did, json_get_i64(req.body, "vote", 0i64), json_get_str(req.body, "reason", ""), now)?
-            dec_with_cors(req, http_json(200u16, "OK", std.json.encode(v)))
-        } catch { e => dec_http_err(req, e) }
-        return .Some(res)
-    }
+    let c = body_cursor(req.body)
+    if req.path == "/api/decisions/propose" { return .Some(try { dec_ok(req, exec_propose(mut db, c, now)?) } catch { e => dec_http_err(req, e) }) }
+    if req.path == "/api/decisions/decide" { return .Some(try { dec_ok(req, exec_decide(mut db, c, now)?) } catch { e => dec_http_err(req, e) }) }
+    if req.path == "/api/decisions/vote" { return .Some(try { dec_ok(req, exec_vote(mut db, c, now)?) } catch { e => dec_http_err(req, e) }) }
     if req.path == "/api/decisions/skip" {
-        let did = json_get_str(req.body, "decision_id", json_get_str(req.body, "id", ""))
-        let res = try {
-            let d = skip_decision(mut db, did, now)?
-            dec_with_cors(req, http_json(200u16, "OK", std.json.encode(DecisionRecordPayload { ok: true, decision: d })))
-        } catch { e => dec_http_err(req, e) }
-        return .Some(res)
+        return .Some(try { dec_ok(req, std.json.encode(DecisionRecordPayload { ok: true, decision: skip_decision(mut db, d_str2(c, "decision_id", "id", ""), now)? })) } catch { e => dec_http_err(req, e) })
     }
-    if req.path == "/api/decisions/ask" {
-        let proj = json_get_str(req.body, "project_id", "freewill")
-        let app = json_get_str(req.body, "app_id", proj.clone())
-        let title = json_get_str(req.body, "title", json_get_str(req.body, "question", ""))
-        let res = try {
-            let a = ask_decision(mut db, proj, app, title, json_get_str(req.body, "context", ""), json_get_str(req.body, "bucket", "FEATURES"), json_get_str(req.body, "proposer_agent", "founder"), now)?
-            dec_with_cors(req, http_json(200u16, "OK", std.json.encode(a)))
-        } catch { e => dec_http_err(req, e) }
-        return .Some(res)
-    }
+    if req.path == "/api/decisions/ask" { return .Some(try { dec_ok(req, exec_ask(mut db, c, now)?) } catch { e => dec_http_err(req, e) }) }
     if req.path == "/api/decisions/commit-receipt" {
-        let res = try {
-            let r = record_commit_receipt(
-                mut db, json_get_str(req.body, "sha", ""), json_get_str(req.body, "project_id", "freewill"),
-                json_get_str(req.body, "task_id", ""), json_get_str(req.body, "decision_id", ""),
-                json_get_str(req.body, "agent", ""), json_raw_or_str(req.body, "verified_json", "{}"),
-                json_get_i64(req.body, "latency_ms", 0i64), json_get_i64(req.body, "revenue_delta_cents", 0i64), now,
-            )?
-            dec_with_cors(req, http_json(200u16, "OK", std.json.encode(CommitReceiptPayload { ok: true, receipt: r })))
-        } catch { e => dec_http_err(req, e) }
-        return .Some(res)
+        return .Some(try { dec_ok(req, std.json.encode(CommitReceiptPayload { ok: true, receipt: exec_receipt(mut db, c, now)? })) } catch { e => dec_http_err(req, e) })
     }
     .None
 }
@@ -257,78 +237,18 @@ pub fn push_tools_decisions(mut w: std.json.Writer) {
     push_tool_spec(mut w, "freewill.record_commit_receipt", "Record a landed clot commit receipt linked to a task and decision with verified proof and revenue delta", r#"{"type":"object","properties":{"sha":{"type":"string"},"project_id":{"type":"string"},"task_id":{"type":"string"},"decision_id":{"type":"string"},"agent":{"type":"string"},"verified_json":{},"latency_ms":{"type":"integer"},"revenue_delta_cents":{"type":"integer"}},"required":["sha","project_id"]}"#)
 }
 
-priv fn mcp_propose_decision(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let opts: Vec<DecisionOptionInput> = match args { .Some(c) => parse_options_from_cursor(c), .None => [] }
-    let proj = d_str(args, "project_id", "freewill")
-    let app = d_str(args, "app_id", proj.clone())
-    try {
-        let res = propose_decision(
-            mut db, proj, app, d_str(args, "format", "CHOICE"), d_str(args, "bucket", "FEATURES"),
-            d_str(args, "title", ""), d_str(args, "context", ""), d_str(args, "proposer_agent", ""),
-            d_str(args, "template_id", ""), d_str(args, "recommended_option_id", ""),
-            d_f64(args, "expected_impact", 0.5), opts.view_of(), d_str(args, "approval_id", ""), ts,
-        )?
-        (true, std.json.encode(res))
-    } catch { e => (false, dec_err_json(e)) }
-}
-
-priv fn mcp_decisions_feed(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    try {
-        let f = get_decisions_feed(
-            mut db, d_str2(args, "app", "project_id", ""), d_str(args, "bucket", ""),
-            d_i64(args, "limit", 10i64), d_bool(args, "include_suppressed", false), ts,
-        )?
-        (true, std.json.encode(f))
-    } catch { e => (false, dec_err_json(e)) }
-}
-
-priv fn mcp_decide_decision(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    try {
-        let r = decide_decision(
-            mut db, d_str2(args, "decision_id", "id", ""), d_str2(args, "chosen_option_id", "option_id", ""),
-            d_str(args, "founder_why", ""), d_str(args, "approval_token", ""),
-            d_str(args, "decided_by", "founder"), d_bool(args, "spawn_task", true),
-            d_bool(args, "auto_decide", false), ts,
-        )?
-        (true, std.json.encode(r))
-    } catch { e => (false, dec_err_json(e)) }
-}
-
-priv fn mcp_record_receipt(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs } {
-    let ver = match args { .Some(c) => cur_raw_or_str(c, "verified_json", "{}"), .None => "{}" }
-    try {
-        let r = record_commit_receipt(
-            mut db, d_str(args, "sha", ""), d_str(args, "project_id", "freewill"),
-            d_str(args, "task_id", ""), d_str(args, "decision_id", ""), d_str(args, "agent", ""),
-            ver, d_i64(args, "latency_ms", 0i64), d_i64(args, "revenue_delta_cents", 0i64), ts,
-        )?
-        (true, std.json.encode(r))
-    } catch { e => (false, dec_err_json(e)) }
-}
-
 pub fn dispatch_mcp_decisions(
     mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, ts: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    if name == "freewill.propose_decision" { return .Some(mcp_propose_decision(mut db, args, ts)) }
-    if name == "freewill.decisions_feed" { return .Some(mcp_decisions_feed(mut db, args, ts)) }
-    if name == "freewill.decide" { return .Some(mcp_decide_decision(mut db, args, ts)) }
-    if name == "freewill.vote_decision" {
-        let r = try { (true, std.json.encode(vote_decision(mut db, d_str2(args, "decision_id", "id", ""), d_i64(args, "vote", 0i64), d_str(args, "reason", ""), ts)?)) } catch { e => (false, dec_err_json(e)) }
-        return .Some(r)
+    if name == "freewill.propose_decision" { return .Some(try { (true, exec_propose(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.decisions_feed" {
+        return .Some(try { (true, std.json.encode(get_decisions_feed(mut db, d_str2(args, "app", "project_id", ""), d_str(args, "bucket", ""), d_i64(args, "limit", 10i64), d_bool(args, "include_suppressed", false), ts)?)) } catch { e => (false, dec_err_json(e)) })
     }
-    if name == "freewill.skip_decision" {
-        let r = try { (true, std.json.encode(skip_decision(mut db, d_str2(args, "decision_id", "id", ""), ts)?)) } catch { e => (false, dec_err_json(e)) }
-        return .Some(r)
-    }
-    if name == "freewill.ask_decision" {
-        let proj = d_str(args, "project_id", "freewill")
-        let r = try { (true, std.json.encode(ask_decision(mut db, proj.clone(), d_str(args, "app_id", proj), d_str2(args, "title", "question", ""), d_str(args, "context", ""), d_str(args, "bucket", "FEATURES"), d_str(args, "proposer_agent", "founder"), ts)?)) } catch { e => (false, dec_err_json(e)) }
-        return .Some(r)
-    }
-    if name == "freewill.decision_lineage" {
-        let r = try { (true, std.json.encode(get_decision_lineage(mut db, d_str2(args, "decision_id", "id", ""))?)) } catch { e => (false, dec_err_json(e)) }
-        return .Some(r)
-    }
-    if name == "freewill.record_commit_receipt" { return .Some(mcp_record_receipt(mut db, args, ts)) }
+    if name == "freewill.decide" { return .Some(try { (true, exec_decide(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.vote_decision" { return .Some(try { (true, exec_vote(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.skip_decision" { return .Some(try { (true, std.json.encode(skip_decision(mut db, d_str2(args, "decision_id", "id", ""), ts)?)) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.ask_decision" { return .Some(try { (true, exec_ask(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.decision_lineage" { return .Some(try { (true, std.json.encode(get_decision_lineage(mut db, d_str2(args, "decision_id", "id", ""))?)) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.record_commit_receipt" { return .Some(try { (true, std.json.encode(exec_receipt(mut db, args, ts)?)) } catch { e => (false, dec_err_json(e)) }) }
     .None
 }

@@ -76,16 +76,6 @@ pub struct DecisionRecord {
 }
 
 @derive(std.Json, Eq, Show)
-pub struct DecisionVoteRecord {
-    pub id: str
-    pub decision_id: str
-    pub template_id: str = ""
-    pub vote: i64 = 1i64
-    pub reason: str = ""
-    pub created_at: i64 = 0i64
-}
-
-@derive(std.Json, Eq, Show)
 pub struct TasteRuleRecord {
     pub id: str
     pub project_id: str
@@ -96,30 +86,6 @@ pub struct TasteRuleRecord {
     pub chosen_summary: str = ""
     pub rejected_summary: str = ""
     pub confidence: f64 = 0.7
-    pub created_at: i64 = 0i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct DecisionSettingsRecord {
-    pub id: str = "default"
-    pub target_features: i64 = 40i64
-    pub target_quality: i64 = 25i64
-    pub target_speed_safety: i64 = 20i64
-    pub target_approvals: i64 = 15i64
-    pub autonomy_json: str = "{}"
-    pub updated_at: i64 = 0i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct CommitReceiptRecord {
-    pub sha: str
-    pub project_id: str
-    pub task_id: str = ""
-    pub decision_id: str = ""
-    pub agent: str = ""
-    pub verified_json: str = "{}"
-    pub latency_ms: i64 = 0i64
-    pub revenue_delta_cents: i64 = 0i64
     pub created_at: i64 = 0i64
 }
 
@@ -139,45 +105,6 @@ pub struct DecideResult {
     pub approval_status: str = ""
 }
 
-@derive(std.Json, Eq, Show)
-pub struct VoteResult {
-    pub ok: bool = true
-    pub vote: DecisionVoteRecord
-    pub template_net_score: i64 = 0i64
-    pub template_downvotes: i64 = 0i64
-    pub template_suppressed: bool = false
-}
-
-@derive(std.Json, Eq, Show)
-pub struct AskResult {
-    pub ok: bool = true
-    pub decision: DecisionRecord
-    pub task: BoardTask
-}
-
-@derive(std.Json, Eq, Show)
-pub struct LineageOtelSummary {
-    pub span_count: i64 = 0i64
-    pub error_count: i64 = 0i64
-    pub avg_ms: f64 = 0.0
-    pub p95_ms: f64 = 0.0
-    pub error_groups: i64 = 0i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct DecisionLineage {
-    pub ok: bool = true
-    pub decision: DecisionRecord
-    pub options: Vec<DecisionOptionRecord>
-    pub votes: Vec<DecisionVoteRecord>
-    pub taste_rule: Option<TasteRuleRecord>
-    pub tasks: Vec<BoardTask>
-    pub commit_receipts: Vec<CommitReceiptRecord>
-    pub otel_summary: LineageOtelSummary
-    pub experiments: Vec<ExperimentRecord>
-    pub financial_return_cents: i64 = 0i64
-}
-
 pub const DECISION_COLS: str = "id, project_id, app_id, format, bucket, title, context, proposer_agent, template_id, recommended_option_id, expected_impact, taste_uncertainty, status, chosen_option_id, founder_why, shadow_predicted_option_id, shadow_agreed, approval_id, skip_count, created_at, updated_at, decided_at"
 pub const OPTION_COLS: str = "id, decision_id, label, title, summary, evidence_json, preview_type, preview_data, is_recommended, spawned_task_title, spawned_task_tags"
 
@@ -193,6 +120,10 @@ pub fn dec_err_json(e: DecisionError) -> str {
         why: e.why.clone(),
         fix: e.fix.clone(),
     })
+}
+
+pub fn dec_db_query0(mut db: bsqlite.Database, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { DecisionError } {
+    try { db.query(sql)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry or inspect freewill SQLite state") }
 }
 
 pub fn dec_db_exec(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { DecisionError } {
@@ -274,14 +205,6 @@ pub fn row_to_taste_rule(row: bsqlite.OutRow) -> TasteRuleRecord {
         bucket: row_str(row, 3u64), template_id: row_str(row, 4u64), rule_text: row_str(row, 5u64),
         chosen_summary: row_str(row, 6u64), rejected_summary: row_str(row, 7u64),
         confidence: row_f64(row, 8u64), created_at: row_i64(row, 9u64),
-    }
-}
-
-pub fn row_to_receipt(row: bsqlite.OutRow) -> CommitReceiptRecord {
-    CommitReceiptRecord {
-        sha: row_str(row, 0u64), project_id: row_str(row, 1u64), task_id: row_str(row, 2u64),
-        decision_id: row_str(row, 3u64), agent: row_str(row, 4u64), verified_json: row_str(row, 5u64),
-        latency_ms: row_i64(row, 6u64), revenue_delta_cents: row_i64(row, 7u64), created_at: row_i64(row, 8u64),
     }
 }
 
@@ -511,16 +434,18 @@ pub fn propose_decision(
         }
     }
     let dec_id = make_id("dec")
-    let eff_opts: Vec<DecisionOptionInput> = if format == "APPROVAL" && raw_options.is_empty() {
-        default_approval_options(clean_title)
-    } else {
-        let cp: Vec<DecisionOptionInput> = Vec.with_capacity(raw_options.len())
-        for x in raw_options { cp.push(x.clone()) }
-        cp
-    }
     let eff_rec = if format == "APPROVAL" && recommended_option_id.trim().is_empty() { "A" } else { recommended_option_id.clone() }
-    let (opts, resolved_rec) = build_validated_options(dec_id, format, eff_opts.view_of(), eff_rec)?
-    let (shadow_pred, uncertainty) = compute_shadow_and_uncertainty(mut db, clean_app, bucket, clean_tpl, opts.view_of(), resolved_rec)?
+    let (opts, resolved_rec) = if format == "APPROVAL" && raw_options.is_empty() {
+        let def_opts = default_approval_options(clean_title)
+        build_validated_options(dec_id, format, def_opts.view_of(), eff_rec)?
+    } else {
+        build_validated_options(dec_id, format, raw_options, eff_rec)?
+    }
+    let (shadow_pred, uncertainty): (str, f64) = if is_money_locked_decision(format, bucket, clean_apr) {
+        (resolved_rec.clone(), 1.0)
+    } else {
+        compute_shadow_and_uncertainty(mut db, clean_app, bucket, clean_tpl, opts.view_of(), resolved_rec)?
+    }
     let dec = DecisionRecord {
         id: dec_id, project_id: project_id.clone(), app_id: clean_app, format: format, bucket: bucket,
         title: clean_title, context: clean_ctx, proposer_agent: clean_agent, template_id: clean_tpl,
@@ -529,7 +454,7 @@ pub fn propose_decision(
         shadow_agreed: 0i64, approval_id: clean_apr, skip_count: 0i64,
         created_at: now, updated_at: now, decided_at: 0i64,
     }
-    insert_decision_and_options(mut db, dec.clone(), opts.view_of())?
+    insert_decision_and_options(mut db, dec, opts.view_of())?
     ProposeDecisionResult { ok: true, decision: dec, options: opts }
 }
 
@@ -537,24 +462,13 @@ pub fn propose_decision(
 // Unified Approvals Sync (fw_approvals -> fw_decisions P0 APPROVAL cards)
 // ---------------------------------------------------------------------------
 
-pub fn sync_approvals_to_decisions(
-    mut db: bsqlite.Database, now: i64,
-) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
-    let empty: Vec<bsqlite.OwnedVal> = []
-    let probe = dec_db_query(
-        mut db,
-        "SELECT (SELECT COUNT(*) FROM fw_approvals WHERE status = 'pending'), (SELECT COUNT(*) FROM fw_decisions WHERE status = 'open' AND approval_id != '')",
-        empty.view_of(),
-    )?
-    let pend_n = if probe.rows.is_empty() { 0i64 } else { row_i64(probe.rows[0u64], 0u64) }
-    let open_apr_n = if probe.rows.is_empty() { 0i64 } else { row_i64(probe.rows[0u64], 1u64) }
-    if pend_n == 0i64 && open_apr_n == 0i64 { return 0i64 }
-    let created: i64 = 0i64
-    if pend_n > 0i64 {
-        let rs = dec_db_query(
+pub fn sync_approvals_work(
+    mut db: bsqlite.Database, has_pending: bool, has_open_apr: bool, now: i64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    if has_pending {
+        let rs = dec_db_query0(
             mut db,
             "SELECT a.id, a.project_id, a.action_kind, a.title, a.detail, a.created_ms FROM fw_approvals a LEFT JOIN fw_decisions d ON d.approval_id = a.id WHERE a.status = 'pending' AND d.id IS NULL ORDER BY a.created_ms ASC",
-            empty.view_of(),
         )?
         for row in rs.rows {
             let apr_id = row_str(row, 0u64)
@@ -570,10 +484,9 @@ pub fn sync_approvals_to_decisions(
                 DecisionOptionInput { id: "", label: "B", title: "Reject ${kind}", summary: "Block ${kind} and keep halted" },
             ]
             let _ = propose_decision(mut db, proj.clone(), proj, "APPROVAL", "APPROVALS", title, ctx, "gen3-four-stops", "four_stops_${kind}", "A", 1.0, opts.view_of(), apr_id, use_ts)?
-            created += 1i64
         }
     }
-    if open_apr_n > 0i64 {
+    if has_open_apr {
         let sync_params: Vec<bsqlite.OwnedVal> = [sql_int(now)]
         let _ = dec_db_exec(
             mut db,
@@ -581,64 +494,108 @@ pub fn sync_approvals_to_decisions(
             sync_params.view_of(),
         )?
     }
-    created
 }
 
 // ---------------------------------------------------------------------------
 // Decide, Vote, Skip & Ask
 // ---------------------------------------------------------------------------
 
-priv fn find_chosen_option(options: [DecisionOptionRecord], chosen_hint: str) -> Option<DecisionOptionRecord> {
+priv struct LightOption {
+    pub id: str
+    pub label: str
+    pub title: str
+    pub summary: str
+    pub spawned_task_title: str
+    pub spawned_task_tags: str
+}
+
+priv fn fetch_light_options(mut db: bsqlite.Database, decision_id: str) -> Vec<LightOption> needs { std.sys.Fs } fails { DecisionError } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(decision_id.clone())]
+    let rs = dec_db_query(
+        mut db,
+        "SELECT id, label, title, summary, spawned_task_title, spawned_task_tags FROM fw_decision_options WHERE decision_id = ?1 ORDER BY label ASC",
+        p.view_of(),
+    )?
+    let opts: Vec<LightOption> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        opts.push(LightOption {
+            id: row_str(row, 0u64), label: row_str(row, 1u64), title: row_str(row, 2u64),
+            summary: row_str(row, 3u64), spawned_task_title: row_str(row, 4u64),
+            spawned_task_tags: row_str(row, 5u64),
+        })
+    }
+    opts
+}
+
+priv fn find_chosen_option(options: [LightOption], chosen_hint: str) -> Option<u64> {
     let hint = chosen_hint.trim()
     let hint_up = ascii_upper(hint)
-    for o in options {
-        if o.id == hint || o.label == hint_up { return .Some(o.clone()) }
+    for i in 0u64..options.len() {
+        if options[i].id == hint || options[i].label == hint_up { return .Some(i) }
     }
     .None
 }
 
-priv fn build_rejected_summary(options: [DecisionOptionRecord], chosen_id: str) -> (str, str) {
-    let titles: Vec<str> = []
-    let summaries: Vec<str> = []
+priv fn append_str_bytes(mut buf: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() { buf.push_byte(s.byte(i)) }
+}
+
+priv fn build_rejected_summary(options: [LightOption], chosen_id: str) -> (str, str) {
+    let titles = std.bytes.Bytes.with_capacity(128u64)
+    let summaries = std.bytes.Bytes.with_capacity(256u64)
+    let first = true
     for o in options {
         if o.id == chosen_id { continue }
-        titles.push(o.title.clone())
-        summaries.push("${o.title}: ${o.summary}")
+        if !first {
+            append_str_bytes(mut titles, ", ")
+            append_str_bytes(mut summaries, " | ")
+        }
+        first = false
+        append_str_bytes(mut titles, o.title)
+        append_str_bytes(mut summaries, o.title)
+        append_str_bytes(mut summaries, ": ")
+        append_str_bytes(mut summaries, o.summary)
     }
-    (std.text.join(titles, ", "), std.text.join(summaries, " | "))
+    (std.text.from_utf8_lossy(titles.view_of()), std.text.from_utf8_lossy(summaries.view_of()))
 }
 
 priv fn resolve_linked_approval(
-    mut db: bsqlite.Database, dec: DecisionRecord, chosen_opt: Option<DecisionOptionRecord>,
+    mut db: bsqlite.Database, dec: DecisionRecord, chosen_idx: Option<u64>, options: [LightOption],
     approval_token: str, decided_by: str, now: i64,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { DecisionError } {
-    let is_approve = match chosen_opt {
-        .Some(o) => o.label == "A" || ascii_lower(o.title).starts_with("approve")
+    let locked = is_money_locked_decision(dec.format, dec.bucket, dec.approval_id)
+    if !locked { return "" }
+    let is_approve = match chosen_idx {
+        .Some(i) => options[i].label == "A" || ascii_lower(options[i].title).starts_with("approve")
         .None => true
     }
     let apr_dec = if is_approve { "approved" } else { "rejected" }
     if dec.approval_id.trim().is_empty() {
-        if is_money_locked_decision(dec.format, dec.bucket, dec.approval_id) && is_approve && approval_token.trim().len() < 8u64 {
-            fail dec_err("four_stops_approval_failed", "approving a Four-Stops APPROVAL decision requires approval_token (min 8 chars)", "Provide a valid approval_token (min 8 chars) or choose Reject")
+        if is_approve && (!is_strong_approval_token(approval_token) || !verify_approval_secret_env(approval_token)) {
+            fail dec_err("four_stops_approval_failed", "approving a Four-Stops APPROVAL decision requires a strong approval_token (min 8 chars, >= 4 distinct chars)", "Provide a valid approval_token or choose Reject")
         }
-        return if is_money_locked_decision(dec.format, dec.bucket, dec.approval_id) { apr_dec } else { "" }
+        return apr_dec
     }
-    let res = try {
+    try {
         let r = decide_approval(mut db, dec.approval_id, apr_dec, approval_token, decided_by, now)?
         r.status
     } catch {
         Gen3Error { message } => fail dec_err("four_stops_approval_failed", message, "Provide a valid approval_token (min 8 chars) to approve Four-Stops items, or choose Reject")
         e => fail dec_err("db_error", bsqlite.error_text(e), "Retry approval resolution")
     }
-    res
+}
+
+priv fn trunc_str(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    s[0u64..max_len].clone()
 }
 
 priv fn insert_taste_rule_for_decision(
-    mut db: bsqlite.Database, dec: DecisionRecord, chosen_opt: Option<DecisionOptionRecord>,
-    options: [DecisionOptionRecord], resolved_id: str, clean_why: str, agreed: i64, now: i64,
+    mut db: bsqlite.Database, dec: DecisionRecord, chosen_idx: Option<u64>,
+    options: [LightOption], resolved_id: str, clean_why: str, agreed: i64, now: i64,
 ) -> TasteRuleRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
-    let chosen_title = match chosen_opt { .Some(o) => o.title.clone(), .None => resolved_id.clone() }
-    let chosen_sum = match chosen_opt { .Some(o) => "${o.title}: ${o.summary}", .None => resolved_id.clone() }
+    let chosen_title = match chosen_idx { .Some(i) => options[i].title.clone(), .None => resolved_id.clone() }
+    let chosen_sum = match chosen_idx { .Some(i) => "${options[i].title}: ${options[i].summary}", .None => resolved_id.clone() }
     let (rej_titles, rej_sum) = build_rejected_summary(options, resolved_id)
     let rule_text = if !clean_why.is_empty() {
         "Prefer '${chosen_title}' over [${rej_titles}] because: ${clean_why}"
@@ -648,8 +605,8 @@ priv fn insert_taste_rule_for_decision(
     let rule = TasteRuleRecord {
         id: make_id("tst"), project_id: dec.project_id.clone(), app_id: dec.app_id.clone(),
         bucket: dec.bucket.clone(), template_id: dec.template_id.clone(),
-        rule_text: sanitize_text(rule_text, 600u64), chosen_summary: sanitize_text(chosen_sum, 600u64),
-        rejected_summary: sanitize_text(rej_sum, 600u64), confidence: if agreed == 1i64 { 0.85 } else { 0.7 }, created_at: now,
+        rule_text: trunc_str(rule_text, 600u64), chosen_summary: trunc_str(chosen_sum, 600u64),
+        rejected_summary: trunc_str(rej_sum, 600u64), confidence: if agreed == 1i64 { 0.85 } else { 0.7 }, created_at: now,
     }
     let trp: Vec<bsqlite.OwnedVal> = [
         sql_text(rule.id.clone()), sql_text(rule.project_id.clone()), sql_text(rule.app_id.clone()),
@@ -666,15 +623,15 @@ priv fn insert_taste_rule_for_decision(
 }
 
 priv fn spawn_decision_board_task(
-    mut db: bsqlite.Database, dec: DecisionRecord, chosen_opt: Option<DecisionOptionRecord>,
+    mut db: bsqlite.Database, dec: DecisionRecord, chosen_idx: Option<u64>, options: [LightOption],
     clean_why: str, now: i64,
 ) -> BoardTask needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
-    let task_title = match chosen_opt {
-        .Some(o) => if !o.spawned_task_title.is_empty() { o.spawned_task_title.clone() } else { "[${dec.bucket}] ${dec.title} -> ${o.title}" }
+    let task_title = match chosen_idx {
+        .Some(i) => if !options[i].spawned_task_title.is_empty() { options[i].spawned_task_title.clone() } else { "[${dec.bucket}] ${dec.title} -> ${options[i].title}" }
         .None => "[${dec.bucket}] ${dec.title}"
     }
-    let task_tags = match chosen_opt {
-        .Some(o) => if !o.spawned_task_tags.is_empty() { o.spawned_task_tags.clone() } else { "decision,${ascii_lower(dec.bucket)}" }
+    let task_tags = match chosen_idx {
+        .Some(i) => if !options[i].spawned_task_tags.is_empty() { options[i].spawned_task_tags.clone() } else { "decision,${ascii_lower(dec.bucket)}" }
         .None => "decision,${ascii_lower(dec.bucket)}"
     }
     let prio = if dec.bucket == "APPROVALS" { 95i64 } else if dec.expected_impact >= 0.8 { 85i64 } else { 70i64 }
@@ -688,21 +645,21 @@ priv fn decide_decision_inner(
     approval_token: str, decided_by: str, spawn_task: bool, auto_decide: bool, now: i64,
 ) -> DecideResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { DecisionError } {
     let dec = fetch_decision(mut db, decision_id)?
+    let options = fetch_light_options(mut db, dec.id)?
     if dec.status != "open" {
         fail dec_err("already_decided", "decision ${dec.id} is already ${dec.status}", "Only open decisions can be decided")
     }
     if auto_decide && is_money_locked_decision(dec.format, dec.bucket, dec.approval_id) {
         fail dec_err("four_stops_human_required", "Four-Stops / APPROVALS decisions can never be auto-decided", "Have a human founder explicitly decide with a valid approval_token")
     }
-    let options = list_decision_options(mut db, dec.id)?
-    let chosen_opt = find_chosen_option(options.view_of(), chosen_option_id)
-    if !options.is_empty() && chosen_opt is .None {
+    let chosen_idx = find_chosen_option(options.view_of(), chosen_option_id)
+    if !options.is_empty() && chosen_idx is .None {
         fail dec_err("invalid_option", "chosen_option_id '${chosen_option_id}' does not match any option for ${dec.id}", "Pass one of the decision's option ids or labels (A/B/C)")
     }
-    let resolved_id = match chosen_opt { .Some(o) => o.id.clone(), .None => sanitize_text(chosen_option_id, 96u64) }
+    let resolved_id = match chosen_idx { .Some(i) => options[i].id.clone(), .None => sanitize_text(chosen_option_id, 96u64) }
     let clean_why = sanitize_text(founder_why, 1000u64)
     let clean_by = sanitize_text(if decided_by.trim().is_empty() { "founder" } else { decided_by.clone() }, 96u64)
-    let apr_status = resolve_linked_approval(mut db, dec.clone(), chosen_opt.clone(), approval_token, clean_by, now)?
+    let apr_status = resolve_linked_approval(mut db, dec, chosen_idx, options.view_of(), approval_token, clean_by, now)?
     let agreed: i64 = if !dec.shadow_predicted_option_id.is_empty() && dec.shadow_predicted_option_id == resolved_id { 1i64 } else { 0i64 }
     let final_status = if auto_decide { "auto_decided" } else { "decided" }
     let up: Vec<bsqlite.OwnedVal> = [
@@ -717,10 +674,10 @@ priv fn decide_decision_inner(
     if changed != 1i64 {
         fail dec_err("already_decided", "decision ${dec.id} was decided concurrently", "Refresh the feed before deciding")
     }
-    let rule = insert_taste_rule_for_decision(mut db, dec.clone(), chosen_opt.clone(), options.view_of(), resolved_id.clone(), clean_why.clone(), agreed, now)?
+    let rule = insert_taste_rule_for_decision(mut db, dec, chosen_idx, options.view_of(), resolved_id.clone(), clean_why.clone(), agreed, now)?
     let spawned: Vec<BoardTask> = []
     if spawn_task && apr_status != "rejected" {
-        spawned.push(spawn_decision_board_task(mut db, dec.clone(), chosen_opt, clean_why.clone(), now)?)
+        spawned.push(spawn_decision_board_task(mut db, dec, chosen_idx, options.view_of(), clean_why.clone(), now)?)
     }
     let updated = dec
     updated.status = final_status
