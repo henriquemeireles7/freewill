@@ -591,6 +591,7 @@ pub fn route_http_cached_with_crm(
     req: HttpRequest,
     now: i64,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if req.path == MCP_REMOTE_PATH { return route_mcp_remote(mut db, mut crm_db, mut cache.mcp, req, now) }
     if route_http_core_pre(mut db, mut cache, req, now) is .Some(res) { return res }
     if route_crm_api(mut db, mut crm_db, req, now) is .Some(res) { return res }
     route_http_core_post(mut db, req, now)

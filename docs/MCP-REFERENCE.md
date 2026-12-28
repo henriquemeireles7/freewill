@@ -32,7 +32,72 @@ printf '%s\n' \
 
 Every CRM tool requires `project_id`, which must match `^[a-z0-9][a-z0-9._-]{0,63}$`.
 
-MCP runs over stdio only. Remote MCP over HTTP with scoped bearer tokens is in progress (cl-11b2).
+## Remote Transport (`POST /mcp`)
+
+`freewill serve` also serves MCP over Streamable HTTP for hosted assistants that cannot spawn a stdio process. Everything goes through one endpoint, `POST /mcp`. It uses the same dispatcher as `freewill mcp`, so a permitted tool call gets byte-identical JSON-RPC output on both transports.
+
+| Rule | Behaviour |
+|---|---|
+| Method | `POST` with `Content-Type: application/json`. Any other method gets `405` with `Allow: POST`. A different content type gets `415`. |
+| Body | One JSON-RPC 2.0 request per POST. A batch (`[...]`) gets `400` with error `-32600`. Replies are `application/json`; there is no SSE stream. |
+| Notifications | A request without an `id` gets `202 Accepted` with an empty body. |
+| `initialize` | Echoes `protocolVersion` if it is `2025-06-18`, `2025-03-26` or `2024-11-05`. Otherwise the reply uses `2025-06-18`. |
+| `MCP-Protocol-Version` | Optional. If sent, it must be one of the versions above, or the request gets `400`. |
+| Sessions | None. The endpoint is stateless and issues no `Mcp-Session-Id`. |
+| Auth | `Authorization: Bearer fwm_…` is always required, loopback included. A missing token gets `401` with `WWW-Authenticate: Bearer realm="freewill-mcp"`. An invalid, expired or revoked token gets `401` with `error="invalid_token"` added to that header. |
+| Origin | If an `Origin` header is sent, it must be `http://localhost`, `http://127.0.0.1` or `http://[::1]` (any port), or appear in `FREEWILL_MCP_ALLOWED_ORIGINS` (comma-separated, exact match). Any other origin gets `403`. |
+| Host | The usual Host allow-list still applies. Behind a tunnel or proxy, add its hostname to `FREEWILL_ALLOWED_HOSTS`. |
+| Rate limit | Each token gets a fixed 60-second window of `FREEWILL_MCP_RATE_PER_MIN` requests (default 120). Requests over the limit get `429` with `Retry-After`. |
+| Body size | Same 8 MiB limit as every other route. |
+
+`/mcp` does not accept `FREEWILL_API_TOKEN`, and `/api/*` does not accept MCP tokens. `/api/*` behaves exactly as before.
+
+### Tokens
+
+```sh
+freewill mcp-token create --label claude --scopes crm:read,crm:write --projects eddy,scaly [--ttl-days 90]
+freewill mcp-token list
+freewill mcp-token revoke mct_<id>
+```
+
+- `create` prints the token (`fwm_` + 64 hex characters) exactly once.
+- Only its SHA-256 digest is stored, in `fw_mcp_tokens` in the ops database. Lookups compare digests in constant time.
+- `list` shows id, label, scopes, projects, status (`active`, `expired` or `revoked`) and timestamps. It never shows the token or its digest.
+- `last_used_s` is `0` until the token's first use. After that it is refreshed at most once every 60 seconds.
+- The TTL defaults to 90 days and must be between 1 and 3650 days.
+
+### Scopes
+
+A tool can be called remotely only if it is listed below and the token holds that scope. Every other tool is denied, and `tools/list` returns only the tools the token can call.
+
+| Scope | Tools |
+|---|---|
+| `crm:read` | `freewill.crm_lookup_contact`, `freewill.crm_eval_segment`, `freewill.crm_gdpr_export`, `freewill.crm_top_feedback` |
+| `crm:write` | `freewill.crm_upsert_contact`, `freewill.crm_record_consent`, `freewill.crm_ingest_message`, `freewill.crm_record_revenue`, `freewill.crm_gdpr_forget`, `freewill.crm_queue_campaign`, `freewill.crm_queue_content` |
+| `ops:read` | `workflow_list`, `board_task_list`, `board_locks_list`, `otel_rollups`, `otel_errors`, `axiom_list`, `approvals_list`, `health_incidents_list`, `freewill.decisions_feed` |
+| `ops:write` | `board_task_create`, `experiment_create`, `axiom_create`, `gen3_report_finding`, `freewill.ask_decision` |
+
+- Scopes are independent: `crm:write` does not include `crm:read`.
+- Money-gated tools keep their Four-Stops approval lock. Gated sends become `pending_approval` and wait for a human.
+- `approval_decide`, `freewill.decide` and any `*_decide` or `approve` tool can never be called remotely, whatever the token's scopes. Calls to them get `-32003` with `Forbidden: approval decisions are human-only`.
+
+### Project scoping
+
+Every remote `tools/call` must pass a string `project_id` that is in the token's `--projects` list. There is no fallback to a default project. If `app`, `app_id` or `default_project_id` is present, it must also be in the list.
+
+A denied call gets JSON-RPC error `-32003` with a fixed message and no project data.
+
+### Audit
+
+Each remote `tools/call` writes one row to `fw_mcp_audit` with `token_id`, `tool`, `ok`, `code`, `ms` and `ts_s`. Arguments and results are never stored, and an unknown tool name is recorded as `unlisted`.
+
+### Example
+
+```sh
+curl -s http://127.0.0.1:8787/mcp \
+  -H "Authorization: Bearer $FREEWILL_MCP_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"freewill.crm_top_feedback","arguments":{"project_id":"eddy"}}}'
+```
 
 ## 1. CRM
 
@@ -190,4 +255,3 @@ These tools are not registered on `main`, so do not call them. Their names come 
 |---|---|
 | `freewill.crm_deal*` (sales pipeline) | in progress (cl-d2d3) |
 | `freewill.crm_ticket*` (support tickets) | in progress (cl-5d61) |
-| MCP over HTTP with scoped bearer tokens | in progress (cl-11b2) |

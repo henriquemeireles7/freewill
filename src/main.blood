@@ -162,6 +162,8 @@ priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys
                 run_core_bench(mut db)
             } else if dispatch_loops_health(mut db, cmd, clean_rest.view_of()) is .Some(res) {
                 res
+            } else if dispatch_mcp_token(mut db, cmd, clean_rest.view_of()) is .Some(res) {
+                res
             } else if dispatch_board(mut db, cmd, clean_rest.view_of()) is .Some(res) {
                 res
             } else if dispatch_otel_exp_gen3(mut db, cmd, clean_rest.view_of()) is .Some(res) {

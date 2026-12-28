@@ -31,6 +31,7 @@ pub struct HttpRequest {
     pub webhook_sig: str = ""
     pub webhook_ts: str = ""
     pub project_header: str = ""
+    pub mcp_protocol: str = ""
     pub keep_alive: bool = false
     pub body: str = ""
 }
@@ -42,6 +43,7 @@ pub struct HttpResponse {
     pub body: str = ""
     pub cache: str = "no-cache"
     pub cors_origin: str = ""
+    pub extra_headers: str = ""
 }
 
 pub struct HttpServerConfig {
@@ -55,6 +57,7 @@ pub struct ServerCache {
     pub pulse_json: str = ""
     pub pulse_at_ms: i64 = 0i64
     pub last_tick_ms: i64 = 0i64
+    pub mcp: McpRemoteState = McpRemoteState {}
 }
 
 priv struct HeadScan {
@@ -100,7 +103,7 @@ priv fn encode_wire_headers(res: HttpResponse, keep_alive: bool) -> str {
         "Access-Control-Allow-Origin: ${res.cors_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Idempotency-Key\r\nVary: Origin\r\n"
     }
     let conn = if keep_alive { "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=256" } else { "Connection: close" }
-    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}${cors}Cache-Control: ${cache}\r\n${conn}\r\n\r\n"
+    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}${cors}${res.extra_headers}Cache-Control: ${cache}\r\n${conn}\r\n\r\n"
 }
 
 pub fn http_wire_headers(res: HttpResponse) -> str {
@@ -148,17 +151,20 @@ pub fn query_i64(query: str, key: str, fallback: i64) -> i64 {
 // HTTP/1.1 Header & Request Parsing (delegated to bloodkit.http)
 // ---------------------------------------------------------------------------
 
-priv fn extract_custom_headers(headers: [bloodkit.http.HttpHeader]) -> (str, str, str, str) {
+priv fn extract_custom_headers(headers: [bloodkit.http.HttpHeader]) -> (str, str, str, str, str) {
     let idem = ""
     let wh_sig = ""
     let wh_ts = ""
     let proj = ""
+    let mcp_ver = ""
     for h in headers {
         let nb: [u8] = h.name
         if nb.is_empty() { continue }
         let c0 = nb[0u64]
         if c0 == 'i' && nb.len == 15u64 && h.name == "idempotency-key" {
             idem = h.value.clone()
+        } else if c0 == 'm' && nb.len == 20u64 && h.name == "mcp-protocol-version" {
+            mcp_ver = h.value.trim()
         } else if c0 == 'x' {
             if nb.len == 17u64 && h.name == "x-idempotency-key" && idem.is_empty() { idem = h.value.clone() }
             else if nb.len == 20u64 && h.name == "x-freewill-signature" { wh_sig = h.value.clone() }
@@ -167,19 +173,19 @@ priv fn extract_custom_headers(headers: [bloodkit.http.HttpHeader]) -> (str, str
             else if nb.len == 18u64 && h.name == "x-freewill-project" { proj = h.value.clone() }
         }
     }
-    (idem, wh_sig, wh_ts, proj)
+    (idem, wh_sig, wh_ts, proj, mcp_ver)
 }
 
 priv fn from_bloodkit_request(bk: bloodkit.http.HttpRequest) -> Option<HttpRequest> {
     if !bloodkit.http.is_safe_request_path(bk.path) { return .None }
-    let (idem, wh_sig, wh_ts, proj) = extract_custom_headers(bk.headers.view_of())
+    let (idem, wh_sig, wh_ts, proj, mcp_ver) = extract_custom_headers(bk.headers.view_of())
     let ctype = if bk.content_type.is_empty() { "" } else { ascii_lower(bk.content_type) }
     .Some(HttpRequest {
         method: bk.method.clone(), path: bk.path.clone(), query: bk.query.clone(),
         auth_header: bk.auth_header.clone(), host_header: bk.host.clone(), origin_header: bk.origin.clone(),
         referer_header: bk.referer.clone(), fetch_site: bk.fetch_site.clone(), idempotency_key: idem,
         content_type: ctype, webhook_sig: wh_sig, webhook_ts: wh_ts,
-        project_header: proj, keep_alive: bk.keep_alive, body: bk.body.clone(),
+        project_header: proj, mcp_protocol: mcp_ver, keep_alive: bk.keep_alive, body: bk.body.clone(),
     })
 }
 
@@ -335,6 +341,13 @@ pub fn api_request_trusted(req: HttpRequest, cfg: HttpServerConfig) -> bool {
 }
 
 pub fn check_http_guard(req: HttpRequest, cfg: HttpServerConfig) -> Option<HttpResponse> {
+    if req.path == MCP_REMOTE_PATH {
+        // /mcp authenticates with its own scoped bearer tokens inside route_mcp_remote.
+        if !api_host_allowed(req.host_header, cfg.port, cfg.bind_host, cfg.extra_hosts) {
+            return .Some(http_error(403u16, "Forbidden: untrusted Host header"))
+        }
+        return .None
+    }
     let is_api = req.path.starts_with("/api/") || req.path.starts_with("/v1/") || req.path.starts_with("/webhooks/") || req.method != "GET"
     if is_api {
         if !api_request_trusted(req, cfg) { return .Some(http_error(403u16, "Forbidden: untrusted Host, Origin, Referer, or missing Bearer token")) }
@@ -648,7 +661,7 @@ priv fn serve_poll_loop(
 pub fn serve_http_loop_with_crm(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, listener: std.os.Fd, cfg: HttpServerConfig,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
-    let cache = ServerCache { last_tick_ms: now_ms() }
+    let cache = ServerCache { last_tick_ms: now_ms(), mcp: mcp_remote_state_from_env() }
     let polled = provide { std.sys.Poll.Live } { serve_poll_loop(mut db, mut crm_db, mut cache, cfg, listener) }
     let running = !polled
     while running {

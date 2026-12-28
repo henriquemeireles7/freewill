@@ -1,0 +1,425 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Remote MCP (POST /mcp) Attack Tests (SEC-17 .. SEC-32)
+// ---------------------------------------------------------------------------
+
+priv fn mcp_http_req(token: str, body: str) -> HttpRequest {
+    HttpRequest {
+        method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+        auth_header: if token.is_empty() { "" } else { "Bearer ${token}" },
+        content_type: "application/json", body: body.clone(),
+    }
+}
+
+priv fn mcp_rpc_req(id: i64, method: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(id)},\"method\":\"${method}\"}"
+}
+
+priv fn mcp_listed_tools(resp: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let tools = try { std.json.Cursor.new(resp).field("result")?.field("tools")? } catch { std.json.Bad { .. } => return out }
+    for i in 0u64..128u64 {
+        let name = try { tools.index(i)?.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+        if name.is_empty() { break }
+        out.push(name)
+    }
+    out
+}
+
+priv fn is_forbidden_rpc(res: HttpResponse) -> bool {
+    res.status == 200u16 && res.body.contains("\"error\"") && res.body.contains("-32003") && !res.body.contains("\"result\"")
+}
+
+test "sec-17: /mcp without a bearer token is 401 with WWW-Authenticate, loopback included" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req("", mcp_rpc_req(1i64, "tools/list")), now)
+        assert res.status == 401u16
+        assert http_wire_headers(res).contains("WWW-Authenticate: Bearer realm=\"freewill-mcp\"\r\n")
+        assert !res.body.contains("tools")
+
+        let api_cfg = HttpServerConfig { api_token: "api-${sha256_hex("fixture")}" }
+        assert check_http_guard(mcp_http_req("", "{}"), api_cfg) is .None
+        let foreign = mcp_http_req("", "{}")
+        foreign.host_header = "evil.example"
+        assert check_http_guard(foreign, api_cfg) is .Some(_)
+    }
+}
+
+test "sec-18: wrong or malformed bearer tokens are 401 invalid_token" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let (_info, real) = create_mcp_token(mut db, "real", "crm:read", "eddy", 30i64, now / 1000i64)?
+        let forged = "${MCP_TOKEN_PREFIX}${sha256_hex("forged")}"
+        let truncated = real[0u64..(real.len() - 1u64)].clone()
+        for bad in [forged, truncated, "${real}x", real.replace(MCP_TOKEN_PREFIX, "fwx_")] {
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(bad, mcp_rpc_req(1i64, "tools/list")), now)
+            assert res.status == 401u16
+            assert res.extra_headers.contains("error=\"invalid_token\"")
+        }
+        let ok = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(real, mcp_rpc_req(2i64, "ping")), now)
+        assert ok.status == 200u16
+    }
+}
+
+test "sec-19: a revoked token is rejected with 401" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let (info, tok) = create_mcp_token(mut db, "rev", "crm:read", "eddy", 30i64, now / 1000i64)?
+        let before = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, mcp_rpc_req(1i64, "ping")), now)
+        assert before.status == 200u16
+        revoke_mcp_token(mut db, info.id, now / 1000i64)?
+        let after = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, mcp_rpc_req(2i64, "ping")), now)
+        assert after.status == 401u16
+        assert after.extra_headers.contains("invalid_token")
+    }
+}
+
+test "sec-20: an expired token is rejected with 401" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let (info, tok) = create_mcp_token(mut db, "exp", "crm:read", "eddy", 1i64, now / 1000i64)?
+        let later = (info.expires_s + 1i64) * 1000i64
+        let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, mcp_rpc_req(1i64, "ping")), later)
+        assert res.status == 401u16
+        let listed = list_mcp_tokens(mut db, info.expires_s)?
+        assert listed[0u64].status == "expired"
+    }
+}
+
+test "sec-21: a crm:read token cannot call a crm:write tool" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let (_info, tok) = create_mcp_token(mut db, "ro", "crm:read", "eddy", 30i64, now / 1000i64)?
+        let body = mcp_call_req(7i64, "freewill.crm_upsert_contact", "{\"project_id\":\"eddy\",\"full_name\":\"Fake Writer\",\"email\":\"writer@example.com\"}")
+        let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, body), now)
+        assert is_forbidden_rpc(res)
+        let found = resolve_contact_by_identity(mut crm_db, "eddy", "email", "writer@example.com")?
+        assert found is .None
+    }
+}
+
+test "sec-22: approval_decide is never callable remotely, even with every scope" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        assert mcp_tool_never_remote("approval_decide")
+        assert mcp_tool_never_remote("freewill.decide")
+        assert !mcp_tool_permitted("approval_decide", 15u64)
+        assert mcp_tool_denial("approval_decide", 15u64) == MCP_DENY_HUMAN_ONLY
+        let (_info, tok) = create_mcp_token(mut db, "all", "crm:read,crm:write,ops:read,ops:write", "eddy", 30i64, now / 1000i64)?
+        for name in ["approval_decide", "freewill.decide", "freewill.self_approve"] {
+            let body = mcp_call_req(3i64, name, "{\"project_id\":\"eddy\",\"id\":\"apr_x\",\"decision\":\"approve\"}")
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, body), now)
+            assert is_forbidden_rpc(res)
+            assert res.body.contains(MCP_DENY_HUMAN_ONLY)
+        }
+    }
+}
+
+test "sec-23: a cross-project project_id is denied without leaking data" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let other = upsert_contact(mut crm_db, CrmContactInput { project_id: "scaly", full_name: "Fake Neighbour", email: "neighbour@example.com" }, crm_now_s())?
+        let (_info, tok) = create_mcp_token(mut db, "eddy-only", "crm:read", "eddy", 30i64, now / 1000i64)?
+        let body = mcp_call_req(4i64, "freewill.crm_lookup_contact", "{\"project_id\":\"scaly\",\"contact_id\":\"${other.id}\"}")
+        let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, body), now)
+        assert is_forbidden_rpc(res)
+        assert !res.body.contains("Neighbour")
+        assert !res.body.contains("neighbour@example.com")
+        assert !res.body.contains(other.id)
+    }
+}
+
+test "sec-24: a missing project_id never falls back to a project outside the allow-list" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let dflt = upsert_contact(mut crm_db, CrmContactInput { project_id: "freewill", full_name: "Fake Default", email: "default@example.com" }, crm_now_s())?
+        let (_info, tok) = create_mcp_token(mut db, "eddy-only", "crm:read,ops:read", "eddy", 30i64, now / 1000i64)?
+        let calls: Vec<str> = [
+            mcp_call_req(5i64, "freewill.crm_lookup_contact", "{\"contact_id\":\"${dflt.id}\"}"),
+            mcp_call_req(6i64, "freewill.crm_lookup_contact", "{\"project_id\":\"\",\"contact_id\":\"${dflt.id}\"}"),
+            mcp_call_req(7i64, "freewill.crm_lookup_contact", "{\"project_id\":7,\"contact_id\":\"${dflt.id}\"}"),
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"freewill.crm_lookup_contact\"}}",
+            mcp_call_req(9i64, "freewill.decisions_feed", "{\"project_id\":\"eddy\",\"app\":\"freewill\"}"),
+        ]
+        for body in calls {
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, body), now)
+            assert is_forbidden_rpc(res)
+            assert !res.body.contains("Fake Default")
+        }
+    }
+}
+
+test "sec-25: a foreign Origin is rejected; loopback and allow-listed origins pass" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache { mcp: McpRemoteState { allowed_origins: "https://claude.ai, https://chatgpt.com" } }
+        let now = now_ms()
+        let (_info, tok) = create_mcp_token(mut db, "o", "crm:read", "eddy", 30i64, now / 1000i64)?
+        for origin in ["https://evil.example", "null", "http://127.0.0.1.evil.example", "https://claude.ai.evil.example"] {
+            let req = mcp_http_req(tok, mcp_rpc_req(1i64, "ping"))
+            req.origin_header = origin.clone()
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, req, now)
+            assert res.status == 403u16
+        }
+        for origin in ["http://localhost:6274", "https://claude.ai", "HTTPS://ChatGPT.com"] {
+            let req = mcp_http_req(tok, mcp_rpc_req(2i64, "ping"))
+            req.origin_header = origin.clone()
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, req, now)
+            assert res.status == 200u16
+        }
+    }
+}
+
+test "sec-26: per-token fixed-window rate limit returns 429 with Retry-After" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache { mcp: McpRemoteState { rate_per_min: 3u64 } }
+        let now = now_ms()
+        let (_a, tok_a) = create_mcp_token(mut db, "a", "crm:read", "eddy", 30i64, now / 1000i64)?
+        let (_b, tok_b) = create_mcp_token(mut db, "b", "crm:read", "eddy", 30i64, now / 1000i64)?
+        for i in 0i64..3i64 {
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(i, "ping")), now)
+            assert res.status == 200u16
+        }
+        let limited = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(9i64, "ping")), now + 1_000i64)
+        assert limited.status == 429u16
+        assert limited.extra_headers.contains("Retry-After: 59\r\n")
+        let other = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_b, mcp_rpc_req(10i64, "ping")), now + 1_000i64)
+        assert other.status == 200u16
+        let next_window = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(11i64, "ping")), now + 60_000i64)
+        assert next_window.status == 200u16
+    }
+}
+
+test "sec-27: tools/list shows only the tools the token may call" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let (_r, tok_read) = create_mcp_token(mut db, "r", "crm:read", "eddy", 30i64, now / 1000i64)?
+        let read_res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_read, mcp_rpc_req(1i64, "tools/list")), now)
+        let read_tools = mcp_listed_tools(read_res.body)
+        assert read_tools.len() == 4u64
+        for name in read_tools { assert mcp_tool_scope(name) == MCP_SCOPE_CRM_READ }
+
+        let (_all, tok_all) = create_mcp_token(mut db, "all", "crm:read,crm:write,ops:read,ops:write", "eddy", 30i64, now / 1000i64)?
+        let all_res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_all, mcp_rpc_req(2i64, "tools/list")), now)
+        let all_tools = mcp_listed_tools(all_res.body)
+        assert !all_tools.contains("approval_decide")
+        assert !all_tools.contains("freewill.decide")
+        assert !all_tools.contains("workflow_kill_switch")
+        let catalog = build_freewill_mcp_server()
+        let mapped: u64 = 0u64
+        for t in catalog.tools {
+            if mcp_tool_scope(t.name) != 0u64 {
+                mapped += 1u64
+                assert all_tools.contains(t.name)
+            }
+        }
+        assert all_tools.len() == mapped
+        assert mapped == 25u64
+    }
+}
+
+test "sec-28: mcp-token list never returns the token or its digest; only the digest is stored" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now_s = now_ms() / 1000i64
+        let (info, tok) = create_mcp_token(mut db, "listed", "crm:read", "eddy,scaly", 30i64, now_s)?
+        let digest = sha256_hex(tok)
+        let out = mcp_token_list_json(move list_mcp_tokens(mut db, now_s)?)
+        assert out.contains(info.id)
+        assert !out.contains(tok)
+        assert !out.contains(digest)
+        assert !out.contains("digest")
+        let cli_out = dispatch_mcp_token(mut db, "mcp-token", ["list"]) ?? ""
+        assert cli_out.contains(info.id) && !cli_out.contains(tok) && !cli_out.contains(digest)
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(tok.clone())]
+        let rs = db.query_params("SELECT COUNT(*) FROM fw_mcp_tokens WHERE digest = ?1 OR label = ?1 OR scopes_csv = ?1 OR projects_csv = ?1 OR id = ?1", p.view_of())?
+        assert row_i64(rs.rows[0u64], 0u64) == 0i64
+    }
+}
+
+test "sec-29: mcp-token CLI validates scopes, projects and ttl and prints the token once" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let created = dispatch_mcp_token(mut db, "mcp-token", ["create", "--label", "Claude", "--scopes", "crm:read,crm:write", "--projects=eddy,scaly", "--ttl-days", "7"]) ?? ""
+        assert json_get_bool(created, "ok", false)
+        assert json_get_str(created, "token", "").starts_with(MCP_TOKEN_PREFIX)
+        assert json_get_str(created, "scopes", "") == "crm:read,crm:write"
+        let bad_inputs: Vec<Vec<str>> = [
+            ["create", "--scopes", "crm:admin", "--projects", "eddy"],
+            ["create", "--scopes", "crm:read", "--projects", "Eddy Corp"],
+            ["create", "--scopes", "", "--projects", "eddy"],
+            ["create", "--scopes", "crm:read"],
+            ["create", "--scopes", "crm:read", "--projects", "eddy", "--ttl-days", "0"],
+            ["create", "--scopes", "crm:read", "--projects", "eddy", "--ttl-days", "3651"],
+        ]
+        for args in bad_inputs {
+            let out = dispatch_mcp_token(mut db, "mcp-token", args.view_of()) ?? ""
+            assert !json_get_bool(out, "ok", true)
+            assert !out.contains(MCP_TOKEN_PREFIX)
+        }
+        let id = json_get_str(created, "id", "")
+        let revoked = dispatch_mcp_token(mut db, "mcp-token", ["revoke", id]) ?? ""
+        assert json_get_bool(revoked, "ok", false)
+        let missing = dispatch_mcp_token(mut db, "mcp-token", ["revoke", "mct_missing"]) ?? ""
+        assert !json_get_bool(missing, "ok", true)
+    }
+}
+
+test "sec-30: /mcp transport rules: POST only, 202 notifications, version negotiation, no batches" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let (_info, tok) = create_mcp_token(mut db, "t", "crm:read", "eddy", 30i64, now / 1000i64)?
+        let get_req = mcp_http_req(tok, "")
+        get_req.method = "GET"
+        let got = route_http_cached_with_crm(mut db, mut crm_db, mut cache, get_req, now)
+        assert got.status == 405u16 && got.extra_headers.contains("Allow: POST")
+
+        let note = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), now)
+        assert note.status == 202u16 && note.body.is_empty()
+
+        let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}"
+        let init = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, init_body), now)
+        assert init.status == 200u16 && init.body.contains("\"protocolVersion\":\"2025-03-26\"")
+        let future = init_body.replace("2025-03-26", "2099-01-01")
+        let init2 = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, future), now)
+        assert init2.body.contains("\"protocolVersion\":\"2025-06-18\"")
+
+        let vreq = mcp_http_req(tok, mcp_rpc_req(2i64, "ping"))
+        vreq.mcp_protocol = "1999-01-01"
+        assert route_http_cached_with_crm(mut db, mut crm_db, mut cache, vreq, now).status == 400u16
+        let batch = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, "[${mcp_rpc_req(3i64, "ping")}]"), now)
+        assert batch.status == 400u16 && batch.body.contains("-32600")
+        let text_req = mcp_http_req(tok, mcp_rpc_req(4i64, "ping"))
+        text_req.content_type = "text/plain"
+        assert route_http_cached_with_crm(mut db, mut crm_db, mut cache, text_req, now).status == 415u16
+        let garbage = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, "{not json"), now)
+        assert garbage.status == 400u16
+    }
+}
+
+test "sec-31: an allowed CRM read matches stdio byte-for-byte and the audit row holds no arguments or PII" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let mine = upsert_contact(mut crm_db, CrmContactInput { project_id: "eddy", full_name: "Fake Customer", email: "customer@example.com" }, crm_now_s())?
+        let (info, tok) = create_mcp_token(mut db, "t", "crm:read", "eddy", 30i64, now / 1000i64)?
+        let body = mcp_call_req(12i64, "freewill.crm_lookup_contact", "{\"project_id\":\"eddy\",\"contact_id\":\"${mine.id}\"}")
+        let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, body), now)
+        assert res.status == 200u16
+        let (ok, text) = mcp_extract_result(res.body)
+        assert ok && text.contains("Fake Customer")
+        let stdio = handle_mcp_line_with_crm(mut db, mut crm_db, build_freewill_mcp_server(), body) ?? ""
+        assert stdio == res.body
+
+        let rs = db.query("SELECT token_id, tool, ok, code, ms, ts_s FROM fw_mcp_audit")?
+        assert rs.rows.len() == 1u64
+        assert row_str(rs.rows[0u64], 0u64) == info.id
+        assert row_str(rs.rows[0u64], 1u64) == "freewill.crm_lookup_contact"
+        assert row_i64(rs.rows[0u64], 2u64) == 1i64
+        let dump = db.query("SELECT group_concat(token_id || tool || ok || code || ms || ts_s, '|') FROM fw_mcp_audit")?
+        let joined = row_str(dump.rows[0u64], 0u64)
+        assert !joined.contains("Fake") && !joined.contains("customer@") && !joined.contains(mine.id)
+    }
+}
+
+test "sec-32: every tools/call is guarded and audited, even with a blank or missing tool name" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let (_info, tok) = create_mcp_token(mut db, "all", "crm:read,crm:write,ops:read,ops:write", "eddy", 30i64, now / 1000i64)?
+        let calls: Vec<str> = [
+            mcp_call_req(1i64, "", "{\"project_id\":\"eddy\"}"),
+            mcp_call_req(2i64, "   ", "{\"project_id\":\"eddy\"}"),
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{}}",
+        ]
+        for body in calls {
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, body), now)
+            assert is_forbidden_rpc(res)
+        }
+        let rs = db.query("SELECT count(*) FROM fw_mcp_audit WHERE tool = 'unlisted' AND ok = 0")?
+        assert row_i64(rs.rows[0u64], 0u64) == 3i64
+    }
+}
+
+test "sec-33: a v5 ops store upgrades to v6 with the token and audit tables, idempotently" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DROP TABLE fw_mcp_tokens; DROP TABLE fw_mcp_audit; PRAGMA user_version = 5")?
+        init_schema(mut db)?
+        init_schema(mut db)?
+        let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_mcp_tokens','fw_mcp_audit','idx_fw_mcp_tokens_digest')")?
+        assert row_i64(rs.rows[0u64], 0u64) == 3i64
+        let uv = db.query("PRAGMA user_version")?
+        assert row_i64(uv.rows[0u64], 0u64) == 6i64
+    }
+}

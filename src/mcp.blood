@@ -98,7 +98,7 @@ priv fn noop_mcp_handler(_name: str, _args: str) -> bloodkit.mcp.McpResponse {
     bloodkit.mcp.mcp_tool_err("handled out-of-band")
 }
 
-priv fn mcp_args_cursor(args_json: str) -> Option<std.json.Cursor> {
+pub fn mcp_args_cursor(args_json: str) -> Option<std.json.Cursor> {
     if args_json.trim().is_empty() { .None } else { .Some(std.json.Cursor.new(args_json)) }
 }
 
@@ -127,6 +127,19 @@ priv fn mcp_decode_line(server: bloodkit.mcp.McpServer, line: str) -> McpLineAct
     .CallTool { id_raw: req.id_raw, tool_name: req.tool_name, args_json: req.args_json }
 }
 
+/// Runs one tools/call through the shared dispatcher and returns the JSON-RPC reply and the tool's ok flag.
+pub fn mcp_tool_call_reply(
+    mut db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    id_raw: str,
+    tool_name: str,
+    args_json: str,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    let res = dispatch_mcp_tool_resp_with_crm(mut db, mut crm_db, tool_name, mcp_args_cursor(args_json))
+    let ok = res.ok && !res.is_error
+    (bloodkit.mcp.encode_jsonrpc_result(id_raw, encode_mcp_tool_result(res)), ok)
+}
+
 pub fn handle_mcp_line_with_crm(
     mut db: bsqlite.Database,
     mut crm_db: bsqlite.Database,
@@ -137,8 +150,8 @@ pub fn handle_mcp_line_with_crm(
         .Ignore => .None
         .Reply(s) => .Some(s)
         .CallTool { id_raw, tool_name, args_json } => {
-            let res = dispatch_mcp_tool_resp_with_crm(mut db, mut crm_db, tool_name, mcp_args_cursor(args_json))
-            .Some(bloodkit.mcp.encode_jsonrpc_result(id_raw, encode_mcp_tool_result(res)))
+            let (reply, _ok) = mcp_tool_call_reply(mut db, mut crm_db, id_raw, tool_name, args_json)
+            .Some(reply)
         }
     }
 }

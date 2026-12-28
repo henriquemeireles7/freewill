@@ -67,6 +67,32 @@ printf '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n' \
   | FREEWILL_DB=/tmp/freewill-demo.db ./build/freewill mcp
 ```
 
+### Connect a Hosted Assistant over HTTP
+
+Hosted assistants such as Claude.ai and ChatGPT connectors cannot launch a local process. Connect them to `POST /mcp` with a scoped token instead:
+
+```sh
+# Prints the token once; only its SHA-256 digest is stored.
+FREEWILL_DB=/tmp/freewill-demo.db ./build/freewill mcp-token create \
+  --label claude --scopes crm:read --projects eddy --ttl-days 30
+
+# Behind a tunnel or proxy, allow its hostname and the assistant's origin.
+FREEWILL_DB=/tmp/freewill-demo.db FREEWILL_ALLOWED_HOSTS=crm.example.com \
+FREEWILL_MCP_ALLOWED_ORIGINS=https://claude.ai \
+  ./build/freewill serve --host 127.0.0.1 --port 8787
+
+curl -s http://127.0.0.1:8787/mcp -H "Authorization: Bearer $FREEWILL_MCP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+Point the connector at `https://<your-host>/mcp` and enter the token as its bearer token.
+- `tools/list` shows only the tools the token's scopes allow.
+- Every call must pass one of the token's projects as `project_id`.
+- To revoke a token, run `freewill mcp-token revoke <id>`.
+
+The connector must accept a static bearer token, because OAuth sign-in is not supported yet. For scopes, limits and status codes, see [MCP-REFERENCE.md](MCP-REFERENCE.md#remote-transport-post-mcp).
+
 ## 4. Ingest OTel Spans & Errors (JSONL)
 
 Send newline-delimited JSON spans, metrics, or errors to `/v1/otel/jsonl`:

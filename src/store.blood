@@ -35,13 +35,44 @@ priv fn upgrade_read_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fail
         CREATE INDEX IF NOT EXISTS idx_fw_gen3_proj_recent ON fw_gen3_findings(project_id,created_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_fw_metrics_proj_recent ON fw_otel_metrics(project_id,ts_ms DESC);
     """)?
-    let _ = db.exec("PRAGMA user_version = 5")?
+    upgrade_mcp_remote(mut db)?
+}
+
+priv fn upgrade_mcp_remote(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS fw_mcp_tokens (
+            id TEXT PRIMARY KEY,
+            label TEXT NOT NULL DEFAULT '',
+            digest TEXT NOT NULL,
+            scopes_csv TEXT NOT NULL DEFAULT '',
+            projects_csv TEXT NOT NULL DEFAULT '',
+            created_s INTEGER NOT NULL DEFAULT 0,
+            expires_s INTEGER NOT NULL DEFAULT 0,
+            revoked_s INTEGER NOT NULL DEFAULT 0,
+            last_used_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_fw_mcp_tokens_digest ON fw_mcp_tokens(digest);
+        CREATE TABLE IF NOT EXISTS fw_mcp_audit (
+            id INTEGER PRIMARY KEY,
+            token_id TEXT NOT NULL,
+            tool TEXT NOT NULL,
+            ok INTEGER NOT NULL DEFAULT 0,
+            code INTEGER NOT NULL DEFAULT 0,
+            ms INTEGER NOT NULL DEFAULT 0,
+            ts_s INTEGER NOT NULL DEFAULT 0
+        );
+        PRAGMA user_version = 6;
+    """)?
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let uv = db.query("PRAGMA user_version")?
     let ver = if !uv.rows.is_empty() { row_i64(uv.rows[0u64], 0u64) } else { 0i64 }
-    if ver >= 5i64 {
+    if ver >= 6i64 {
+        return
+    }
+    if ver == 5i64 {
+        upgrade_mcp_remote(mut db)?
         return
     }
     if ver == 3i64 || ver == 4i64 {

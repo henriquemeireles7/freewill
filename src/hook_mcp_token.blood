@@ -1,0 +1,54 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// CLI Hook: freewill mcp-token create | list | revoke
+// ---------------------------------------------------------------------------
+
+priv fn flag_value(args: [str], name: str) -> Option<str> {
+    let eq_prefix = "${name}="
+    for i in 0u64..args.len() {
+        let a = args[i].trim()
+        if a == name { return if i + 1u64 < args.len() { .Some(args[i + 1u64].trim()) } else { .Some("") } }
+        if a.starts_with(eq_prefix) { return .Some(a[eq_prefix.len()..a.len()].trim()) }
+    }
+    .None
+}
+
+priv fn run_mcp_token_create(mut db: bsqlite.Database, args: [str], now_s: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ttl_raw = flag_value(args, "--ttl-days") ?? ""
+    let ttl = if ttl_raw.is_empty() {
+        MCP_TOKEN_DEFAULT_TTL_DAYS
+    } else {
+        try { std.num.parse_i64(ttl_raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => return cli_err_json("ttl-days must be an integer") }
+    }
+    try {
+        let (info, token) = create_mcp_token(
+            mut db, flag_value(args, "--label") ?? "", flag_value(args, "--scopes") ?? "",
+            flag_value(args, "--projects") ?? "", ttl, now_s,
+        )?
+        mcp_token_created_json(info, token)
+    } catch {
+        McpTokenError { message } => cli_err_json(message)
+    }
+}
+
+pub fn dispatch_mcp_token(mut db: bsqlite.Database, cmd: str, args: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if cmd != "mcp-token" { return .None }
+    let now_s = now_ms() / 1000i64
+    let sub = cli_arg_str(args, 0u64, "")
+    if sub == "create" { return .Some(run_mcp_token_create(mut db, args, now_s)) }
+    if sub == "list" {
+        return .Some(try { mcp_token_list_json(move list_mcp_tokens(mut db, now_s)?) } catch { McpTokenError { message } => cli_err_json(message) })
+    }
+    if sub == "revoke" {
+        let id = cli_arg_str(args, 1u64, "").trim()
+        if id.is_empty() { return .Some(cli_err_json("usage: freewill mcp-token revoke <id>")) }
+        return .Some(try {
+            revoke_mcp_token(mut db, id, now_s)?
+            std.json.encode(OkPayload { ok: true, id: id, message: "revoked" })
+        } catch {
+            McpTokenError { message } => cli_err_json(message)
+        })
+    }
+    .Some(cli_err_json("usage: freewill mcp-token create --label L --scopes crm:read[,crm:write,ops:read,ops:write] --projects p1[,p2] [--ttl-days N] | list | revoke <id>"))
+}

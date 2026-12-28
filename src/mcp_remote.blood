@@ -1,0 +1,448 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Remote MCP over HTTP (Streamable HTTP, JSON responses) with Scoped Bearer Tokens
+// ---------------------------------------------------------------------------
+
+pub const MCP_REMOTE_PATH: str = "/mcp"
+pub const MCP_TOKEN_PREFIX: str = "fwm_"
+const MCP_TOKEN_SECRET_BYTES: u64 = 32u64
+pub const MCP_TOKEN_DEFAULT_TTL_DAYS: i64 = 90i64
+const MCP_TOKEN_MAX_TTL_DAYS: i64 = 3650i64
+const MCP_RATE_WINDOW_MS: i64 = 60_000i64
+const MCP_RATE_DEFAULT_PER_MIN: u64 = 120u64
+const MCP_LAST_USED_STALE_S: i64 = 60i64
+const MCP_LATEST_PROTOCOL: str = "2025-06-18"
+const MCP_PROTOCOLS: str = "2025-06-18,2025-03-26,2024-11-05"
+pub const MCP_FORBIDDEN_CODE: i64 = -32003i64
+pub const MCP_DENY_HUMAN_ONLY: str = "Forbidden: approval decisions are human-only"
+const MCP_DENY_TOOL: str = "Forbidden: tool not permitted for this token"
+
+pub const MCP_SCOPE_CRM_READ: u64 = 1u64
+pub const MCP_SCOPE_CRM_WRITE: u64 = 2u64
+pub const MCP_SCOPE_OPS_READ: u64 = 4u64
+pub const MCP_SCOPE_OPS_WRITE: u64 = 8u64
+
+const MCP_TOOLS_CRM_READ: str = "freewill.crm_lookup_contact,freewill.crm_eval_segment,freewill.crm_gdpr_export,freewill.crm_top_feedback"
+const MCP_TOOLS_CRM_WRITE: str = "freewill.crm_upsert_contact,freewill.crm_record_consent,freewill.crm_ingest_message,freewill.crm_record_revenue,freewill.crm_gdpr_forget,freewill.crm_queue_campaign,freewill.crm_queue_content"
+const MCP_TOOLS_OPS_READ: str = "workflow_list,board_task_list,board_locks_list,otel_rollups,otel_errors,axiom_list,approvals_list,health_incidents_list,freewill.decisions_feed"
+const MCP_TOOLS_OPS_WRITE: str = "board_task_create,experiment_create,axiom_create,gen3_report_finding,freewill.ask_decision"
+
+@derive(Eq, Show)
+pub struct McpTokenError {
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpTokenInfo {
+    pub id: str
+    pub label: str
+    pub scopes: str
+    pub projects: str
+    pub status: str
+    pub created_s: i64
+    pub expires_s: i64
+    pub revoked_s: i64
+    pub last_used_s: i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct McpTokenCreated {
+    pub ok: bool = true
+    pub id: str
+    pub token: str
+    pub label: str
+    pub scopes: str
+    pub projects: str
+    pub expires_s: i64
+    pub note: str = "Store this token now; it is never shown again."
+}
+
+@derive(std.Json, Eq, Show)
+priv struct McpTokenList {
+    pub ok: bool = true
+    pub tokens: Vec<McpTokenInfo>
+}
+
+pub struct McpAuth {
+    pub token_id: str
+    pub scope_mask: u64
+    pub projects_csv: str
+}
+
+pub enum McpAuthResult { Missing, Invalid, Unavailable, Granted(McpAuth) }
+
+priv struct McpRateWindow {
+    start_ms: i64
+    count: u64
+}
+
+pub struct McpRemoteState {
+    pub allowed_origins: str = ""
+    pub rate_per_min: u64 = MCP_RATE_DEFAULT_PER_MIN
+    priv windows: Map<str, McpRateWindow> = Map.new()
+    priv servers: Map<u64, bloodkit.mcp.McpServer> = Map.new()
+}
+
+pub fn mcp_remote_state_from_env() -> McpRemoteState needs { std.sys.Env } {
+    let rate_raw = (std.sys.Env.var("FREEWILL_MCP_RATE_PER_MIN") ?? "").trim()
+    let rate = try { std.num.parse_u64(rate_raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => MCP_RATE_DEFAULT_PER_MIN }
+    McpRemoteState {
+        allowed_origins: (std.sys.Env.var("FREEWILL_MCP_ALLOWED_ORIGINS") ?? "").trim(),
+        rate_per_min: if rate == 0u64 { MCP_RATE_DEFAULT_PER_MIN } else { rate },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scopes, Tool Policy & Project Allow-List
+// ---------------------------------------------------------------------------
+
+priv fn csv_contains_exact(csv: str, item: str) -> bool {
+    if item.is_empty() { return false }
+    for part in csv.split(",") {
+        if part == item { return true }
+    }
+    false
+}
+
+priv fn mcp_scope_bit(scope: str) -> u64 {
+    if scope == "crm:read" { return MCP_SCOPE_CRM_READ }
+    if scope == "crm:write" { return MCP_SCOPE_CRM_WRITE }
+    if scope == "ops:read" { return MCP_SCOPE_OPS_READ }
+    if scope == "ops:write" { return MCP_SCOPE_OPS_WRITE }
+    0u64
+}
+
+/// Parses a scope CSV into a bitmask; any unknown scope or an empty list yields `.None`.
+pub fn mcp_scope_mask(scopes_csv: str) -> Option<u64> {
+    let mask: u64 = 0u64
+    for part in scopes_csv.split(",") {
+        let bit = mcp_scope_bit(part.trim())
+        if bit == 0u64 { return .None }
+        mask = mask | bit
+    }
+    if mask == 0u64 { .None } else { .Some(mask) }
+}
+
+pub fn mcp_scopes_csv(mask: u64) -> str {
+    let out: Vec<str> = []
+    if (mask & MCP_SCOPE_CRM_READ) != 0u64 { out.push("crm:read") }
+    if (mask & MCP_SCOPE_CRM_WRITE) != 0u64 { out.push("crm:write") }
+    if (mask & MCP_SCOPE_OPS_READ) != 0u64 { out.push("ops:read") }
+    if (mask & MCP_SCOPE_OPS_WRITE) != 0u64 { out.push("ops:write") }
+    std.text.join(out, ",")
+}
+
+/// Approval decisions are human-only: never reachable remotely, whatever the token's scopes.
+pub fn mcp_tool_never_remote(tool: str) -> bool {
+    tool == "freewill.decide" || tool.ends_with("_decide") || tool.contains("approve")
+}
+
+/// Required scope bit for a tool, or 0 when the tool is not exposed remotely.
+pub fn mcp_tool_scope(tool: str) -> u64 {
+    if csv_contains_exact(MCP_TOOLS_CRM_READ, tool) { return MCP_SCOPE_CRM_READ }
+    if csv_contains_exact(MCP_TOOLS_CRM_WRITE, tool) { return MCP_SCOPE_CRM_WRITE }
+    if csv_contains_exact(MCP_TOOLS_OPS_READ, tool) { return MCP_SCOPE_OPS_READ }
+    if csv_contains_exact(MCP_TOOLS_OPS_WRITE, tool) { return MCP_SCOPE_OPS_WRITE }
+    0u64
+}
+
+/// Empty when the token may call the tool, else the fixed JSON-RPC denial message.
+pub fn mcp_tool_denial(tool: str, mask: u64) -> str {
+    if mcp_tool_never_remote(tool) { return MCP_DENY_HUMAN_ONLY }
+    let need = mcp_tool_scope(tool)
+    if need == 0u64 || (mask & need) == 0u64 { return MCP_DENY_TOOL }
+    ""
+}
+
+pub fn mcp_tool_permitted(tool: str, mask: u64) -> bool {
+    mcp_tool_denial(tool, mask).is_empty()
+}
+
+/// Every remote tool call must name an allowed `project_id`; aliases that select a project must match too.
+pub fn mcp_project_permitted(projects_csv: str, args_json: str) -> bool {
+    let args = mcp_args_cursor(args_json)
+    if !csv_contains_exact(projects_csv, d_str(args, "project_id", "")) { return false }
+    for key in ["app", "app_id", "default_project_id"] {
+        let v = d_str(args, key, "")
+        if !v.is_empty() && !csv_contains_exact(projects_csv, v) { return false }
+    }
+    true
+}
+
+pub fn mcp_origin_allowed(origin: str, allowed_csv: str) -> bool {
+    let o = ascii_lower(origin.trim())
+    if o.is_empty() || is_local_decisions_origin(o) { return true }
+    for part in allowed_csv.split(",") {
+        let a = ascii_lower(part.trim())
+        if !a.is_empty() && a == o { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Token Store (SHA-256 digests only; plaintext is returned once at creation)
+// ---------------------------------------------------------------------------
+
+priv fn mcp_token_err(msg: str) -> McpTokenError { McpTokenError { message: msg.clone() } }
+
+priv fn normalize_mcp_projects(projects_csv: str) -> Option<str> {
+    let out: Vec<str> = []
+    for part in projects_csv.split(",") {
+        let p = part.trim()
+        if !is_valid_project_id(p) { return .None }
+        if !out.contains(p) { out.push(p) }
+    }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, ",")) }
+}
+
+priv fn mcp_token_status(revoked_s: i64, expires_s: i64, now_s: i64) -> str {
+    if revoked_s != 0i64 { return "revoked" }
+    if now_s >= expires_s { return "expired" }
+    "active"
+}
+
+pub fn create_mcp_token(
+    mut db: bsqlite.Database, label: str, scopes_csv: str, projects_csv: str, ttl_days: i64, now_s: i64,
+) -> (McpTokenInfo, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { McpTokenError } {
+    let .Some(mask) = mcp_scope_mask(scopes_csv) else { fail mcp_token_err("scopes must be a CSV of crm:read, crm:write, ops:read, ops:write") }
+    let .Some(projects) = normalize_mcp_projects(projects_csv) else { fail mcp_token_err("projects must be a CSV of valid project ids") }
+    if ttl_days < 1i64 || ttl_days > MCP_TOKEN_MAX_TTL_DAYS { fail mcp_token_err("ttl-days must be between 1 and ${MCP_TOKEN_MAX_TTL_DAYS}") }
+    let secret = try { std.sys.Random.bytes(MCP_TOKEN_SECRET_BYTES)? } catch { std.os.Errno { .. } => fail mcp_token_err("secure random source unavailable") }
+    let token = "${MCP_TOKEN_PREFIX}${bytes_to_hex(secret.view_of())}"
+    let info = McpTokenInfo {
+        id: make_id("mct"), label: sanitize_text(label, 80u64), scopes: mcp_scopes_csv(mask), projects: projects,
+        status: "active", created_s: now_s, expires_s: now_s + ttl_days * 86_400i64, revoked_s: 0i64, last_used_s: 0i64,
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(info.id), sql_text(info.label), sql_text(sha256_hex(token)), sql_text(info.scopes),
+        sql_text(info.projects), sql_int(info.created_s), sql_int(info.expires_s),
+    ]
+    let sql = "INSERT INTO fw_mcp_tokens (id, label, digest, scopes_csv, projects_csv, created_s, expires_s) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+    try { let _ = db.exec_params(sql, params.view_of())? } catch { e => fail mcp_token_err("token store write failed: ${bsqlite.error_text(e)}") }
+    (info, token)
+}
+
+pub fn list_mcp_tokens(mut db: bsqlite.Database, now_s: i64) -> Vec<McpTokenInfo> needs { std.sys.Fs } fails { McpTokenError } {
+    let sql = "SELECT id, label, scopes_csv, projects_csv, created_s, expires_s, revoked_s, last_used_s FROM fw_mcp_tokens ORDER BY created_s DESC, id ASC"
+    let rs = try { db.query(sql)? } catch { e => fail mcp_token_err("token store read failed: ${bsqlite.error_text(e)}") }
+    let out: Vec<McpTokenInfo> = []
+    for row in rs.rows {
+        let expires_s = row_i64(row, 5u64)
+        let revoked_s = row_i64(row, 6u64)
+        out.push(McpTokenInfo {
+            id: row_str(row, 0u64), label: row_str(row, 1u64), scopes: row_str(row, 2u64), projects: row_str(row, 3u64),
+            status: mcp_token_status(revoked_s, expires_s, now_s), created_s: row_i64(row, 4u64), expires_s: expires_s,
+            revoked_s: revoked_s, last_used_s: row_i64(row, 7u64),
+        })
+    }
+    out
+}
+
+pub fn revoke_mcp_token(mut db: bsqlite.Database, id: str, now_s: i64) needs { std.sys.Fs } fails { McpTokenError } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(id.trim())]
+    let rs = try { db.query_params("SELECT revoked_s FROM fw_mcp_tokens WHERE id = ?1", p.view_of())? } catch { e => fail mcp_token_err("token store read failed: ${bsqlite.error_text(e)}") }
+    if rs.rows.is_empty() { fail mcp_token_err("token not found") }
+    if row_i64(rs.rows[0u64], 0u64) != 0i64 { return }
+    let up: Vec<bsqlite.OwnedVal> = [sql_int(now_s), sql_text(id.trim())]
+    try { let _ = db.exec_params("UPDATE fw_mcp_tokens SET revoked_s = ?1 WHERE id = ?2 AND revoked_s = 0", up.view_of())? } catch { e => fail mcp_token_err("token store write failed: ${bsqlite.error_text(e)}") }
+}
+
+priv fn is_mcp_token_shape(tok: str) -> bool {
+    if tok.len() != MCP_TOKEN_PREFIX.len() + MCP_TOKEN_SECRET_BYTES * 2u64 || !tok.starts_with(MCP_TOKEN_PREFIX) { return false }
+    for i in MCP_TOKEN_PREFIX.len()..tok.len() {
+        let b = tok.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn bearer_of(auth_header: str) -> str {
+    let t = auth_header.trim()
+    if t.len() < 7u64 || ascii_lower(t[0u64..7u64].clone()) != "bearer " { return "" }
+    t[7u64..t.len()].trim()
+}
+
+pub fn mcp_authenticate(mut db: bsqlite.Database, auth_header: str, now_s: i64) -> McpAuthResult needs { std.sys.Fs } {
+    let tok = bearer_of(auth_header)
+    if tok.is_empty() { return .Missing }
+    if !is_mcp_token_shape(tok) { return .Invalid }
+    let digest = sha256_hex(tok)
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(digest)]
+    let sql = "SELECT id, digest, scopes_csv, projects_csv, expires_s, revoked_s, last_used_s FROM fw_mcp_tokens WHERE digest = ?1"
+    let rs = try { db.query_params(sql, p.view_of())? } catch { _ => return .Unavailable }
+    if rs.rows.is_empty() { return .Invalid }
+    let row = rs.rows[0u64]
+    if !ct_eq(row_str(row, 1u64), digest) { return .Invalid }
+    if row_i64(row, 5u64) != 0i64 || now_s >= row_i64(row, 4u64) { return .Invalid }
+    let id = row_str(row, 0u64)
+    if now_s - row_i64(row, 6u64) >= MCP_LAST_USED_STALE_S {
+        let up: Vec<bsqlite.OwnedVal> = [sql_int(now_s), sql_text(id)]
+        let _ = try db.exec_params("UPDATE fw_mcp_tokens SET last_used_s = ?1 WHERE id = ?2", up.view_of())
+    }
+    .Granted(McpAuth { token_id: id, scope_mask: mcp_scope_mask(row_str(row, 2u64)) ?? 0u64, projects_csv: row_str(row, 3u64) })
+}
+
+// ---------------------------------------------------------------------------
+// Rate Limit, Audit & Per-Scope tools/list Servers
+// ---------------------------------------------------------------------------
+
+/// Fixed 60s window per token; returns 0 when allowed, else the Retry-After seconds.
+priv fn mcp_rate_check(mut st: McpRemoteState, token_id: str, now: i64) -> i64 {
+    let (start, count) = match st.windows.get_view(token_id) {
+        .Some(w) => (w.start_ms, w.count)
+        .None => (now, 0u64)
+    }
+    let fresh = now - start >= MCP_RATE_WINDOW_MS || now < start
+    let win_start = if fresh { now } else { start }
+    let used = if fresh { 0u64 } else { count }
+    if used >= st.rate_per_min {
+        return std.num.max(1i64, (win_start + MCP_RATE_WINDOW_MS - now + 999i64) / 1000i64)
+    }
+    st.windows.insert(token_id.clone(), McpRateWindow { start_ms: win_start, count: used + 1u64 })
+    0i64
+}
+
+priv fn mcp_audit(mut db: bsqlite.Database, token_id: str, tool: str, ok: bool, code: i64, ms: i64, ts_s: i64) needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(token_id), sql_text(tool), sql_int(if ok { 1i64 } else { 0i64 }), sql_int(code), sql_int(ms), sql_int(ts_s)]
+    let _ = try db.exec_params("INSERT INTO fw_mcp_audit (token_id, tool, ok, code, ms, ts_s) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", p.view_of())
+}
+
+priv fn mcp_audit_label(tool: str) -> str {
+    if mcp_tool_scope(tool) != 0u64 || tool == "approval_decide" || tool == "freewill.decide" { tool.clone() } else { "unlisted" }
+}
+
+priv fn ensure_mcp_server(mut st: McpRemoteState, mask: u64) {
+    if st.servers.contains(mask) { return }
+    let full = build_freewill_mcp_server()
+    let tools: Vec<bloodkit.mcp.McpTool> = []
+    for t in full.tools {
+        if mcp_tool_permitted(t.name, mask) { tools.push(t.clone()) }
+    }
+    st.servers.insert(mask, bloodkit.mcp.new_mcp_server(full.info.clone(), tools))
+}
+
+// ---------------------------------------------------------------------------
+// POST /mcp Route
+// ---------------------------------------------------------------------------
+
+priv fn mcp_reply(status: u16, body: str) -> HttpResponse {
+    http_json(status, bloodkit.http.status_reason(status), body)
+}
+
+priv fn mcp_with_header(status: u16, msg: str, header: str) -> HttpResponse {
+    let res = http_error(status, msg)
+    res.extra_headers = header.clone()
+    res
+}
+
+priv fn mcp_unauthorized(presented: bool) -> HttpResponse {
+    if presented {
+        return mcp_with_header(401u16, "invalid, expired or revoked MCP token", "WWW-Authenticate: Bearer realm=\"freewill-mcp\", error=\"invalid_token\"\r\n")
+    }
+    mcp_with_header(401u16, "MCP bearer token required", "WWW-Authenticate: Bearer realm=\"freewill-mcp\"\r\n")
+}
+
+priv fn mcp_initialize_result(body: str) -> str {
+    let requested = try { std.json.Cursor.new(body).field("params")?.str_or("protocolVersion", "")? } catch { std.json.Bad { .. } => "" }
+    let w = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_str("protocolVersion", if csv_contains_exact(MCP_PROTOCOLS, requested) { requested } else { MCP_LATEST_PROTOCOL })
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "freewill")
+    w.field_str("version", "0.1.0")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_remote_tool_call(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, auth: McpAuth, rpc: bloodkit.mcp.McpRequest, now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    let started = now_ms()
+    let label = mcp_audit_label(rpc.tool_name)
+    let tool_denial = mcp_tool_denial(rpc.tool_name, auth.scope_mask)
+    let denial = if !tool_denial.is_empty() {
+        tool_denial
+    } else if !mcp_project_permitted(auth.projects_csv, rpc.args_json) {
+        "Forbidden: project not permitted for this token"
+    } else {
+        ""
+    }
+    if !denial.is_empty() {
+        mcp_audit(mut db, auth.token_id, label, false, MCP_FORBIDDEN_CODE, now_ms() - started, now / 1000i64)
+        return mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_error(rpc.id_raw, MCP_FORBIDDEN_CODE, denial))
+    }
+    let (reply, ok) = mcp_tool_call_reply(mut db, mut crm_db, rpc.id_raw, rpc.tool_name, rpc.args_json)
+    mcp_audit(mut db, auth.token_id, label, ok, 0i64, now_ms() - started, now / 1000i64)
+    mcp_reply(200u16, reply)
+}
+
+priv fn mcp_remote_rpc(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut st: McpRemoteState, auth: McpAuth, body: str, now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    if body.trim().starts_with("[") {
+        return mcp_reply(400u16, bloodkit.mcp.encode_jsonrpc_error("null", -32600i64, "Invalid Request: batch requests are not supported"))
+    }
+    let rpc = match bloodkit.mcp.parse_rpc_line(body) {
+        .Ok(r) => r
+        .Err(e) => return mcp_reply(400u16, bloodkit.mcp.encode_jsonrpc_error("null", e.error_code, e.error_message))
+    }
+    if rpc.method.starts_with("notifications/") || !rpc.has_id {
+        return HttpResponse { status: 202u16, status_text: "Accepted", body: "" }
+    }
+    if rpc.method == "initialize" {
+        return mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_result(rpc.id_raw, mcp_initialize_result(body)))
+    }
+    if rpc.method == "tools/call" {
+        return mcp_remote_tool_call(mut db, mut crm_db, auth, rpc, now)
+    }
+    ensure_mcp_server(mut st, auth.scope_mask)
+    let .Some(server) = st.servers.get_view(auth.scope_mask) else { return http_error(500u16, "MCP server unavailable") }
+    match handle_mcp_line_with_crm(mut db, mut crm_db, server, body) {
+        .Some(reply) => mcp_reply(200u16, reply)
+        .None => HttpResponse { status: 202u16, status_text: "Accepted", body: "" }
+    }
+}
+
+pub fn route_mcp_remote(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut st: McpRemoteState, req: HttpRequest, now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    if req.method != "POST" { return mcp_with_header(405u16, "Use POST for MCP JSON-RPC", "Allow: POST\r\n") }
+    if !mcp_origin_allowed(req.origin_header, st.allowed_origins) { return http_error(403u16, "Forbidden: untrusted Origin") }
+    let auth = match mcp_authenticate(mut db, req.auth_header, now / 1000i64) {
+        .Granted(a) => a
+        .Missing => return mcp_unauthorized(false)
+        .Invalid => return mcp_unauthorized(true)
+        .Unavailable => return http_error(503u16, "token store unavailable")
+    }
+    let retry_s = mcp_rate_check(mut st, auth.token_id, now)
+    if retry_s > 0i64 { return mcp_with_header(429u16, "MCP rate limit exceeded", "Retry-After: ${retry_s}\r\n") }
+    if !req.content_type.starts_with("application/json") { return http_error(415u16, "Content-Type must be application/json") }
+    if !req.mcp_protocol.is_empty() && !csv_contains_exact(MCP_PROTOCOLS, req.mcp_protocol) {
+        return http_error(400u16, "Unsupported MCP-Protocol-Version")
+    }
+    mcp_remote_rpc(mut db, mut crm_db, mut st, auth, req.body, now)
+}
+
+// ---------------------------------------------------------------------------
+// CLI Payloads
+// ---------------------------------------------------------------------------
+
+pub fn mcp_token_created_json(info: McpTokenInfo, token: str) -> str {
+    std.json.encode(McpTokenCreated {
+        id: info.id.clone(), token: token.clone(), label: info.label.clone(), scopes: info.scopes.clone(),
+        projects: info.projects.clone(), expires_s: info.expires_s,
+    })
+}
+
+pub fn mcp_token_list_json(move tokens: Vec<McpTokenInfo>) -> str {
+    std.json.encode(McpTokenList { tokens: move tokens })
+}
