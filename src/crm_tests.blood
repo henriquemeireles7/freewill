@@ -381,3 +381,68 @@ test "crm forget splits vote cleanup on contact indexes and legacy crm.db gains 
         assert row_i64(ix.rows[0u64], 0u64) == 2i64
     }
 }
+
+test "crm export_contact json parity and forget_contact multi-feedback bystander preservation" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_009_000i64
+
+        let target = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", full_name: "Target User", email: "target@example.com",
+        }, now_s)?
+        let other = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", full_name: "Other Voter", email: "other@example.com",
+        }, now_s)?
+        let bystander = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", full_name: "Bystander", email: "bystander@example.com",
+        }, now_s)?
+
+        let fb_t3 = create_feedback(mut crm, "eddy", target.id.clone(), "Third", "b3", now_s + 300i64)?
+        let fb_t1 = create_feedback(mut crm, "eddy", target.id.clone(), "First", "b1", now_s + 100i64)?
+        let fb_t2 = create_feedback(mut crm, "eddy", target.id.clone(), "Second", "b2", now_s + 200i64)?
+        let fb_other = create_feedback(mut crm, "eddy", other.id.clone(), "Other Idea", "ob", now_s + 150i64)?
+
+        let _ = vote_feedback(mut crm, "eddy", fb_t1.id.clone(), other.id.clone())?
+        let _ = vote_feedback(mut crm, "eddy", fb_t2.id.clone(), bystander.id.clone())?
+        let _ = vote_feedback(mut crm, "eddy", fb_other.id.clone(), target.id.clone())?
+        let _ = vote_feedback(mut crm, "eddy", fb_other.id.clone(), bystander.id.clone())?
+
+        let dp: Vec<bsqlite.OwnedVal> = [sql_text(target.id.clone()), sql_text(other.id.clone())]
+        let _ = crm.exec_params(
+            "INSERT INTO fw_deliveries (id,project_id,campaign_id,contact_id,idempotency_key,status,created_s) VALUES ('d1','eddy','cmp1',?1,'ik1','sent',100),('d2','eddy','cmp1',?2,'ik2','sent',101)",
+            dp.view_of(),
+        )?
+
+        let exp_idx = export_contact(mut crm, "eddy", target.id.clone(), now_s + 400i64)?
+        assert exp_idx.feedback.len() == 3u64
+        assert exp_idx.feedback[0u64].id == fb_t1.id && exp_idx.feedback[1u64].id == fb_t2.id && exp_idx.feedback[2u64].id == fb_t3.id
+        let _ = crm.exec("DROP INDEX idx_crm_feedback_contact")?
+        let exp_raw = export_contact(mut crm, "eddy", target.id.clone(), now_s + 400i64)?
+        init_crm_schema(mut crm)?
+        assert std.json.encode(exp_idx.contact) == std.json.encode(exp_raw.contact)
+        assert std.json.encode(exp_idx.feedback) == std.json.encode(exp_raw.feedback)
+        assert std.json.encode(exp_idx.consents) == std.json.encode(exp_raw.consents)
+        assert std.json.encode(exp_idx.messages) == std.json.encode(exp_raw.messages)
+        assert std.json.encode(exp_idx.timeline) == std.json.encode(exp_raw.timeline)
+        assert std.json.encode(exp_idx.attributions) == std.json.encode(exp_raw.attributions)
+        assert std.json.encode(exp_idx.revenue_events) == std.json.encode(exp_raw.revenue_events)
+
+        let _ = forget_contact(mut crm, "eddy", target.id.clone(), now_s + 500i64)?
+        let vp: Vec<bsqlite.OwnedVal> = [sql_text(target.id.clone()), sql_text(fb_t1.id.clone()), sql_text(fb_t2.id.clone()), sql_text(fb_t3.id.clone())]
+        let rem_target_votes = crm.query_params(
+            "SELECT COUNT(*) FROM fw_feedback_votes WHERE contact_id = ?1 OR feedback_id IN (?2, ?3, ?4)",
+            vp.view_of(),
+        )?
+        assert row_i64(rem_target_votes.rows[0u64], 0u64) == 0i64
+
+        let op: Vec<bsqlite.OwnedVal> = [sql_text(fb_other.id.clone())]
+        let rem_other_votes = crm.query_params("SELECT COUNT(*) FROM fw_feedback_votes WHERE feedback_id = ?1", op.view_of())?
+        assert row_i64(rem_other_votes.rows[0u64], 0u64) == 2i64
+
+        let rem_dlv = crm.query("SELECT id FROM fw_deliveries")?
+        assert rem_dlv.rows.len() == 1u64 && row_str(rem_dlv.rows[0u64], 0u64) == "d2"
+        let rem_fb = crm.query("SELECT id FROM fw_feedback")?
+        assert rem_fb.rows.len() == 1u64 && row_str(rem_fb.rows[0u64], 0u64) == fb_other.id
+    }
+}

@@ -52,3 +52,36 @@ test "util sha256, project_id, redaction, math, and json helpers" {
         assert id.starts_with("fw_")
     }
 }
+
+test "gen3 findings and otel metrics indexed query parity against unindexed scan" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            INSERT INTO fw_gen3_findings (id,project_id,system_id,fingerprint,title,severity,state,tier_used,created_ms,updated_ms) VALUES
+                ('f1','eddy','s1','fp1','First',2,'detected','l0',1000,1000),
+                ('f2','eddy','s1','fp2','Third',2,'detected','l0',3000,3000),
+                ('f3','eddy','s1','fp3','Second',2,'detected','l0',2000,2000),
+                ('f4','stucky','s1','fp4','Other',2,'detected','l0',9000,9000);
+            INSERT INTO fw_otel_metrics (id,project_id,service,name,value,unit,labels_json,ts_ms) VALUES
+                ('m1','eddy','api','cpu',1.0,'pct','{}',1000),
+                ('m2','eddy','api','mem',2.0,'mb','{}',3000),
+                ('m3','eddy','api','cpu',3.0,'pct','{}',2000),
+                ('m4','stucky','api','cpu',9.0,'pct','{}',9000);
+        """)?
+        let f_idx = list_gen3_findings(mut db, "eddy", 2i64)?
+        let m_idx = list_recent_metrics(mut db, "eddy", "", 2i64)?
+        let m_cpu_idx = list_recent_metrics(mut db, "eddy", "cpu", 2i64)?
+        assert f_idx.len() == 2u64 && f_idx[0u64].finding_id == "f2" && f_idx[1u64].finding_id == "f3"
+        assert m_idx.len() == 2u64 && m_idx[0u64].id == "m2" && m_idx[1u64].id == "m3"
+        assert m_cpu_idx.len() == 2u64 && m_cpu_idx[0u64].id == "m3" && m_cpu_idx[1u64].id == "m1"
+
+        let _ = db.exec("DROP INDEX idx_fw_gen3_proj_recent; DROP INDEX idx_fw_metrics_proj_recent;")?
+        let f_raw = list_gen3_findings(mut db, "eddy", 2i64)?
+        let m_raw = list_recent_metrics(mut db, "eddy", "", 2i64)?
+        let m_cpu_raw = list_recent_metrics(mut db, "eddy", "cpu", 2i64)?
+        assert std.json.encode(f_idx) == std.json.encode(f_raw)
+        assert std.json.encode(m_idx) == std.json.encode(m_raw)
+        assert std.json.encode(m_cpu_idx) == std.json.encode(m_cpu_raw)
+    }
+}

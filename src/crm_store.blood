@@ -397,11 +397,17 @@ priv fn init_crm_core_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fail
     upgrade_crm_core_indexes(mut db)?
 }
 
-// Always-run, idempotent: existing crm.db files skip the DDL above, so new indexes live here.
+// Idempotent legacy upgrade: read-only probe skips write lock when indexes already exist.
 priv fn upgrade_crm_core_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let idx = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_crm_deliveries_contact','idx_crm_feedback_contact')")?
+    if !idx.rows.is_empty() && row_i64(idx.rows[0u64], 0u64) >= 2i64 {
+        return
+    }
     let _ = db.exec("""
+        BEGIN IMMEDIATE;
         CREATE INDEX IF NOT EXISTS idx_crm_deliveries_contact ON fw_deliveries(project_id, contact_id);
         CREATE INDEX IF NOT EXISTS idx_crm_feedback_contact ON fw_feedback(project_id, contact_id, created_s ASC);
+        COMMIT;
     """)?
 }
 
