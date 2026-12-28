@@ -91,6 +91,7 @@ curl -s http://127.0.0.1:8787/mcp -H "Authorization: Bearer $FREEWILL_MCP_TOKEN"
 Point the connector at `https://<your-host>/mcp` and enter the token as its bearer token.
 - `tools/list` shows only the tools the token's scopes allow.
 - Every call must pass one of the token's projects as `project_id`.
+- The account, sales and support CRM tools are not mapped to a scope yet, so the endpoint denies them. Use stdio MCP or `/api/crm/*` for them until cl-7c2e lands.
 - To revoke a token, run `freewill mcp-token revoke <id>`.
 
 The connector must accept a static bearer token, because OAuth sign-in is not supported yet. For scopes, limits and status codes, see [MCP-REFERENCE.md](MCP-REFERENCE.md#remote-transport-post-mcp).

@@ -20,7 +20,7 @@ The section headers in `src/*.blood` use the same numbering for 1–7. The CRM m
 ```mermaid
 flowchart TB
   subgraph clients[Clients]
-    MCP[MCP agent - stdio JSON-RPC]
+    MCP[MCP agent - stdio or POST /mcp JSON-RPC]
     HTTP[HTTP / JSON clients]
     UI[Mission Control UI]
     IN[Webhooks + OTel JSONL]
@@ -42,24 +42,26 @@ flowchart TB
   ENG --> OPSDB
 ```
 
-There are three entry points: `serve` (HTTP plus the embedded UI), `mcp` (MCP over stdio) and the CLI subcommands. `serve`, `mcp` and `bench-crm` open both databases. The other CLI subcommands open `freewill.db` only. `route_crm_api` (`src/crm_api.blood`) handles `/api/crm/*` before the engine router. `route_decisions_api` (`src/decisions_api.blood`) handles `/api/decisions/*`.
+There are three entry points: `serve` (HTTP, the embedded UI and remote MCP at `POST /mcp`), `mcp` (MCP over stdio) and the CLI subcommands, including `mcp-token create|list|revoke` for remote MCP tokens. `serve`, `mcp` and `bench-crm` open both databases. The other CLI subcommands open `freewill.db` only. `route_crm_api` (`src/crm_api.blood`) handles `/api/crm/*` before the engine router, and hands the sales and support paths to `route_crm_sales` and `route_crm_support`. `route_decisions_api` (`src/decisions_api.blood`) handles `/api/decisions/*`.
 
 ## Two Databases: the PII Wall
 
 | | `crm.db` | `freewill.db` |
 |---|---|---|
-| Holds | Customer PII and records | Ops state: workflows, tasks, telemetry, experiments, findings, approvals, decisions |
+| Holds | Customer PII and records | Ops state: workflows, tasks, telemetry, experiments, findings, approvals, decisions, remote MCP tokens and audit |
 | Path | `FREEWILL_CRM_DB` or `--crm-db`. The default is `crm.db` beside `freewill.db` (`<name>.crm.db` for other file names). | `FREEWILL_DB` or `--db`. The default is `$HOME/.freewill/freewill.db`. |
 | Opened by | `open_crm_store` (`src/crm_store.blood`) | `open_store` (`src/store.blood`) |
-| Tables | 23 | 27 |
+| Tables | 30 | 29 (schema `user_version` 6) |
 
 The rules that keep `crm.db` and `freewill.db` apart:
 
 - **Customer data stays in `crm.db`.** Names, emails, phones, handles, message bodies and payment events are written only there.
-- **CRM approvals carry only IDs and counts.** A CRM action that needs approval (a campaign send or a content publish) creates its row in `freewill.db` `fw_approvals` through `create_pending_approval`. The title holds only the campaign or content ID, the recipient count and the channel, and it passes through `sanitize_text`.
+- **CRM approvals carry only IDs and counts.** A CRM action that needs approval (a campaign send, a content publish or solving a money-gated ticket) creates its row in `freewill.db` `fw_approvals` through `create_pending_approval`. The title holds only the campaign, content or ticket ID plus a count, channel or category, and it passes through `sanitize_text`.
+- **Remote MCP stores no PII.** `fw_mcp_tokens` keeps only the SHA-256 digest of each token. `fw_mcp_audit` keeps the token ID, tool name, result code and timing, never arguments or results.
 - **Ops free text is sanitized.** Free text bound for `freewill.db` passes through `sanitize_text`, which redacts API keys, bearer tokens, JWTs, PEM blocks and email addresses. This covers task titles, telemetry, findings and approvals.
 - **Every row is scoped to a project.** Rows in both databases are keyed by `project_id`, which must match `^[a-z0-9][a-z0-9._-]{0,63}$`. Over HTTP, a CRM request can name its project in the `X-Freewill-Project` header. If the header disagrees with the `project_id` in the query or body, the request gets `403`.
-- **Forgetting a contact leaves no PII behind.** `freewill.crm_gdpr_forget` erases the contact's PII across all `crm.db` tables, then writes a SHA-256 receipt to `fw_gdpr_receipts` that contains no PII.
+- **Forgetting a contact leaves no PII behind.** `freewill.crm_gdpr_forget` erases the contact's PII across all `crm.db` tables, then writes a SHA-256 receipt to `fw_gdpr_receipts` that contains no PII. Deals keep their amounts and stages, but lose the contact link, title, next step and lost reason. Tickets lose their subject, CSAT comment and external reference.
+- **Export does not cover every pillar yet.** `freewill.crm_gdpr_export` returns the contact, consents, messages, timeline, attributions, revenue events and feedback. Adding account links, owners, custom fields, deals and tickets is in progress (cl-ea1b).
 - **Pulse reads only the ops database.** `freewill_pulse` and `/api/pulse` report ops counts only. They never read `crm.db`.
 
 ## CRM Pillar Modules (`crm.db`)
@@ -67,8 +69,8 @@ The rules that keep `crm.db` and `freewill.db` apart:
 | Pillar | Source | Tables |
 |---|---|---|
 | **Client Records** | `crm_store.blood`, `crm_contacts.blood`, `crm_accounts.blood`, `crm_accounts_api.blood` | `fw_contacts`, `fw_identities`, `fw_consents`, `fw_suppressions`, `fw_timeline`, `fw_gdpr_receipts`, `fw_accounts`, `fw_contact_accounts`, `fw_record_owners`, `fw_custom_field_defs`, `fw_custom_field_values` |
-| **Sales** | `crm_growth.blood` (revenue, attribution), `crm_sales.blood` (stub) | `fw_revenue_events`, `fw_attributions` |
-| **Customer Support** | `crm_engage.blood` (inbox), `crm_support.blood` (stub), `mcp_dispatch.blood` / `server_api.blood` (`support.ingest`) | `fw_threads`, `fw_messages` |
+| **Sales** | `crm_sales.blood` (pipelines, deals, leads, forecast), `crm_sales_api.blood` (HTTP and MCP), `crm_growth.blood` (revenue, attribution) | `fw_pipelines`, `fw_pipeline_stages`, `fw_deals`, `fw_deal_stage_history`, `fw_revenue_events`, `fw_attributions` |
+| **Customer Support** | `crm_support.blood` (tickets, SLA, macros, CSAT), `crm_support_api.blood` (HTTP and MCP), `crm_engage.blood` (inbox), `mcp_dispatch.blood` / `server_api.blood` (`support.ingest`) | `fw_tickets`, `fw_sla_policies`, `fw_macros`, `fw_threads`, `fw_messages` |
 | **Marketing** | `crm_engage.blood` (segments, campaigns), `crm_growth.blood` (referrals, CAPI, content) | `fw_segments`, `fw_campaigns`, `fw_deliveries`, `fw_referrals`, `fw_capi_outbox`, `fw_content_queue` |
 | **Decision evidence** | `crm_growth.blood` (feedback) | `fw_feedback`, `fw_feedback_votes` |
 
@@ -79,7 +81,8 @@ Notes on behaviour:
 - **Campaigns.** `queue_campaign_send` resolves the recipients first. If there is more than one recipient, or the campaign is cold outbound, it opens a Four-Stops approval and sets the campaign to `pending_approval`. Delivery feedback counts bounces and complaints. When complaints reach the threshold, the campaign is paused as `paused_spam`.
 - **CAPI.** The CAPI outbox accepts the `meta` and `google` platforms. It only queues events as `queued_dry_run`; nothing is sent to an ad platform.
 - **Revenue.** Revenue events are idempotent on `(provider, external_event_id)` and update contact LTV in the same transaction.
-- **In progress.** The `crm_sales.blood` and `crm_support.blood` modules are wired into schema init, routing and MCP, but they are still empty stubs. The deal pipeline (cl-d2d3) and tickets (cl-5d61) land there.
+- **Deals.** Each project gets a default pipeline (`new` 10%, `qualified` 25%, `demo` 40%, `proposal` 60%, `negotiation` 80%, `won` 100%, `lost` 0%). A custom pipeline has 3–20 stages, with exactly one won stage, at least one lost stage and at least one open stage. Every stage change is written to `fw_deal_stage_history`. A lost deal needs a `lost_reason`, and a closed deal must be reopened before it can move. Winning a deal promotes the contact to `paid` when the lifecycle rules allow that move, never from `paid` or `advocate`. A revenue event can link to one deal of the same contact and currency. The forecast weights every open deal by its stage probability, grouped by expected close month and owner. Won commit, win rate and sales-cycle length cover deals closed inside a window, which defaults to the last 90 days.
+- **Tickets.** Statuses run `new`, `open`, `pending`, `on_hold`, `solved`, `closed`. `closed` is final, and `pending` and `on_hold` pause the resolution clock. Each priority has a default SLA (first response / resolution): `low` 24 h / 5 d, `normal` 8 h / 2 d, `high` 2 h / 1 d, `urgent` 30 min / 4 h. A thread holds at most one ticket that is not `closed`, and `external_ref` makes opening idempotent. Billing and refund tickets, and tickets whose category or subject carries a Four-Stops signal, are money-gated: solving one opens a `crm_ticket_solve` approval and leaves the ticket unsolved until a human approves. Replies and macros are recorded on the thread and never delivered. Each solved or closed ticket takes one 1–5 CSAT rating.
 
 ### CRM HTTP Routes
 
@@ -95,9 +98,9 @@ Every route lives under `/api/crm/` and takes `project_id` from the `X-Freewill-
 | Segments & campaigns | `POST /segments`, `GET`/`POST /segments/eval`, `POST /campaigns`, `POST /campaigns/queue`, `POST /campaigns/approve`, `POST /campaigns/feedback` |
 | Revenue & attribution | `POST /revenue`, `POST /attributions`, `POST /capi` |
 | GDPR/LGPD | `GET`/`POST /gdpr/export`, `POST /gdpr/forget` |
+| Sales | `GET`/`POST /pipelines`, `GET`/`POST /deals` (`GET ?id=` returns one deal with its stage history), `GET /deals/stale`, `POST /deals/stage`, `POST /deals/win`, `POST /deals/lose`, `POST /deals/reopen`, `POST /deals/update`, `GET /leads`, `POST /leads/convert`, `GET /forecast` |
+| Support | `GET`/`POST /tickets` (`GET ?id=` returns one ticket), `POST /tickets/update`, `POST /tickets/approve`, `POST /tickets/reply`, `POST /tickets/csat`, `GET /tickets/csat/summary`, `POST /tickets/feedback`, `GET`/`POST /macros`, `POST /macros/apply`, `GET`/`POST /sla/policies`, `GET`/`POST /sla/scan` |
 | Feedback, referrals, content | `POST /feedback`, `POST /feedback/vote`, `GET /feedback/top`, `POST /referrals`, `POST /referrals/redeem`, `POST /content-queue` |
-
-The sales and support stubs reserve the `/api/crm/deals` and `/api/crm/tickets` prefixes, but neither has a handler yet.
 
 ## Decision Layer (`freewill.db`)
 
@@ -136,9 +139,9 @@ CRM evidence reaches the decision layer through the agent. The agent reads `free
 
 ### Four-Stops Invariants
 
-1. Anything that touches billing, refunds, payouts, live prices, ad spend or locked gates carries `money_gated = 1` or a `four_stops_action`. That covers workflows, probes, findings, CRM sends and the MCP tools.
+1. Anything that touches billing, refunds, payouts, live prices, ad spend or locked gates carries `money_gated = 1` or a `four_stops_action`. That covers workflows, probes, findings, CRM sends, money-gated ticket solves and the MCP tools.
 2. For money-gated items, `auto_heal_allowed` is always `false`. Health rollbacks log `status = 'blocked'`, and Gen 3 records `tier_used = 'suppressed_four_stops'`.
-3. Execution resumes only after a human approval token is recorded in `fw_approvals`. Approvals over MCP also require `FREEWILL_APPROVAL_TOKEN` on the server. Each token digest can be used only once.
+3. Execution resumes only after a human approval token is recorded in `fw_approvals`. Approvals over MCP also require `FREEWILL_APPROVAL_TOKEN` on the server, and remote MCP (`POST /mcp`) refuses them outright. Each token digest can be used only once.
 4. `sanitize_text` redacts secrets and email addresses before ops data is stored.
 
 ## HTTP Security
@@ -148,7 +151,7 @@ CRM evidence reaches the decision layer through the agent. The agent reads `free
 - **With a token.** If `FREEWILL_API_TOKEN` is set, every guarded request must send `Authorization: Bearer <token>`.
 - **Extra hosts.** `FREEWILL_ALLOWED_HOSTS` adds `Host` values that the guard accepts.
 - **Webhooks.** When `FREEWILL_WEBHOOK_SECRET` is set, every `/webhooks/*` request needs a valid HMAC in `X-Freewill-Signature` and `X-Freewill-Timestamp`.
-- **MCP.** MCP runs over stdio only. Remote MCP over HTTP with scoped bearer tokens is in progress (cl-11b2).
+- **Remote MCP.** `POST /mcp` always needs an `Authorization: Bearer fwm_…` token, even on loopback, and does not accept `FREEWILL_API_TOKEN`. Each token holds scopes (`crm:read`, `crm:write`, `ops:read`, `ops:write`) and a project list, expires (90 days by default) and is rate-limited per minute. A tool outside the token's scopes, or a `project_id` outside its projects, gets `-32003`. Approval decisions (`approval_decide`, `freewill.decide`) are human-only and always refused remotely. The account, sales and support CRM tools are not mapped to a scope yet, so remote MCP denies them (cl-7c2e). Stdio MCP has no token layer, because the client launches the binary itself. See [Remote Transport](MCP-REFERENCE.md#remote-transport-post-mcp).
 
 ## Embedded Mission Control
 

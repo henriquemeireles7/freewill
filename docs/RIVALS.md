@@ -6,9 +6,26 @@
 > confirmed on a cited page is listed under [Assumptions & Unverified](#assumptions--unverified).
 > All text here is our own summary (clean room); no vendor copy, code, or assets are reproduced.
 
-**How to read the cells:** `✓` = confirmed (for freewill: in the code at `c608419`; for a rival: on the cited
-page). `—` = not built (freewill), or not confirmed on any page we read (rival). A `—` for a rival does **not**
-prove the rival lacks the feature. `WIP` = a sibling agent is building it now; it has not shipped.
+**How to read the cells:** `✓` = confirmed (for freewill: in the code at `c608419`, or at the commit named in
+the cell when later work changed it; for a rival: on the cited page). `—` = not built (freewill), or not confirmed on any page we read (rival). A `—` for a rival does **not**
+prove the rival lacks the feature. `WIP` = a sibling agent was building it at `c608419`; it had not shipped then.
+
+## Status Since This Teardown
+
+> **Updated:** 2026-12-28 at `f6bd699` (card cl-f8da). The teardown below describes `c608419`. Several freewill
+> gaps it lists have since landed on `main`. The freewill cells in the [matrix](#master-comparison-matrix) name
+> the commit that closed each gap. Rival claims were not re-checked and are unchanged.
+
+| Gap at `c608419` | Status on `main` |
+|---|---|
+| Companies/accounts, owners, typed custom fields | Landed in `89da1f5` |
+| Deals, pipelines, lead inbox, weighted forecast | Landed in `a6a2031` (cl-d2d3) |
+| Tickets, SLA timers and policies, macros, CSAT | Landed in `ea3d8f5` (cl-5d61) |
+| Remote MCP over HTTP | Partial: `f6bd699` (cl-11b2) ships `POST /mcp` with static scoped bearer tokens. OAuth is not supported. The account, sales and support tools are not in a remote scope yet (cl-7c2e). |
+| CRM screens in Mission Control | Still open (cl-5dd4) |
+| GDPR export of account links, owners, custom fields, deals and tickets | Still open (cl-ea1b) |
+
+Custom objects, outbound webhooks, email and calendar sync, and a help center are still not built.
 
 ## 1. Verified Baseline
 
@@ -30,7 +47,7 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
     (dry-run capable), GDPR/LGPD export plus atomic forget with SHA-256 receipts, feedback voting ranked by
     summed voter LTV, referrals, and a content queue gated by approval.
   - **Surfaces:** `/api/crm/*` REST routes and 11 `freewill.crm_*` MCP tools (51 MCP tools in total) over
-    **stdio only**. `src/` has no `/mcp` HTTP route.
+    **stdio only**. `src/` has no `/mcp` HTTP route. *(Since then: 73 tools, and `POST /mcp` landed in `f6bd699`.)*
   - **Decision brain:** the Decisions Engine (`src/decisions*.blood`: propose, vote, skip, ask, decide,
     lineage, commit receipts) and the For-You feed. Sequential A/B uses SHA-256 bucketing, SRM checks, and
     Beta-Binomial / O'Brien-Fleming stopping (`src/experiments.blood`). The Gen 3 escalation ladder runs
@@ -47,13 +64,14 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
   there is no native ticket object yet.
 - **Observed friction:**
   - `src/crm_accounts.blood`, `src/crm_sales.blood`, and `src/crm_support.blood` are 27-line stubs that
-    return `.None` (sibling cards are filling them now).
+    return `.None` (sibling cards are filling them now). *(Since then: all three landed; see the status table.)*
   - No custom fields or objects (only tags and a JSON blob).
   - No outbound webhooks or event subscriptions.
   - No email or calendar sync and no send transport: campaigns write `fw_deliveries` rows, and something
     else has to deliver them.
   - No help center.
-  - MCP is not reachable from hosted AI clients, because it is stdio only.
+  - MCP is not reachable from hosted AI clients, because it is stdio only. *(Since then: `POST /mcp` with
+    bearer tokens landed in `f6bd699`; OAuth is not supported.)*
   - The README still leads with "ops orchestrator" rather than "headless CRM".
 
 ## 2. Sixteen Competitors (8 Direct + 8 Indirect)
@@ -101,7 +119,8 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
 - **Verified Gaps:** `Missing` remote MCP over HTTP with OAuth (freewill is stdio only). `Partial` companies
   and deal pipelines (WIP stubs). `Missing` custom objects (HubSpot needs Enterprise for them [S6]).
   `Missing` CSAT/NPS surveys and knowledge base [S5]. `Partial` attribution: freewill has first and last
-  touch, while HubSpot offers multi-touch [S4].
+  touch, while HubSpot offers multi-touch [S4]. *Since then:* companies and pipelines landed (`89da1f5`,
+  `a6a2031`), CSAT landed (`ea3d8f5`), and remote MCP landed with bearer tokens but no OAuth (`f6bd699`).
 - **80/20 Clean-Room Adaptation:** an HTTP MCP endpoint backed by the existing dispatcher, with scoped
   tokens, search with filter groups and pagination, and batch get by ID. Agents then reach `crm.db` from
   hosted clients.
@@ -128,6 +147,7 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
   GA in April 2026 for Enterprise Edition and above, and custom logic can be exposed as MCP tools [S13][S14].
 - **Verified Gaps:** `Missing` lead routing and scoring. `Missing` forecast categories and rollups by owner
   (WIP pipeline only). `Partial` custom MCP tools: freewill's tool catalog is fixed at compile time.
+  *Since then:* the forecast rolls up by owner and close month (`a6a2031`); forecast categories are still missing.
 - **80/20 Clean-Room Adaptation:** forecast by owner and close month, using commit/best-case categories
   computed from stage. Round-robin lead assignment as a durable loop step.
 - **What NOT to Copy:** charging for API access as a per-user add-on [S12], MCP usage metered by credits
@@ -139,7 +159,8 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
   shares custom fields with deals [S17]. A native MCP server on all plans, launched 2026-06-30, with OAuth,
   read, and create/update [S18].
 - **Verified Gaps:** `Missing` deals, stages, and probability (WIP). `Missing` forecast view. `Missing` a
-  leads inbox separate from contacts (freewill only has the `lead` lifecycle stage).
+  leads inbox separate from contacts (freewill only has the `lead` lifecycle stage). *Since then:* deals,
+  stages with probability, a weighted forecast and a lead inbox landed in `a6a2031`.
 - **80/20 Clean-Room Adaptation:** a deal's own probability overrides its stage probability. A forecast
   endpoint groups open and won deals by month. A lead can become a deal and keeps its contact link.
 - **What NOT to Copy:** caps on custom fields by plan [S17], and forecasting locked to higher plans [S15].
@@ -151,7 +172,8 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
   workspaces only [S21]. A user-delete-request API [S23]. Series campaigns via a $99/month add-on [S24].
 - **Verified Gaps:** `Missing` help center. `Missing` customer-facing AI answer agent. `Missing` CSAT.
   `Missing` SLA clocks. `Partial` inbox: freewill ingests messages and threads but has no agent inbox view
-  or assignment.
+  or assignment. *Since then:* CSAT, SLA clocks and ticket assignment landed in `ea3d8f5`; there is still no
+  inbox view.
 - **80/20 Clean-Room Adaptation:** a markdown help center served by the binary. An AI answer drafter that
   posts drafts to the Decisions feed, and auto-sends only within a policy the human approved. Count
   resolutions as a metric, not as a bill.
@@ -165,7 +187,8 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
   automatic PII removal from the audit log [S26][S27].
 - **Verified Gaps:** `Missing` tickets with priority, status, and assignee (`Partial` via
   `freewill.support.ingest` into the work board). `Missing` macros. `Missing` SLA policies. `Missing` CSAT.
-  `Missing` skills routing.
+  `Missing` skills routing. *Since then:* tickets, macros, SLA policies and CSAT landed in `ea3d8f5`;
+  skills routing is still missing.
 - **80/20 Clean-Room Adaptation:** a ticket object linked to contact, account, and thread. An SLA policy
   table (first reply and next reply by priority and tier). Macros as stored action bundles that MCP can
   call. A CSAT request on solve, consent-checked.
@@ -192,7 +215,8 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
   workflows, REST and GraphQL, webhooks, MCP, and AI agents on every plan [S34]. Objects can be defined as
   code with an SDK [S36].
 - **Verified Gaps:** `Missing` custom objects and fields as data. `Missing` webhooks. `Missing` kanban
-  and list views. `Missing` email and calendar sync [S34].
+  and list views. `Missing` email and calendar sync [S34]. *Since then:* typed custom fields landed in
+  `89da1f5`; custom objects are still missing.
 - **80/20 Clean-Room Adaptation:** field definitions as rows (`fw_field_defs`) validated on write. Objects
   declared in a small manifest, not a UI builder. Kanban in Mission Control, driven by stage.
 - **What NOT to Copy:** a multi-service stack (Postgres, Redis, BullMQ, and at least 2 GB of RAM)
@@ -281,24 +305,24 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
 | **Client records** | | | | | | | | | |
 | Contact/customer records via API | ✓ | ✓ [S2] | ✓ [S9] | ✓ [S12] | ✓ [S18] | ✓ [S21] | ✓ [S27] | ✓ [S30] | ✓ [S34] |
 | Multi-identity resolution (email/phone/WA/IG/payment IDs) | ✓ | — | — | — | — | — | — | — | — |
-| Companies / accounts | WIP | ✓ [S2] | — | — | ✓ [S18] | ✓ [S21] | ✓ [S26] | ✓ tenants [S31] | — |
-| Custom fields | WIP | ✓ [S2] | ✓ [S11] | — | ✓ [S17] | — | — | ✓ [S29] | ✓ [S34] |
+| Companies / accounts | ✓ `89da1f5` | ✓ [S2] | — | — | ✓ [S18] | ✓ [S21] | ✓ [S26] | ✓ tenants [S31] | — |
+| Custom fields | ✓ `89da1f5` | ✓ [S2] | ✓ [S11] | — | ✓ [S17] | — | — | ✓ [S29] | ✓ [S34] |
 | Custom objects | — | ✓ Ent. [S6] | ✓ Pro+ [S9] | — | — | — | — | — | ✓ [S34] |
 | Activity timeline | ✓ | ✓ [S2] | ✓ [S9] | — | — | — | — | ✓ [S31] | — |
 | GDPR export + permanent forget | ✓ | ✓ [S7] | — | — | — | ✓ [S23] | ✓ [S26] | — | — |
 | Consent ledger + suppression | ✓ | — | — | — | — | — | — | — | — |
 | **Sales** | | | | | | | | | |
-| Leads | ✓ stage only | — | — | ✓ [S12] | ✓ [S17] | — | — | — | — |
-| Deals + multiple pipelines | WIP | ✓ [S3] | ✓ [S10] | ✓ [S12] | ✓ [S15] | — | — | — | ✓ [S34] |
-| Forecasting / weighted pipeline | — | ✓ [S3] | ✓ [S11] | ✓ [S12] | ✓ [S15][S16] | — | — | — | — |
+| Leads | ✓ inbox `a6a2031` | — | — | ✓ [S12] | ✓ [S17] | — | — | — | — |
+| Deals + multiple pipelines | ✓ `a6a2031` | ✓ [S3] | ✓ [S10] | ✓ [S12] | ✓ [S15] | — | — | — | ✓ [S34] |
+| Forecasting / weighted pipeline | ✓ `a6a2031` | ✓ [S3] | ✓ [S11] | ✓ [S12] | ✓ [S15][S16] | — | — | — | — |
 | Payment-linked revenue + LTV | ✓ | ✓ [S8] | — | — | — | — | — | — | — |
 | Revenue attribution | ✓ first/last | ✓ multi-touch [S4] | — | — | — | — | — | — | — |
 | **Support** | | | | | | | | | |
 | Multichannel conversations / inbox | ✓ API only | ✓ [S5] | — | — | — | ✓ [S20] | ✓ [S25] | ✓ [S29] | — |
-| Tickets | WIP (ingest only) | ✓ [S1] | — | — | — | ✓ [S20] | ✓ [S25] | ✓ threads [S29] | — |
-| SLA policies | — | ✓ [S5] | — | — | — | ✓ [S20] | ✓ [S25] | ✓ [S29] | — |
-| Macros | — | — | — | — | — | ✓ [S22] | ✓ [S25] | — | — |
-| CSAT | — | ✓ [S5] | — | — | — | ✓ [S22] | ✓ [S25] | ✓ [S29] | — |
+| Tickets | ✓ `ea3d8f5` | ✓ [S1] | — | — | — | ✓ [S20] | ✓ [S25] | ✓ threads [S29] | — |
+| SLA policies | ✓ `ea3d8f5` | ✓ [S5] | — | — | — | ✓ [S20] | ✓ [S25] | ✓ [S29] | — |
+| Macros | ✓ `ea3d8f5` | — | — | — | — | ✓ [S22] | ✓ [S25] | — | — |
+| CSAT | ✓ `ea3d8f5` | ✓ [S5] | — | — | — | ✓ [S22] | ✓ [S25] | ✓ [S29] | — |
 | Help center / knowledge base | — | ✓ [S5] | — | — | — | ✓ [S20] | ✓ [S25] | ✓ [S29] | — |
 | Customer-facing AI support agent | — | ✓ [S5] | — | — | — | ✓ [S20] | ✓ [S25] | ✓ [S29] | — |
 | **Marketing** | | | | | | | | | |
@@ -308,8 +332,8 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
 | Feedback ranked by customer LTV | ✓ | — | — | — | — | — | — | — | — |
 | **API / MCP / agents** | | | | | | | | | |
 | Public API | ✓ REST | ✓ [S2] | ✓ [S9] | ✓ add-on [S12] | — | ✓ [S21] | ✓ [S27] | ✓ GraphQL [S30] | ✓ REST+GraphQL [S34] |
-| First-party MCP server | ✓ stdio | ✓ [S2] | ✓ [S9] | ✓ [S13] | ✓ [S18] | ✓ [S21] | — | ✓ [S29] | ✓ [S34] |
-| Remote MCP (HTTP + OAuth) | — | ✓ [S2] | — | ✓ [S13] | ✓ [S18] | ✓ [S21] | — | — | ✓ [S34] |
+| First-party MCP server | ✓ stdio + HTTP | ✓ [S2] | ✓ [S9] | ✓ [S13] | ✓ [S18] | ✓ [S21] | — | ✓ [S29] | ✓ [S34] |
+| Remote MCP (HTTP + OAuth) | Partial: bearer tokens, no OAuth `f6bd699` | ✓ [S2] | — | ✓ [S13] | ✓ [S18] | ✓ [S21] | — | — | ✓ [S34] |
 | Outbound webhooks | — | — | ✓ [S9] | — | — | — | — | — | ✓ [S34] |
 | Engine-enforced human lock on money/messaging | ✓ | — | — | — | — | — | — | — | — |
 | **Self-hosting / licensing / pricing** | | | | | | | | | |
@@ -335,7 +359,7 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
 | Auto-rollback that skips money actions | ✓ | — | — | — | — | — | — | — | — |
 | Status pages / on-call paging | — | — | — | — | — | — | — | ✓ [S47] | — |
 | AI escalation with human-in-the-loop | ✓ Gen 3 + Four-Stops | — | — | ✓ agents [S41] | — | ✓ Seer [S44] | — | — | ✓ [S48] |
-| MCP access | ✓ stdio | — | — | ✓ [S41] | ✓ [S42] | ✓ [S44] | — | — | — |
+| MCP access | ✓ stdio + HTTP | — | — | ✓ [S41] | ✓ [S42] | ✓ [S44] | — | — | — |
 | Self-host / open license | ✓ BSL→AGPLv3 | ✓ source-available [S39] | ✓ MIT [S50] | — | ✓ MIT core [S43] | ✓ FSL [S45] | — | — | ✓ MIT [S49] |
 
 ### Top Verified Gaps (ranked by leverage for freewill)
@@ -343,18 +367,19 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
 1. **Remote MCP over HTTP with OAuth or scoped tokens** — HubSpot, Salesforce, Pipedrive, Intercom, and
    Twenty all host one [S2][S13][S18][S21][S34]. freewill's "MCP-first" pitch fails in Claude.ai or ChatGPT
    connectors today, because it is stdio only. The fix is cheap: the HTTP server, token auth, and MCP
-   dispatcher already exist. No sibling card owns it.
-2. **Support tickets + SLA + CSAT** (WIP stub) — Zendesk, Intercom, Plain, and HubSpot ship them
+   dispatcher already exist. No sibling card owns it. *Since then:* landed in `f6bd699` (cl-11b2) with static
+   bearer tokens; OAuth is not supported, and cl-7c2e maps the remaining CRM tools to scopes.
+2. **Support tickets + SLA + CSAT** (WIP stub; *since then* landed in `ea3d8f5`) — Zendesk, Intercom, Plain, and HubSpot ship them
    [S25][S20][S29][S5]. For consumer apps, support is the highest-volume customer touchpoint. freewill
    already has threads, messages, LTV, and an approval lock, so tickets turn existing data into work someone
    is accountable for.
-3. **Data model: companies + typed custom fields → custom objects** (companies and fields WIP; objects not
-   started) — Twenty has them on every plan [S34], Attio from Pro [S9], HubSpot on Enterprise [S6]. Every
+3. **Data model: companies + typed custom fields → custom objects** (companies and fields WIP, *since then*
+   landed in `89da1f5`; objects not started) — Twenty has them on every plan [S34], Attio from Pro [S9], HubSpot on Enterprise [S6]. Every
    later pillar needs fields that are typed and can be filtered, not a JSON blob.
-4. **CRM views in Mission Control** (record page, timeline, kanban) — today 0 CRM screens. Plain customer
+4. **CRM views in Mission Control** (record page, timeline, kanban) — today 0 CRM screens (still open, cl-5dd4). Plain customer
    cards and Twenty kanban views [S29][S34] show that operators need to *see* a customer. Approvals already
    live in the UI, so CRM context next to each approval raises decision quality.
-5. **Sales pipeline + weighted forecast** (WIP stub) — Pipedrive, Attio, Salesforce, and HubSpot
+5. **Sales pipeline + weighted forecast** (WIP stub; *since then* landed in `a6a2031`) — Pipedrive, Attio, Salesforce, and HubSpot
    [S15][S11][S12][S3]. freewill can do better than they do: it already records actual revenue events, so a
    forecast can be checked against cash without an integration.
 6. Help center + AI answer drafts under Four-Stops [S20][S25][S29].
@@ -386,12 +411,14 @@ prove the rival lacks the feature. `WIP` = a sibling agent is building it now; i
 
 ## 4. 16-Phase Clean-Room Implementation Plan
 
-Order is CRM-first and by dependency. Phases 1, 3, and 5 overlap sibling cards already in progress; here
-they define the **finish line**, not a second implementation. All phases reuse `bloodkit` (`http`, `sqlite`,
+Order is CRM-first and by dependency. Phases 1, 3, and 5 overlapped sibling cards that were in progress at
+`c608419`; here they define the **finish line**, not a second implementation. Phases 1, 2, 3 and 5 have
+since landed; each phase notes its status. All phases reuse `bloodkit` (`http`, `sqlite`,
 `mcp`, `otel_sink`) and existing freewill modules. `bloodui` and `bloodflows` are named only where they
 exist; that was not checked in this repo.
 
 ### Phase 1: Twenty (`Direct`) — Data model: accounts, owners, typed custom fields, custom objects
+- **Status:** accounts, owners and typed custom fields landed in `89da1f5`. Custom objects are not built. The acceptance bar below was not re-checked.
 - **Strategic Rationale:** every later phase filters on structured fields. Twenty proves that unlimited
   custom objects can be a baseline feature, not a premium tier [S34].
 - **Capabilities to Harvest (80/20 Scope + Cuts):** accounts and owners (sibling WIP), plus
@@ -407,12 +434,13 @@ exist; that was not checked in this repo.
   the right contacts. A bad type gets a 422. GDPR forget wipes the field values.
 
 ### Phase 2: HubSpot (`Direct`) — Remote MCP over HTTP with scoped tokens
+- **Status:** landed in `f6bd699` (cl-11b2) as `POST /mcp` with static scoped bearer tokens (`fw_mcp_tokens`, not `fw_api_tokens`). Mapping the account, sales and support tools to scopes is in progress (cl-7c2e). The acceptance bar below was not re-checked.
 - **Strategic Rationale:** this is the gap with the most leverage. Every hosted AI client expects a remote
   endpoint [S2][S21].
 - **Capabilities to Harvest (80/20 Scope + Cuts):** a Streamable-HTTP `/mcp` route on the existing server,
   bearer tokens scoped per project (read or write), search with filter groups and pagination, and batch get
   by ID. **Cuts:** a full OAuth 2.1 authorization server comes later; start with static scoped tokens.
-- **How We Out-Execute:** the same 51-tool dispatcher serves stdio and HTTP. Write tools still pass through
+- **How We Out-Execute:** the same dispatcher (51 tools at `c608419`, 73 now) serves stdio and HTTP. Write tools still pass through
   the Four-Stops lock.
 - **Technical & UX Specification:** `src/server_api.blood` route, `bloodkit.mcp`, and token table
   `fw_api_tokens(scope, project_id, hash)`.
@@ -421,6 +449,7 @@ exist; that was not checked in this repo.
   refused on `crm_upsert_contact`. A money-gated tool returns `pending_approval`.
 
 ### Phase 3: Zendesk (`Direct`) — Tickets, priorities, SLA policies, macros
+- **Status:** landed in `ea3d8f5` (cl-5d61). The acceptance bar below was not re-checked.
 - **Strategic Rationale:** this is the core help desk that consumer apps need. Zendesk sets the scope
   [S25].
 - **Capabilities to Harvest (80/20 Scope + Cuts):** tickets (status, priority, assignee, contact, account,
@@ -449,6 +478,7 @@ exist; that was not checked in this repo.
   suppressed address gets no CSAT request.
 
 ### Phase 5: Pipedrive (`Direct`) — Deals, stages, probability, forecast view, leads
+- **Status:** landed in `a6a2031` (cl-d2d3). The acceptance bar below was not re-checked.
 - **Strategic Rationale:** the pipeline is the core sales object. Pipedrive's forecast view is the bar for
   simplicity [S15][S16].
 - **Capabilities to Harvest (80/20 Scope + Cuts):** deals and stages with probability (a deal value
@@ -463,6 +493,7 @@ exist; that was not checked in this repo.
   deals for the month, and the won total matches recorded revenue.
 
 ### Phase 6: Attio (`Direct`) — CRM record views in Mission Control
+- **Status:** in progress (cl-5dd4).
 - **Strategic Rationale:** the UI has 0 CRM screens. Attio's views and weighted pipeline show what
   operators expect [S10][S11].
 - **Capabilities to Harvest (80/20 Scope + Cuts):** a contact or account record page (fields, timeline,
@@ -609,11 +640,11 @@ remote MCP. Close those first, then use the decision and engine layer as the moa
 
 ### Top 3 Start-Now Slice
 1. **Phase 1 (Twenty):** finish the sibling accounts and custom-fields work to the acceptance bar above.
-   Every other pillar filters on it.
+   Every other pillar filters on it. *(Since then: landed in `89da1f5`.)*
 2. **Phase 2 (HubSpot):** remote MCP. No card owns it, the effort is small, and it closes the gap with the
-   most leverage for an "MCP-first" CRM.
+   most leverage for an "MCP-first" CRM. *(Since then: landed in `f6bd699`.)*
 3. **Phase 3 (Zendesk):** finish the sibling ticket work, including SLA policies and macros. Support is the
-   highest-volume pillar for consumer apps.
+   highest-volume pillar for consumer apps. *(Since then: landed in `ea3d8f5`.)*
 
 ### Assumptions & Unverified
 - **Pipedrive pricing:** the pricing page [S19] returned HTTP 403 to our fetch. Per-seat prices (search snippets

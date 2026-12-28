@@ -12,9 +12,9 @@
 
 | Pillar | Available now on `main` | In progress |
 |---|---|---|
-| **1. Client Records** | Contacts with normalized identities (email, phone, WhatsApp, Instagram, Stripe, Lastlink), lifecycle stages (`lead`, `trial`, `paid`, `at_risk`, `churned`, `advocate`), tags and enrichment. Companies/accounts with contact links and auto-linking by business email domain (free-mail domains are skipped). Owners, typed custom fields, a consent ledger with SHA-256 proof, automatic suppression, a per-contact timeline, and GDPR/LGPD export and forget with audit receipts. | — |
-| **2. Sales** | Idempotent Stripe and Lastlink revenue events that update contact LTV atomically. Account LTV rollups, attribution records, and the account lifecycle (`prospect` / `customer` / `churned`). | Deal pipeline: stages, next steps, win/loss and forecast ([cl-d2d3](#status-and-roadmap)) |
-| **3. Customer Support** | Two-way inbox threads (email, WhatsApp, IG DM, SMS, in-app) on the contact timeline. `freewill.support.ingest` routes an incoming ticket through Gen 3 onto the work board. Billing tickets are always Four-Stops locked. | Tickets with priority, assignee, SLA timers, macros and CSAT ([cl-5d61](#status-and-roadmap)) |
+| **1. Client Records** | Contacts with normalized identities (email, phone, WhatsApp, Instagram, Stripe, Lastlink), lifecycle stages (`lead`, `trial`, `paid`, `at_risk`, `churned`, `advocate`), tags and enrichment. Companies/accounts with contact links and auto-linking by business email domain (free-mail domains are skipped). Owners, typed custom fields, a consent ledger with SHA-256 proof, automatic suppression, a per-contact timeline, and GDPR/LGPD export and forget with audit receipts. | GDPR export of account links, owners, custom fields, deals and tickets ([cl-ea1b](#status-and-roadmap)). Remote MCP scopes for the account, owner and custom-field tools ([cl-7c2e](#status-and-roadmap)). |
+| **2. Sales** | Pipelines with ordered stages and win probabilities: a default pipeline per project, or custom ones. Deals with owners, next steps and stage history, and win/loss with a required lost reason. Winning a deal promotes its contact to `paid` when the lifecycle rules allow it. A lead inbox with one-step lead-to-deal conversion, stale-deal tracking, and a weighted forecast by close month and owner with win rate and sales cycle. Idempotent Stripe and Lastlink revenue events that update contact LTV atomically and can be linked to a deal. Account LTV rollups, attribution records, and the account lifecycle (`prospect` / `customer` / `churned`). | Remote MCP scopes for the sales tools ([cl-7c2e](#status-and-roadmap)) |
+| **3. Customer Support** | Tickets with status, priority, assignee and tags, SLA timers with breach scans, macros with allow-listed placeholders, CSAT, and ticket-to-feedback. Replies and macros are recorded on the thread but never sent. Solving a billing or refund ticket needs a Four-Stops approval. Two-way inbox threads (email, WhatsApp, IG DM, SMS, in-app) on the contact timeline. `freewill.support.ingest` routes an incoming ticket through Gen 3 onto the work board, and billing tickets there are always Four-Stops locked. | Remote MCP scopes for the support tools ([cl-7c2e](#status-and-roadmap)) |
 | **4. Marketing** | Segments that respect consent and suppression. Campaigns that are **Four-Stops gated** when they go to more than one recipient or are cold outbound, with a bounce/complaint spam circuit breaker. Referrals that reject self-referral. A gated content queue. A Meta/Google CAPI outbox, which only queues events as dry runs today. | — |
 | **5. Decisions** | `freewill.crm_top_feedback` ranks feature requests by the summed LTV of the people who voted for them. Agents carry that evidence and the revenue records into `freewill.propose_decision`. | — |
 
@@ -40,14 +40,14 @@ Every pillar is exposed as MCP tools, listed in the [MCP reference](docs/MCP-REF
 | Gen 3 escalation | The ladder above, plus the Four-Stops money lock |
 | Health | HTTP and process probes, failure hysteresis, SLO incidents, and non-money auto-rollback |
 
-On top of these sit a stdio **MCP server** with 57 tools and the embedded **Mission Control** UI.
+On top of these sit an **MCP server** with 73 tools and the embedded **Mission Control** UI. The MCP server runs over stdio (`freewill mcp`) and over HTTP at `POST /mcp` on `freewill serve`, where scoped bearer tokens limit which tools each caller sees.
 
 ## Four-Stops Money Lock
 
 > [!IMPORTANT]
-> Money-gated actions carry `money_gated: true` and `auto_heal_allowed: false`. That covers payments, refunds, live prices, payouts, ad spend, bulk or cold campaign sends and content publishing. No loop, probe or Gen 3 tier can auto-heal or auto-roll-back them. They wait in `fw_approvals` until a human approves them with a token.
+> Money-gated actions carry `money_gated: true` and `auto_heal_allowed: false`. That covers payments, refunds, live prices, payouts, ad spend, bulk or cold campaign sends, content publishing and solving billing or refund tickets. No loop, probe or Gen 3 tier can auto-heal or auto-roll-back them. They wait in `fw_approvals` until a human approves them with a token.
 
-Five MCP tools are money-gated in code: `freewill.crm_queue_campaign`, `freewill.crm_queue_content`, `freewill.decide`, `approval_decide`, and `freewill.support.ingest`. `tools/list` also flags `freewill.crm_lookup_contact` and `freewill.crm_record_revenue`, because bloodkit's text matcher sees "Stripe" in their descriptions, but neither of them waits for an approval. Approving over MCP requires the server to have `FREEWILL_APPROVAL_TOKEN` set. Before free text is written to `freewill.db` (telemetry, tasks, findings, approvals), `sanitize_text` redacts API keys, bearer tokens, JWTs, PEM blocks and email addresses.
+Eight MCP tools are money-gated in code: `freewill.crm_queue_campaign`, `freewill.crm_queue_content`, `freewill.crm_ticket_open`, `freewill.crm_ticket_update`, `freewill.crm_macro_apply`, `freewill.decide`, `approval_decide`, and `freewill.support.ingest`. `tools/list` also flags `freewill.crm_lookup_contact` and `freewill.crm_record_revenue`, because bloodkit's text matcher sees "Stripe" in their descriptions, but neither of them waits for an approval. Approving over MCP requires the server to have `FREEWILL_APPROVAL_TOKEN` set. Remote MCP never accepts approval decisions: those stay with a human over stdio MCP or HTTP. Before free text is written to `freewill.db` (telemetry, tasks, findings, approvals), `sanitize_text` redacts API keys, bearer tokens, JWTs, PEM blocks and email addresses.
 
 ## Quickstart
 
@@ -82,6 +82,8 @@ To connect an MCP client such as Claude Code, Codex or Gemini over stdio:
 }
 ```
 
+Hosted assistants that cannot start a local process can call `POST /mcp` on `freewill serve` with a token from `freewill mcp-token create`. Each token carries scopes (`crm:read`, `crm:write`, `ops:read`, `ops:write`) and a project list. See [Connect a Hosted Assistant over HTTP](docs/QUICKSTART.md#connect-a-hosted-assistant-over-http) and the [remote transport reference](docs/MCP-REFERENCE.md#remote-transport-post-mcp). The account, sales and support tools are not mapped to a scope yet, so remote MCP denies them until [cl-7c2e](#status-and-roadmap) lands.
+
 The [Quickstart guide](docs/QUICKSTART.md) also covers OTel ingest, workflows and experiments.
 
 ![freewill Mission Control](assets/mission-control-demo.svg)
@@ -98,6 +100,8 @@ The [Quickstart guide](docs/QUICKSTART.md) also covers OTel ingest, workflows an
 | `FREEWILL_ALLOWED_HOSTS` | Extra `Host` values that the HTTP guard accepts |
 | `FREEWILL_WEBHOOK_SECRET` | When set, `/webhooks/*` requires a valid `X-Freewill-Signature` and `X-Freewill-Timestamp` |
 | `FREEWILL_APPROVAL_TOKEN` | Server secret for approval tokens. Approvals over MCP require it. |
+| `FREEWILL_MCP_ALLOWED_ORIGINS` | Extra exact `Origin` values that `POST /mcp` accepts (comma-separated). Loopback origins are always accepted. |
+| `FREEWILL_MCP_RATE_PER_MIN` | Requests per minute for each remote MCP token. The default is 120. |
 
 ## Status and Roadmap
 
@@ -106,9 +110,11 @@ The [Quickstart guide](docs/QUICKSTART.md) also covers OTel ingest, workflows an
 | Client Records (contacts, identities, consent, accounts, owners, custom fields, GDPR/LGPD) | On `main` |
 | Marketing (segments, gated campaigns, referrals, CAPI dry-run outbox, content queue) | On `main` |
 | Decisions engine, For-You feed, experiments, Gen 3, ops engine | On `main` |
-| Sales pipeline (leads, deals, stages, win/loss, forecast) | In progress (cl-d2d3) |
-| Support tickets (status, priority, assignee, SLA, macros, CSAT) | In progress (cl-5d61) |
-| Remote MCP over HTTP with scoped bearer tokens (today MCP runs over stdio only) | In progress (cl-11b2) |
+| Sales pipeline (leads, deals, stages, win/loss, forecast) | On `main` (cl-d2d3) |
+| Support tickets (status, priority, assignee, SLA, macros, CSAT) | On `main` (cl-5d61) |
+| Remote MCP over HTTP (`POST /mcp`) with scoped bearer tokens | On `main` (cl-11b2) |
+| Remote MCP scopes for the account, sales and support tools (denied remotely until then) | In progress (cl-7c2e) |
+| GDPR export of account links, owners, custom fields, deals and tickets | In progress (cl-ea1b) |
 | CRM screens in Mission Control | In progress (cl-5dd4) |
 
 [docs/RIVALS.md](docs/RIVALS.md) compares freewill against 16 rivals, including HubSpot, Attio, Pipedrive and Zendesk, and lists the verified gaps behind this roadmap.
@@ -117,7 +123,7 @@ The [Quickstart guide](docs/QUICKSTART.md) also covers OTel ingest, workflows an
 
 - [Quickstart](docs/QUICKSTART.md): build, serve, MCP, OTel, workflows, experiments.
 - [Architecture](docs/ARCHITECTURE.md): the `crm.db` / `freewill.db` split, the pillar modules, the decision layer and the engine.
-- [MCP Reference](docs/MCP-REFERENCE.md): all 57 MCP tools, grouped CRM first, with their money gates.
+- [MCP Reference](docs/MCP-REFERENCE.md): all 73 MCP tools, grouped CRM first, plus the remote `POST /mcp` transport, with their money gates.
 - [Rivals](docs/RIVALS.md): the competitor teardown and the CRM-first roadmap.
 
 ## The Blood Stack

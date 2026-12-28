@@ -21,7 +21,7 @@ pub fn add_mcp_tool(
 }
 
 priv fn push_tools_core_loops(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    add_mcp_tool(mut tools, "freewill_pulse", "Return consolidated snapshot of all six freewill subsystems", r#"{"type":"object","properties":{}}"#, false)
+    add_mcp_tool(mut tools, "freewill_pulse", "Return the PII-free ops snapshot for 6 of the 8 doctor subsystems (loops, board, OTel, experiments, Gen 3, health); excludes Decisions and CRM", r#"{"type":"object","properties":{}}"#, false)
     add_mcp_tool(mut tools, "workflow_register", "Create a durable cron, webhook, or manual workflow", r#"{"type":"object","properties":{"project_id":{"type":"string"},"name":{"type":"string"},"trigger_kind":{"type":"string"},"cron_interval_ms":{"type":"integer"},"webhook_path":{"type":"string"},"step_spec":{"type":"string"},"max_retries":{"type":"integer"},"money_gated":{"type":"boolean"}},"required":["name"]}"#, false)
     add_mcp_tool(mut tools, "workflow_list", "List registered workflows optionally filtered by project_id", r#"{"type":"object","properties":{"project_id":{"type":"string"}}}"#, false)
     add_mcp_tool(mut tools, "workflow_trigger", "Trigger a workflow run with optional idempotency_key", r#"{"type":"object","properties":{"id":{"type":"string"},"idempotency_key":{"type":"string"},"payload_json":{"type":"string"}},"required":["id"]}"#, false)
