@@ -131,7 +131,7 @@ priv fn mcp_handle_tools_call(
     mut db: bsqlite.Database,
     root: std.json.Cursor,
     id_raw: str,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let params_opt = try { root.get_field("params")? } catch { std.json.Bad { .. } => .None }
     let tool_name = match params_opt {
         .Some(pc) => try { pc.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
@@ -173,7 +173,7 @@ priv fn parse_mcp_envelope(root: std.json.Cursor) -> (bool, bool, bool, str, str
 pub fn handle_mcp_line(
     mut db: bsqlite.Database,
     line: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
     let bytes = std.bytes.of_str(trimmed)
@@ -196,7 +196,7 @@ priv fn mcp_write_line(resp: str) needs { std.sys.Stdio } {
 
 pub fn run_mcp_stdio(
     mut db: bsqlite.Database,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let reader = std.io.StdinLineReader.new(std.io.Options {})
     loop {
         let next = try {

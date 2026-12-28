@@ -70,9 +70,43 @@ pub fn sha256_short(input: str, hex_chars: u64) -> str {
     h[0u64..cut].clone()
 }
 
-/// Exact 52-bit uniform roll in [0, 1) derived from SHA-256 (IEEE-754 integer precision).
-pub fn sha256_roll_52(input: str) -> f64 {
-    let d = sha256_bytes(input)
+/// Constant-time string equality for secrets, bearer tokens, and HMAC digests.
+pub fn ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+/// Pure RFC 2104 HMAC-SHA256 returning lowercase 64-char hex digest.
+pub fn hmac_sha256_hex(secret: str, msg: str) -> str {
+    let sec_bytes = std.bytes.of_str(secret)
+    let key_raw: Vec<u8> = if sec_bytes.len() > 64u64 {
+        let h = std.crypto.sha256(sec_bytes.view_of())
+        let v: Vec<u8> = Vec.with_capacity(64u64)
+        for i in 0u64..32u64 { v.push(h[i]) }
+        v
+    } else {
+        let v: Vec<u8> = Vec.with_capacity(64u64)
+        for i in 0u64..sec_bytes.len() { v.push(sec_bytes.view_of()[i]) }
+        v
+    }
+    while key_raw.len() < 64u64 { key_raw.push(0u8) }
+    let msg_bytes = std.bytes.of_str(msg)
+    let inner = std.bytes.Bytes.with_capacity(64u64 + msg_bytes.len())
+    for i in 0u64..64u64 { inner.push_byte(key_raw[i] ^ 0x36u8) }
+    for i in 0u64..msg_bytes.len() { inner.push_byte(msg_bytes.view_of()[i]) }
+    let inner_hash = std.crypto.sha256(inner.view_of())
+    let outer = std.bytes.Bytes.with_capacity(96u64)
+    for i in 0u64..64u64 { outer.push_byte(key_raw[i] ^ 0x5cu8) }
+    for i in 0u64..32u64 { outer.push_byte(inner_hash[i]) }
+    bytes_to_hex(std.crypto.sha256(outer.view_of()))
+}
+
+/// Converts the top 52 bits of a SHA-256 digest into an exact uniform roll in [0, 1).
+pub fn sha256_digest_roll_52(d: [u8; 32]) -> f64 {
     let v: u64 = (d[0u64].to_u64() << 44u64)
         | (d[1u64].to_u64() << 36u64)
         | (d[2u64].to_u64() << 28u64)
@@ -81,6 +115,11 @@ pub fn sha256_roll_52(input: str) -> f64 {
         | (d[5u64].to_u64() << 4u64)
         | ((d[6u64].to_u64() >> 4u64) & 0x0fu64)
     v.to_f64() / 4503599627370496.0
+}
+
+/// Exact 52-bit uniform roll in [0, 1) derived from SHA-256 (IEEE-754 integer precision).
+pub fn sha256_roll_52(input: str) -> f64 {
+    sha256_digest_roll_52(sha256_bytes(input))
 }
 
 // ---------------------------------------------------------------------------
@@ -126,30 +165,201 @@ pub fn csv_has_tag(csv: str, needle: str) -> bool {
     false
 }
 
+priv fn fold_cyrillic_d0(b1: u8) -> u8 {
+    match b1 {
+        0x90u8 | 0xb0u8 => 'a'
+        0x92u8 => 'b'
+        0x95u8 | 0xb5u8 => 'e'
+        0x9au8 | 0xbau8 => 'k'
+        0x9cu8 | 0xbcu8 => 'm'
+        0x9du8 => 'h'
+        0x9eu8 | 0xbeu8 => 'o'
+        0xa0u8 => 'p'
+        0xa1u8 => 'c'
+        0xa2u8 => 't'
+        0xa5u8 => 'x'
+        _ => 0u8
+    }
+}
+
+priv fn fold_cyrillic_d1(b1: u8) -> u8 {
+    match b1 {
+        0x80u8 => 'p'
+        0x81u8 => 'c'
+        0x83u8 => 'y'
+        0x85u8 => 'x'
+        0x95u8 => 's'
+        0x96u8 => 'i'
+        _ => 0u8
+    }
+}
+
+priv fn is_zero_width_utf8(b0: u8, b1: u8, b2: u8) -> bool {
+    (b0 == 0xe2u8 && b1 == 0x80u8 && b2 >= 0x8bu8 && b2 <= 0x8fu8)
+        || (b0 == 0xefu8 && b1 == 0xbbu8 && b2 == 0xbfu8)
+}
+
+priv fn fold_fullwidth_ascii(b0: u8, b1: u8, b2: u8) -> u8 {
+    if b0 != 0xefu8 { return 0u8 }
+    if b1 == 0xbcu8 && b2 >= 0x81u8 && b2 <= 0xbau8 {
+        let a = b2 - 0x60u8
+        return if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+    }
+    if b1 == 0xbdu8 && b2 >= 0x81u8 && b2 <= 0x9au8 {
+        return 'a' + (b2 - 0x81u8)
+    }
+    0u8
+}
+
+priv fn normalize_utf8_step(s: str, i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let b = s.byte(i)
+    let n = s.len()
+    if i + 2u64 < n {
+        let b1 = s.byte(i + 1u64)
+        let b2 = s.byte(i + 2u64)
+        if is_zero_width_utf8(b, b1, b2) { return 3u64 }
+        let fw = fold_fullwidth_ascii(b, b1, b2)
+        if fw != 0u8 { out.push_byte(fw); return 3u64 }
+    }
+    if i + 1u64 < n && (b == 0xd0u8 || b == 0xd1u8) {
+        let folded = if b == 0xd0u8 { fold_cyrillic_d0(s.byte(i + 1u64)) } else { fold_cyrillic_d1(s.byte(i + 1u64)) }
+        if folded != 0u8 { out.push_byte(folded); return 2u64 }
+    }
+    out.push_byte(b)
+    1u64
+}
+
+/// Normalizes text for security checks: strips NUL, control bytes, and UTF-8
+/// zero-width characters; folds common Cyrillic homoglyphs and fullwidth ASCII;
+/// lowercases ASCII. Prevents obfuscated Four-Stops bypasses.
+pub fn normalize_security_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 128u8 {
+            let skip = b == 0u8 || (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8
+            if !skip { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }) }
+            i += 1u64
+        } else {
+            i += normalize_utf8_step(s, i, mut out)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim()
+}
+
+pub fn has_security_token(norm: str, needle: str) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= norm.len() {
+        let is_sep = if i == norm.len() {
+            true
+        } else {
+            let b = norm.byte(i)
+            !(b >= 'a' && b <= 'z')
+        }
+        if is_sep {
+            if i > start && norm[start..i].clone() == needle { return true }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Canonical Four-Stops money-signal detector across all subsystems.
+pub fn contains_four_stops_signal(text: str) -> bool {
+    let norm = normalize_security_text(text)
+    if norm.is_empty() { return false }
+    if norm.contains("payment") || norm.contains("refund") || norm.contains("payout")
+        || norm.contains("billing") || norm.contains("budget") || norm.contains("pricing")
+        || norm.contains("live_price") || norm.contains("live-price") || norm.contains("price_change")
+        || norm.contains("price-change") || norm.contains("price_tier") || norm.contains("price-tier")
+        || norm.contains("locked_gate") || norm.contains("locked-gate") || norm.contains("invoice")
+        || norm.contains("chargeback") || norm.contains("subscription") || norm.contains("ad_spend")
+        || norm.contains("ad-spend") || norm.contains("ad_budget") || norm.contains("ad-budget")
+        || norm.contains("paid_plan") || norm.contains("paid-plan") || norm.contains("credit_card")
+    {
+        return true
+    }
+    has_security_token(norm, "ad") || has_security_token(norm, "ads") || has_security_token(norm, "charge")
+        || has_security_token(norm, "price") || has_security_token(norm, "spend")
+}
+
+/// Validates that an approval token is non-trivial (>= 8 chars, no control bytes,
+/// >= 4 distinct characters) and matches FREEWILL_APPROVAL_TOKEN if configured.
+pub fn is_strong_approval_token(token: str) -> bool {
+    let t = token.trim()
+    if t.len() < 8u64 || t.len() > 128u64 { return false }
+    let distinct: Vec<u8> = []
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+        let seen = false
+        for d in distinct {
+            if d == b { seen = true; break }
+        }
+        if !seen { distinct.push(b) }
+    }
+    distinct.len() >= 4u64
+}
+
+pub fn verify_approval_secret_env(token: str) -> bool needs { std.sys.Env } {
+    let expected = (std.sys.Env.var("FREEWILL_APPROVAL_TOKEN") ?? "").trim()
+    if expected.is_empty() { return true }
+    ct_eq(token.trim(), expected)
+}
+
 /// Detects obvious API keys, tokens, PEM blocks, and email addresses so secrets never leak.
 pub fn contains_sensitive_data(text: str) -> bool {
+    if text.len() < 5u64 { return false }
     if text.contains("sk_live_") || text.contains("sk_test_") || text.contains("rk_live_") { return true }
     if text.contains("whsec_") || text.contains("ghp_") || text.contains("github_pat_") { return true }
     if text.contains("sk-ant-") || text.contains("sk-proj-") || text.contains("AIza") { return true }
+    if text.contains("xoxb-") || text.contains("xoxp-") || text.contains("glpat-") || text.contains("npm_") { return true }
     if text.contains("AKIA") || text.contains("-----BEGIN ") || text.contains("Bearer ") { return true }
     if text.contains("eyJ") && text.contains(".") { return true }
+    let has_at = text.contains("@")
+    let has_colon_eq = text.contains(":") || text.contains("=") || text.contains(" ")
+    if !has_at && !has_colon_eq { return false }
     let lower = ascii_lower(text)
-    if lower.contains("@") && (lower.contains(".com") || lower.contains(".io") || lower.contains(".org") || lower.contains(".net")) {
+    if lower.contains("bearer ") || lower.contains("authorization:") || lower.contains("password=") || lower.contains("api_key=") {
+        return true
+    }
+    if has_at && (lower.contains(".com") || lower.contains(".io") || lower.contains(".org") || lower.contains(".net")) {
         return true
     }
     false
 }
 
-pub fn sanitize_text(text: str, max_len: u64) -> str {
-    let cleaned = std.bytes.Bytes.with_capacity(text.len())
-    let i: u64 = 0u64
-    while i < text.len() {
+priv fn is_clean_printable_ascii(text: str) -> bool {
+    for i in 0u64..text.len() {
         let b = text.byte(i)
-        let ctrl = (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8
-        cleaned.push_byte(if ctrl { ' ' } else { b })
-        i += 1u64
+        if b == 0u8 || (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b >= 127u8 { return false }
     }
-    let trimmed = std.text.from_utf8_lossy(cleaned.view_of()).trim()
+    true
+}
+
+priv fn strip_control_and_zw(text: str) -> str {
+    let n = text.len()
+    let cleaned = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let b = text.byte(j)
+        if j + 2u64 < n && is_zero_width_utf8(b, text.byte(j + 1u64), text.byte(j + 2u64)) {
+            j += 3u64
+            continue
+        }
+        let ctrl = b == 0u8 || (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8
+        if !ctrl { cleaned.push_byte(b) }
+        j += 1u64
+    }
+    std.text.from_utf8_lossy(cleaned.view_of()).trim()
+}
+
+pub fn sanitize_text(text: str, max_len: u64) -> str {
+    let trimmed = if is_clean_printable_ascii(text) { text.trim() } else { strip_control_and_zw(text) }
     let capped = if trimmed.len() <= max_len {
         trimmed
     } else {

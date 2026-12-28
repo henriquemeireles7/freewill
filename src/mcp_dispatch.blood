@@ -79,7 +79,7 @@ priv fn tool_wf_list(mut db: bsqlite.Database, args: Option<std.json.Cursor>) ->
     try { (true, std.json.encode(list_workflows(mut db, d_str(args, "project_id", ""))?)) } catch { e => (false, "${e}") }
 }
 
-priv fn tool_wf_trigger(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn tool_wf_trigger(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let wf_id = d_str2(args, "id", "workflow_id", "")
     try {
         let run = trigger_workflow(mut db, wf_id, d_str(args, "idempotency_key", ""), d_str(args, "payload_json", "{}"), ts)?
@@ -116,7 +116,7 @@ priv fn tool_wf_kill_switch(mut db: bsqlite.Database, args: Option<std.json.Curs
     }
 }
 
-priv fn tool_wf_dlq_replay(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn tool_wf_dlq_replay(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let dlq_id = d_str2(args, "id", "dlq_id", "")
     try {
         (true, std.json.encode(replay_dead_letter(mut db, dlq_id, ts)?))
@@ -126,7 +126,7 @@ priv fn tool_wf_dlq_replay(mut db: bsqlite.Database, args: Option<std.json.Curso
     }
 }
 
-priv fn dispatch_mcp_loops(mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn dispatch_mcp_loops(mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if name == "workflow_register" { return .Some(tool_wf_register(mut db, args)) }
     if name == "workflow_list" { return .Some(tool_wf_list(mut db, args)) }
     if name == "workflow_trigger" { return .Some(tool_wf_trigger(mut db, args, ts)) }
@@ -373,7 +373,7 @@ priv fn tool_gen3_meta(mut db: bsqlite.Database, args: Option<std.json.Cursor>, 
     }
 }
 
-priv fn tool_approval_decide(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn tool_approval_decide(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let apr_id = d_str2(args, "id", "approval_id", "")
     let who = d_str(args, "decided_by", "operator")
     try {
@@ -489,19 +489,23 @@ priv fn support_route_and_record(
 priv fn tool_support_ingest(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let project_id = d_str(args, "project_id", "").trim()
     if !is_valid_project_id(project_id) { return (false, "invalid project_id") }
-    let summary = sanitize_text(d_str(args, "summary", ""), 240u64)
+    let raw_summary = d_str(args, "summary", "")
+    let summary = sanitize_text(raw_summary, 240u64)
     if summary.is_empty() { return (false, "summary is required") }
     let raw_id = sanitize_text(d_str(args, "id", ""), 128u64)
     let ticket_id = if raw_id.is_empty() { make_id("sup") } else { raw_id }
-    let raw_cat = ascii_lower(sanitize_text(d_str(args, "category", "general"), 64u64))
+    let raw_cat = normalize_security_text(sanitize_text(d_str(args, "category", "general"), 64u64))
     let category = if raw_cat.is_empty() { "general" } else { raw_cat }
     let raw_ms = d_i64(args, "created_ms", ts)
     let created_ms = if raw_ms > 0i64 { raw_ms } else { ts }
-    let force_fs = category == "billing" || d_bool(args, "money_gated", false) || !d_bool(args, "auto_heal_allowed", true)
+    let force_fs = contains_four_stops_signal(category)
+        || contains_four_stops_signal(raw_summary)
+        || d_bool(args, "money_gated", false)
+        || !d_bool(args, "auto_heal_allowed", true)
     support_route_and_record(mut db, ticket_id, project_id, category, parse_support_sev(args), summary, created_ms, force_fs)
 }
 
-priv fn dispatch_mcp_gen3_health(mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+priv fn dispatch_mcp_gen3_health(mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     if name == "gen3_report_finding" { return .Some(tool_gen3_report(mut db, args, ts)) }
     if name == "gen3_meta_review" { return .Some(tool_gen3_meta(mut db, args, ts)) }
     if name == "approval_decide" { return .Some(tool_approval_decide(mut db, args, ts)) }
@@ -517,7 +521,8 @@ pub fn dispatch_mcp_tool(
     mut db: bsqlite.Database,
     tool_name: str,
     args: Option<std.json.Cursor>,
-) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    if tool_name == "experiment_bucket" { return tool_exp_bucket(args) }
     let ts = now_ms()
     if tool_name == "freewill_pulse" { return tool_pulse(mut db, ts) }
     if dispatch_mcp_loops(mut db, tool_name, args, ts) is .Some(r) { return r }

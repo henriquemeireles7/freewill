@@ -92,7 +92,7 @@ priv fn dispatch_loops_b(
     mut db: bsqlite.Database,
     cmd: str,
     args: [str],
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if cmd == "workflow-trigger" {
         let out = try {
             std.json.encode(trigger_workflow(mut db, arg_or(args, 0u64, ""), arg_or(args, 1u64, ""), arg_or(args, 2u64, "{}"), now_ms())?)

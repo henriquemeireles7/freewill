@@ -144,12 +144,33 @@ priv fn handle_register_workflow(
     }
 }
 
+priv fn req_scoped_project(req: HttpRequest) -> str {
+    let hdr = req.project_header.trim()
+    if !hdr.is_empty() { return hdr }
+    json_get_str(req.body, "project_id", "").trim()
+}
+
+priv fn check_tenant_match(expected: str, actual: Option<str>) -> Option<HttpResponse> {
+    if expected.is_empty() { return .None }
+    if actual is .Some(owner_proj) {
+        if owner_proj != expected {
+            return .Some(http_error(403u16, "Forbidden: cross-project access denied"))
+        }
+    }
+    .None
+}
+
 priv fn handle_trigger_workflow(
     mut db: bsqlite.Database,
     req: HttpRequest,
     now: i64,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let wf_id = json_get_str(req.body, "id", json_get_str(req.body, "workflow_id", ""))
+    let want_proj = req_scoped_project(req)
+    if !want_proj.is_empty() {
+        let actual = try { workflow_project_id(mut db, wf_id)? } catch { _ => .None }
+        if check_tenant_match(want_proj, actual) is .Some(denied) { return denied }
+    }
     let raw_idem = json_get_str(req.body, "idempotency_key", req.idempotency_key)
     let idem = if raw_idem.trim().is_empty() { make_id("trig") } else { raw_idem }
     let payload = json_get_str(req.body, "payload_json", "{}")
@@ -166,7 +187,11 @@ priv fn dispatch_webhook_candidates(
     mut db: bsqlite.Database,
     req: HttpRequest,
     now: i64,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let wh_secret = (std.sys.Env.var("FREEWILL_WEBHOOK_SECRET") ?? "").trim()
+    if !wh_secret.is_empty() && !verify_webhook_signature(wh_secret, req.webhook_sig, req.webhook_ts, req.body, now) {
+        return http_error(401u16, "Unauthorized: invalid or expired webhook signature")
+    }
     let raw_idem = if !req.idempotency_key.trim().is_empty() {
         req.idempotency_key.trim()
     } else {
@@ -201,7 +226,7 @@ priv fn route_workflows_a(
     mut db: bsqlite.Database,
     req: HttpRequest,
     now: i64,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if req.method == "GET" && req.path == "/api/workflows" {
         let proj = query_param(req.query, "project_id")
         let res = try {
@@ -217,6 +242,11 @@ priv fn route_workflows_a(
     }
     if req.method == "POST" && req.path == "/api/workflows/pause" {
         let id = json_get_str(req.body, "id", json_get_str(req.body, "workflow_id", ""))
+        let want_proj = req_scoped_project(req)
+        if !want_proj.is_empty() {
+            let actual = try { workflow_project_id(mut db, id)? } catch { _ => .None }
+            if check_tenant_match(want_proj, actual) is .Some(denied) { return .Some(denied) }
+        }
         let paused = json_get_bool(req.body, "paused", true)
         let res = try {
             http_json(200u16, "OK", std.json.encode(set_workflow_paused(mut db, id, paused)?))
@@ -232,11 +262,28 @@ priv fn route_workflows_a(
     .None
 }
 
+priv fn handle_dlq_replay(
+    mut db: bsqlite.Database, req: HttpRequest, now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let id = json_get_str(req.body, "id", json_get_str(req.body, "dlq_id", ""))
+    let want_proj = req_scoped_project(req)
+    if !want_proj.is_empty() {
+        let actual = try { dlq_project_id(mut db, id)? } catch { _ => .None }
+        if check_tenant_match(want_proj, actual) is .Some(denied) { return denied }
+    }
+    try {
+        http_json(200u16, "OK", std.json.encode(replay_dead_letter(mut db, id, now)?))
+    } catch {
+        LoopError { message } => http_error(400u16, message)
+        e => http_error(500u16, "${e}")
+    }
+}
+
 priv fn route_workflows_b(
     mut db: bsqlite.Database,
     req: HttpRequest,
     now: i64,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if req.method == "POST" && req.path == "/api/workflows/tick" {
         let res = try {
             http_json(200u16, "OK", std.json.encode(tick_due_workflows(mut db, now)?))
@@ -268,14 +315,7 @@ priv fn route_workflows_b(
         return .Some(res)
     }
     if req.method == "POST" && req.path == "/api/workflows/dlq/replay" {
-        let id = json_get_str(req.body, "id", json_get_str(req.body, "dlq_id", ""))
-        let res = try {
-            http_json(200u16, "OK", std.json.encode(replay_dead_letter(mut db, id, now)?))
-        } catch {
-            LoopError { message } => http_error(400u16, message)
-            e => http_error(500u16, "${e}")
-        }
-        return .Some(res)
+        return .Some(handle_dlq_replay(mut db, req, now))
     }
     if req.method == "POST" && req.path.starts_with("/webhooks/") {
         return .Some(dispatch_webhook_candidates(mut db, req, now))
@@ -289,24 +329,25 @@ priv fn route_workflows_b(
 
 priv fn handle_board_done(
     mut db: bsqlite.Database,
-    body: str,
+    req: HttpRequest,
     now: i64,
 ) -> HttpResponse needs { std.sys.Fs } {
-    let id = json_get_str(body, "id", json_get_str(body, "task_id", ""))
-    let raw_owner = json_get_str(body, "owner", "").trim()
-    let owner = if raw_owner.is_empty() {
-        try { get_task(mut db, id)?.owner } catch { BoardError { .. } => "" }
-    } else {
-        raw_owner
+    let id = json_get_str(req.body, "id", json_get_str(req.body, "task_id", ""))
+    let want_proj = req_scoped_project(req)
+    if !want_proj.is_empty() {
+        let actual = try { task_project_id(mut db, id)? } catch { _ => .None }
+        if check_tenant_match(want_proj, actual) is .Some(denied) { return denied }
     }
+    let raw_owner = json_get_str(req.body, "owner", "").trim()
+    let owner = if raw_owner.is_empty() { "operator-ui" } else { raw_owner }
     try {
         let task = complete_task(
             mut db,
             id,
             owner,
-            json_get_str(body, "proof_sha", ""),
-            json_get_str(body, "result", ""),
-            json_get_str(body, "unchecked", ""),
+            json_get_str(req.body, "proof_sha", ""),
+            json_get_str(req.body, "result", ""),
+            json_get_str(req.body, "unchecked", ""),
             now,
         )?
         http_json(200u16, "OK", std.json.encode(task))
@@ -342,6 +383,11 @@ priv fn route_board_writes(
     }
     if req.method == "POST" && req.path == "/api/board/claim" {
         let id = json_get_str(req.body, "id", json_get_str(req.body, "task_id", ""))
+        let want_proj = req_scoped_project(req)
+        if !want_proj.is_empty() {
+            let actual = try { task_project_id(mut db, id)? } catch { _ => .None }
+            if check_tenant_match(want_proj, actual) is .Some(denied) { return .Some(denied) }
+        }
         let raw_owner = json_get_str(req.body, "owner", "").trim()
         let owner = if raw_owner.is_empty() { "operator-ui" } else { raw_owner }
         let ttl = json_get_i64(req.body, "ttl_ms", json_get_i64(req.body, "lock_ttl_ms", 300_000i64))
@@ -353,7 +399,7 @@ priv fn route_board_writes(
         return .Some(res)
     }
     if req.method == "POST" && req.path == "/api/board/done" {
-        return .Some(handle_board_done(mut db, req.body, now))
+        return .Some(handle_board_done(mut db, req, now))
     }
     .None
 }
@@ -419,6 +465,23 @@ priv fn route_board_reads(
 // Subsystem 6: Health Watch (Probes, Incidents, Rollbacks)
 // ---------------------------------------------------------------------------
 
+priv fn handle_probe_run(
+    mut db: bsqlite.Database, req: HttpRequest, now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let id = json_get_str(req.body, "id", json_get_str(req.body, "probe_id", ""))
+    let want_proj = req_scoped_project(req)
+    if !want_proj.is_empty() {
+        let actual = try { probe_project_id(mut db, id)? } catch { _ => .None }
+        if check_tenant_match(want_proj, actual) is .Some(denied) { return denied }
+    }
+    try {
+        http_json(200u16, "OK", std.json.encode(run_health_probe(mut db, id, now)?))
+    } catch {
+        HealthError { message } => http_error(400u16, message)
+        e => http_error(500u16, "${e}")
+    }
+}
+
 priv fn route_health_watch(
     mut db: bsqlite.Database,
     req: HttpRequest,
@@ -454,14 +517,7 @@ priv fn route_health_watch(
         return .Some(res)
     }
     if req.method == "POST" && req.path == "/api/health/probes/run" {
-        let id = json_get_str(req.body, "id", json_get_str(req.body, "probe_id", ""))
-        let res = try {
-            http_json(200u16, "OK", std.json.encode(run_health_probe(mut db, id, now)?))
-        } catch {
-            HealthError { message } => http_error(400u16, message)
-            e => http_error(500u16, "${e}")
-        }
-        return .Some(res)
+        return .Some(handle_probe_run(mut db, req, now))
     }
     if req.method == "GET" && req.path == "/api/health/incidents" {
         let only_open = query_bool(req.query, "only_open", false)
@@ -495,12 +551,17 @@ pub fn route_http_cached(
     req: HttpRequest,
     now: i64,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
-    if req.method != "GET" {
+    if req.method == "GET" {
+        if route_health_pulse(mut db, mut cache, req, now) is .Some(res) { return res }
+        if !req.path.starts_with("/api/") && !req.path.starts_with("/v1/") {
+            if route_static(req) is .Some(res) { return res }
+        }
+    } else if req.path == "/api/experiments/bucket" {
+        return handle_bucket_request(req.body)
+    } else {
         cache.pulse_json = ""
         cache.pulse_at_ms = 0i64
     }
-    if route_static(req) is .Some(res) { return res }
-    if route_health_pulse(mut db, mut cache, req, now) is .Some(res) { return res }
     if route_workflows_a(mut db, req, now) is .Some(res) { return res }
     if route_workflows_b(mut db, req, now) is .Some(res) { return res }
     if route_board_reads(mut db, req, now) is .Some(res) { return res }

@@ -258,30 +258,82 @@ priv fn route_otel_query(mut db: bsqlite.Database, req: HttpRequest) -> Option<H
 // Subsystem 4: Experiments & Bayesian Axioms
 // ---------------------------------------------------------------------------
 
-priv fn handle_bucket_request(body: str) -> HttpResponse {
-    let proj = json_get_str(body, "project_id", "freewill")
-    let exp_id = json_get_str(body, "experiment_id", json_get_str(body, "id", ""))
-    let surface = json_get_str(body, "surface", "")
-    let unit_id = json_get_str(body, "unit_id", json_get_str(body, "user_id", ""))
-    let cw = json_get_i64(body, "control_weight", 50i64)
-    let tw = json_get_i64(body, "treatment_weight", 50i64)
-    let salt = json_get_str(body, "salt", "v1")
-    try {
-        let b = bucket_unit(proj, exp_id, surface, unit_id, cw, tw, salt.clone())?
-        let total = cw + tw
-        let share = if total > 0i64 { round4((if b.arm == "control" { cw } else { tw }).to_f64() / total.to_f64()) } else { 0.5 }
-        let bhash = sha256_short("${b.project_id}|${b.experiment_id}|${b.surface}|${b.unit_id}|${salt}", 16u64)
-        http_json(200u16, "OK", std.json.encode(HttpBucketResponse {
-            ok: true, project_id: b.project_id, experiment_id: b.experiment_id, surface: b.surface, unit_id: b.unit_id,
-            arm: b.arm.clone(), variant: b.arm, roll: b.roll, bucket_hash: bhash, expected_share: share,
-        }))
-    } catch { ExperimentError { message } => http_error(400u16, message) }
+@derive(std.Json)
+priv struct BucketReqFast {
+    pub project_id: str = "freewill"
+    pub experiment_id: str = ""
+    pub id: str = ""
+    pub surface: str = ""
+    pub unit_id: str = ""
+    pub user_id: str = ""
+    pub control_weight: i64 = 50i64
+    pub treatment_weight: i64 = 50i64
+    pub salt: str = "v1"
 }
 
-priv fn handle_eval_experiment(mut db: bsqlite.Database, body: str) -> HttpResponse needs { std.sys.Fs } {
-    let exp_id = json_get_str(body, "id", json_get_str(body, "experiment_id", ""))
-    let days = json_get_i64(body, "elapsed_days", 7i64)
-    let breached = json_get_bool(body, "guardrail_breached", false)
+pub fn handle_bucket_request(body: str) -> HttpResponse {
+    let parsed = try std.json.decode<BucketReqFast>(body)
+    let (proj, exp_id, surface, unit_id, cw, tw, salt) = match parsed {
+        .Ok(r) => (
+            if r.project_id.trim().is_empty() { "freewill" } else { r.project_id },
+            if !r.experiment_id.is_empty() { r.experiment_id } else { r.id },
+            r.surface,
+            if !r.unit_id.is_empty() { r.unit_id } else { r.user_id },
+            r.control_weight,
+            r.treatment_weight,
+            if r.salt.is_empty() { "v1" } else { r.salt },
+        )
+        .Err(_) => (
+            json_get_str(body, "project_id", "freewill"),
+            json_get_str(body, "experiment_id", json_get_str(body, "id", "")),
+            json_get_str(body, "surface", ""),
+            json_get_str(body, "unit_id", json_get_str(body, "user_id", "")),
+            json_get_i64(body, "control_weight", 50i64),
+            json_get_i64(body, "treatment_weight", 50i64),
+            json_get_str(body, "salt", "v1"),
+        )
+    }
+    if !is_valid_project_id(proj) { return http_error(400u16, "invalid project_id") }
+    if exp_id.trim().is_empty() || unit_id.trim().is_empty() { return http_error(400u16, "experiment_id and unit_id are required") }
+    if cw <= 0i64 || tw <= 0i64 { return http_error(400u16, "control and treatment weights must be positive") }
+    let d = sha256_bytes("${proj}|${exp_id}|${surface}|${salt}|${unit_id}")
+    let roll = sha256_digest_roll_52(d)
+    let total = cw + tw
+    let cutoff = cw.to_f64() / total.to_f64()
+    let arm = if roll < cutoff { "control" } else { "treatment" }
+    let share = round4((if arm == "control" { cw } else { tw }).to_f64() / total.to_f64())
+    let bhash = bytes_to_hex(d[0u64..8u64])
+    http_json(200u16, "OK", std.json.encode(HttpBucketResponse {
+        ok: true, project_id: proj, experiment_id: exp_id, surface: surface, unit_id: unit_id,
+        arm: arm.clone(), variant: arm, roll: round4(roll), bucket_hash: bhash, expected_share: share,
+    }))
+}
+
+priv fn api_scoped_project(req: HttpRequest) -> str {
+    let hdr = req.project_header.trim()
+    if !hdr.is_empty() { return hdr }
+    json_get_str(req.body, "project_id", "").trim()
+}
+
+priv fn api_check_tenant(expected: str, actual: Option<str>) -> Option<HttpResponse> {
+    if expected.is_empty() { return .None }
+    if actual is .Some(owner_proj) {
+        if owner_proj != expected {
+            return .Some(http_error(403u16, "Forbidden: cross-project access denied"))
+        }
+    }
+    .None
+}
+
+priv fn handle_eval_experiment(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    let exp_id = json_get_str(req.body, "id", json_get_str(req.body, "experiment_id", ""))
+    let want_proj = api_scoped_project(req)
+    if !want_proj.is_empty() {
+        let actual = try { experiment_project_id(mut db, exp_id)? } catch { _ => .None }
+        if api_check_tenant(want_proj, actual) is .Some(denied) { return denied }
+    }
+    let days = json_get_i64(req.body, "elapsed_days", 7i64)
+    let breached = json_get_bool(req.body, "guardrail_breached", false)
     try {
         let v = evaluate_experiment(mut db, exp_id, days, breached)?
         http_json(200u16, "OK", std.json.encode(HttpVerdictResponse {
@@ -332,8 +384,28 @@ priv fn route_experiments(
         } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
         return .Some(res)
     }
-    if req.method == "POST" && req.path == "/api/experiments/evaluate" { return .Some(handle_eval_experiment(mut db, req.body)) }
+    if req.method == "POST" && req.path == "/api/experiments/evaluate" { return .Some(handle_eval_experiment(mut db, req)) }
     .None
+}
+
+priv fn handle_axiom_evidence(
+    mut db: bsqlite.Database, req: HttpRequest, now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ax_id = json_get_str(req.body, "axiom_id", json_get_str(req.body, "id", ""))
+    let want_proj = api_scoped_project(req)
+    if !want_proj.is_empty() {
+        let actual = try { axiom_project_id(mut db, ax_id)? } catch { _ => .None }
+        if api_check_tenant(want_proj, actual) is .Some(denied) { return denied }
+    }
+    let raw_ev_id = json_get_str(req.body, "evidence_id", "").trim()
+    let ev_id = if raw_ev_id.is_empty() { make_id("ev") } else { raw_ev_id }
+    try {
+        let a = record_axiom_evidence(
+            mut db, ax_id, ev_id,
+            json_get_str(req.body, "tier", "E1"), json_get_str(req.body, "app_id", ""), json_get_str(req.body, "note", ""), now,
+        )?
+        http_json(200u16, "OK", std.json.encode(to_http_axiom(a)))
+    } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
 }
 
 priv fn route_axioms(
@@ -362,16 +434,7 @@ priv fn route_axioms(
         return .Some(res)
     }
     if req.method == "POST" && req.path == "/api/axioms/evidence" {
-        let raw_ev_id = json_get_str(req.body, "evidence_id", "").trim()
-        let ev_id = if raw_ev_id.is_empty() { make_id("ev") } else { raw_ev_id }
-        let res = try {
-            let a = record_axiom_evidence(
-                mut db, json_get_str(req.body, "axiom_id", json_get_str(req.body, "id", "")), ev_id,
-                json_get_str(req.body, "tier", "E1"), json_get_str(req.body, "app_id", ""), json_get_str(req.body, "note", ""), now,
-            )?
-            http_json(200u16, "OK", std.json.encode(to_http_axiom(a)))
-        } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
-        return .Some(res)
+        return .Some(handle_axiom_evidence(mut db, req, now))
     }
     .None
 }
@@ -423,7 +486,7 @@ priv fn route_gen3_findings(
 
 priv fn route_approvals(
     mut db: bsqlite.Database, req: HttpRequest, now: i64,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if req.method == "GET" && req.path == "/api/approvals" {
         let only_pending = query_bool(req.query, "only_pending", false)
         let res = try {
@@ -436,6 +499,11 @@ priv fn route_approvals(
     }
     if req.method == "POST" && req.path == "/api/approvals/decide" {
         let id = json_get_str(req.body, "id", json_get_str(req.body, "approval_id", ""))
+        let want_proj = api_scoped_project(req)
+        if !want_proj.is_empty() {
+            let actual = try { approval_project_id(mut db, id)? } catch { _ => .None }
+            if api_check_tenant(want_proj, actual) is .Some(denied) { return .Some(denied) }
+        }
         let decision = json_get_str(req.body, "decision", "")
         let token = json_get_str(req.body, "approval_token", "")
         let raw_by = json_get_str(req.body, "decided_by", "").trim()
@@ -453,7 +521,7 @@ priv fn route_support(
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if req.method != "POST" || req.path != "/api/support/ingest" { return .None }
     let proj = json_get_str(req.body, "project_id", "freewill")
-    let raw_cat = ascii_lower(json_get_str(req.body, "category", "general").trim())
+    let raw_cat = normalize_security_text(json_get_str(req.body, "category", "general"))
     let category = if raw_cat.is_empty() { "general" } else { raw_cat }
     let raw_subj = json_get_str(req.body, "summary", json_get_str(req.body, "subject", json_get_str(req.body, "title", "")))
     let subject = sanitize_text(raw_subj, 160u64)
@@ -461,7 +529,11 @@ priv fn route_support(
     let detail = json_get_str(req.body, "body", json_get_str(req.body, "message", raw_subj))
     let req_money = json_get_bool(req.body, "money_gated", false)
     let req_heal = json_get_bool(req.body, "auto_heal_allowed", true)
-    let is_money = category == "billing" || category == "refund" || category == "payment" || category == "pricing" || category == "payout" || req_money || !req_heal
+    let is_money = contains_four_stops_signal(category)
+        || contains_four_stops_signal(raw_subj)
+        || contains_four_stops_signal(detail)
+        || req_money
+        || !req_heal
     let sys_id = if is_money { "billing" } else { "support" }
     let fs_action = if is_money { if category == "refund" { "refund" } else { "payment" } } else { "" }
     let tags = if is_money { "support,${category},four-stops" } else { "support,${category}" }
@@ -484,7 +556,7 @@ priv fn route_support(
 
 pub fn route_server_api(
     mut db: bsqlite.Database, req: HttpRequest, now: i64,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if route_otel_ingest(mut db, req, now) is .Some(res) { return .Some(res) }
     if route_otel_query(mut db, req) is .Some(res) { return .Some(res) }
     if route_experiments(mut db, req, now) is .Some(res) { return .Some(res) }

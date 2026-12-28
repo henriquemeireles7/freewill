@@ -72,6 +72,21 @@ pub struct OtelIngestResult {
     pub rejected: i64 = 0i64
 }
 
+@derive(std.Json)
+priv struct OtelJsonlFast {
+    pub kind: str = "", pub r#type: str = "", pub project_id: str = "",
+    pub trace_id: str = "", pub parent_span_id: str = "",
+    pub service: str = "", pub service_name: str = "",
+    pub name: str = "", pub operation: str = "", pub status: str = "ok",
+    pub duration_ms: f64 = 0.0, pub attrs_json: str = "", pub attrs: str = "",
+    pub value: f64 = 0.0, pub unit: str = "", pub labels_json: str = "", pub tags: str = "",
+    pub error_type: str = "", pub error_kind: str = "", pub message: str = "",
+    pub ts_ms: i64 = 0i64, pub start_ms: i64 = 0i64, pub timestamp_ms: i64 = 0i64,
+}
+
+const SQL_INSERT_SPAN: str = "INSERT INTO fw_otel_spans (id, project_id, trace_id, parent_span_id, service, name, status, duration_ms, attrs_json, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+const SQL_INSERT_METRIC: str = "INSERT INTO fw_otel_metrics (id, project_id, service, name, value, unit, labels_json, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+
 priv fn validate_otel_project(project_id: str) fails { OtelError } {
     if !is_valid_project_id(project_id) {
         fail OtelError { message: "invalid project_id" }
@@ -82,28 +97,20 @@ priv fn otel_clamp_limit(limit: i64) -> i64 {
     if limit <= 0i64 { 50i64 } else if limit > 500i64 { 500i64 } else { limit }
 }
 
-priv fn cmp_f64_asc(a: f64, b: f64) -> std.Ordering {
-    if a < b {
-        .Less
-    } else if a > b {
-        .Greater
-    } else {
-        .Equal
+priv fn normalize_span_fields(
+    project_id: str, parent_span_id: str, service: str, name: str, status: str, duration_ms: f64, attrs_json: str,
+) -> (str, str, str, str, f64, str) fails { OtelError } {
+    validate_otel_project(project_id)?
+    let clean_svc = sanitize_text(service, 128u64)
+    let clean_name = sanitize_text(name, 256u64)
+    if clean_svc.is_empty() || clean_name.is_empty() {
+        fail OtelError { message: "span service and name are required" }
     }
-}
-
-priv fn percentile_sorted(xs: [f64], p: f64) -> f64 {
-    if xs.is_empty() { return 0.0 }
-    if xs.len() == 1u64 { return round4(xs[0u64]) }
-    let last = (xs.len() - 1u64).to_f64()
-    let pos = std.f64.clamp(p, 0.0, 1.0) * last
-    let lo = std.f64.floor(pos).to_u64()
-    let hi = std.f64.ceil(pos).to_u64()
-    if lo == hi || hi >= xs.len() {
-        return round4(xs[lo])
-    }
-    let frac = pos - lo.to_f64()
-    round4(xs[lo] + frac * (xs[hi] - xs[lo]))
+    let clean_parent = if parent_span_id.is_empty() { "" } else { sanitize_text(parent_span_id, 128u64) }
+    let clean_status = if status == "ok" || status.trim().is_empty() { "ok" } else { ascii_lower(sanitize_text(status, 32u64)) }
+    let safe_dur = if std.f64.is_finite(duration_ms) && duration_ms >= 0.0 { round4(duration_ms) } else { 0.0 }
+    let clean_attrs = if attrs_json.is_empty() || attrs_json == "{}" { "{}" } else { sanitize_text(attrs_json, 2048u64) }
+    (clean_svc, clean_name, clean_parent, clean_status, safe_dur, clean_attrs)
 }
 
 pub fn ingest_span(
@@ -118,17 +125,9 @@ pub fn ingest_span(
     attrs_json: str,
     ts_ms: i64,
 ) -> OtelSpan needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
-    validate_otel_project(project_id)?
-    let clean_svc = sanitize_text(service, 128u64)
-    let clean_name = sanitize_text(name, 256u64)
-    if clean_svc.is_empty() || clean_name.is_empty() {
-        fail OtelError { message: "span service and name are required" }
-    }
+    let (clean_svc, clean_name, clean_parent, clean_status, safe_dur, clean_attrs) =
+        normalize_span_fields(project_id, parent_span_id, service, name, status, duration_ms, attrs_json)?
     let clean_trace = if trace_id.trim().is_empty() { make_id("trc") } else { sanitize_text(trace_id, 128u64) }
-    let clean_parent = sanitize_text(parent_span_id, 128u64)
-    let clean_status = if status.trim().is_empty() { "ok" } else { ascii_lower(sanitize_text(status, 32u64)) }
-    let safe_dur = if std.f64.is_finite(duration_ms) && duration_ms >= 0.0 { round4(duration_ms) } else { 0.0 }
-    let clean_attrs = if attrs_json.trim().is_empty() { "{}" } else { sanitize_text(attrs_json, 2048u64) }
     let id = make_id("spn")
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(id.clone()),
@@ -160,6 +159,23 @@ pub fn ingest_span(
     }
 }
 
+priv fn normalize_metric_fields(
+    project_id: str, service: str, name: str, value: f64, unit: str, labels_json: str,
+) -> (str, str, str, str) fails { OtelError } {
+    validate_otel_project(project_id)?
+    let clean_svc = sanitize_text(service, 128u64)
+    let clean_name = sanitize_text(name, 256u64)
+    if clean_svc.is_empty() || clean_name.is_empty() {
+        fail OtelError { message: "metric service and name are required" }
+    }
+    if !std.f64.is_finite(value) {
+        fail OtelError { message: "metric value must be finite" }
+    }
+    let clean_unit = if unit.is_empty() { "" } else { sanitize_text(unit, 32u64) }
+    let clean_labels = if labels_json.is_empty() || labels_json == "{}" { "{}" } else { sanitize_text(labels_json, 2048u64) }
+    (clean_svc, clean_name, clean_unit, clean_labels)
+}
+
 pub fn ingest_metric(
     mut db: bsqlite.Database,
     project_id: str,
@@ -170,17 +186,8 @@ pub fn ingest_metric(
     labels_json: str,
     ts_ms: i64,
 ) -> OtelMetric needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
-    validate_otel_project(project_id)?
-    let clean_svc = sanitize_text(service, 128u64)
-    let clean_name = sanitize_text(name, 256u64)
-    if clean_svc.is_empty() || clean_name.is_empty() {
-        fail OtelError { message: "metric service and name are required" }
-    }
-    if !std.f64.is_finite(value) {
-        fail OtelError { message: "metric value must be finite" }
-    }
-    let clean_unit = sanitize_text(unit, 32u64)
-    let clean_labels = if labels_json.trim().is_empty() { "{}" } else { sanitize_text(labels_json, 2048u64) }
+    let (clean_svc, clean_name, clean_unit, clean_labels) =
+        normalize_metric_fields(project_id, service, name, value, unit, labels_json)?
     let id = make_id("met")
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(id.clone()),
@@ -306,8 +313,8 @@ priv fn otel_cur_f64(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
     try { c.field(key)?.as_f64()? } catch { std.json.Bad { .. } => fallback }
 }
 
-priv fn resolve_jsonl_project_cur(c: std.json.Cursor, default_project_id: str) -> str fails { OtelError } {
-    let raw_proj = otel_cur_str(c, "project_id", "").trim()
+priv fn resolve_project_strict(raw_project_id: str, default_project_id: str) -> str fails { OtelError } {
+    let raw_proj = raw_project_id.trim()
     let def_proj = default_project_id.trim()
     if !def_proj.is_empty() && !raw_proj.is_empty() && raw_proj != def_proj {
         fail OtelError { message: "cross-project record rejected" }
@@ -315,6 +322,10 @@ priv fn resolve_jsonl_project_cur(c: std.json.Cursor, default_project_id: str) -
     let proj = if raw_proj.is_empty() { def_proj } else { raw_proj }
     validate_otel_project(proj)?
     proj
+}
+
+priv fn resolve_jsonl_project_cur(c: std.json.Cursor, default_project_id: str) -> str fails { OtelError } {
+    resolve_project_strict(otel_cur_str(c, "project_id", ""), default_project_id)?
 }
 
 priv fn resolve_jsonl_ts_cur(c: std.json.Cursor, now: i64) -> i64 {
@@ -390,35 +401,148 @@ priv fn ingest_jsonl_line(
     fail OtelError { message: "unsupported otel record kind" }
 }
 
+priv fn bind_and_exec_span(
+    mut st: bsqlite.Statement, mut db: bsqlite.Database, id: str, project_id: str,
+    trace_id: str, parent_span_id: str, service: str, name: str, status: str,
+    duration_ms: f64, attrs_json: str, ts_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
+    let (clean_svc, clean_name, clean_parent, clean_status, safe_dur, clean_attrs) =
+        normalize_span_fields(project_id, parent_span_id, service, name, status, duration_ms, attrs_json)?
+    let clean_trace = if trace_id.trim().is_empty() { "trc_${id}" } else { sanitize_text(trace_id, 128u64) }
+    st.bind(1u32, sql_text(id))?; st.bind(2u32, sql_text(project_id))?; st.bind(3u32, sql_text(clean_trace))?
+    st.bind(4u32, sql_text(clean_parent))?; st.bind(5u32, sql_text(clean_svc))?; st.bind(6u32, sql_text(clean_name))?
+    st.bind(7u32, sql_text(clean_status))?; st.bind(8u32, sql_real(safe_dur))?; st.bind(9u32, sql_text(clean_attrs))?
+    st.bind(10u32, sql_int(ts_ms))?
+    let step_res = try st.step(mut db)
+    let reset_res = try st.reset(mut db)
+    if step_res is .Err(e) { fail e }
+    if reset_res is .Err(e) { fail e }
+}
+
+priv fn bind_and_exec_metric(
+    mut st: bsqlite.Statement, mut db: bsqlite.Database, id: str, project_id: str,
+    service: str, name: str, value: f64, unit: str, labels_json: str, ts_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
+    let (clean_svc, clean_name, clean_unit, clean_labels) =
+        normalize_metric_fields(project_id, service, name, value, unit, labels_json)?
+    st.bind(1u32, sql_text(id))?; st.bind(2u32, sql_text(project_id))?; st.bind(3u32, sql_text(clean_svc))?
+    st.bind(4u32, sql_text(clean_name))?; st.bind(5u32, sql_real(value))?; st.bind(6u32, sql_text(clean_unit))?
+    st.bind(7u32, sql_text(clean_labels))?; st.bind(8u32, sql_int(ts_ms))?
+    let step_res = try st.step(mut db)
+    let reset_res = try st.reset(mut db)
+    if step_res is .Err(e) { fail e }
+    if reset_res is .Err(e) { fail e }
+}
+
+priv fn pick_str2(a: str, b: str, fallback: str) -> str {
+    if !a.trim().is_empty() { return a.clone() }
+    if !b.trim().is_empty() { return b.clone() }
+    fallback.clone()
+}
+
+priv fn ingest_jsonl_fast_row(
+    mut db: bsqlite.Database,
+    mut st_span: bsqlite.Statement,
+    mut st_metric: bsqlite.Statement,
+    row: OtelJsonlFast,
+    default_project_id: str,
+    batch_seed: str,
+    seq: u64,
+    now: i64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
+    let proj = resolve_project_strict(row.project_id, default_project_id)?
+    let kind = ascii_lower(pick_str2(row.kind, row.r#type, "").trim())
+    let ts_ms = if row.ts_ms > 0i64 { row.ts_ms } else if row.start_ms > 0i64 { row.start_ms } else if row.timestamp_ms > 0i64 { row.timestamp_ms } else { now }
+    let svc = pick_str2(row.service, row.service_name, proj.clone())
+    if kind == "span" {
+        let name = pick_str2(row.name, row.operation, "")
+        let attrs = pick_str2(row.attrs_json, row.attrs, "{}")
+        let id = "spn_${batch_seed}_${seq + 10_000_000u64}"
+        bind_and_exec_span(mut st_span, mut db, id, proj, row.trace_id, row.parent_span_id, svc, name, row.status, row.duration_ms, attrs, ts_ms)?
+        return "span"
+    }
+    if kind == "metric" {
+        let labels = pick_str2(row.labels_json, row.tags, "{}")
+        let id = "met_${batch_seed}_${seq + 10_000_000u64}"
+        bind_and_exec_metric(mut st_metric, mut db, id, proj, svc, row.name, row.value, row.unit, labels, ts_ms)?
+        return "metric"
+    }
+    if kind == "error" {
+        let err_type = pick_str2(row.error_type, row.error_kind, "Error")
+        let _ = ingest_error(mut db, proj, svc, err_type, row.message, ts_ms)?
+        return "error"
+    }
+    fail OtelError { message: "unsupported otel record kind" }
+}
+
+priv fn ingest_jsonl_line_prepared(
+    mut db: bsqlite.Database, mut st_span: bsqlite.Statement, mut st_metric: bsqlite.Statement,
+    line: str, default_project_id: str, batch_seed: str, seq: u64, now: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
+    let decoded = try std.json.decode<OtelJsonlFast>(line)
+    match decoded {
+        .Ok(fast_row) => ingest_jsonl_fast_row(mut db, mut st_span, mut st_metric, fast_row, default_project_id, batch_seed, seq, now)?
+        .Err(_) => ingest_jsonl_line(mut db, line, default_project_id, now)?
+    }
+}
+
+priv fn close_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let cur = move st
+    loop {
+        match bsqlite.Statement.finish(move cur, mut db) {
+            .Closed | .Failed(_) => break
+            .WrongOwner(still_live) => { cur = move still_live }
+        }
+    }
+}
+
 priv fn ingest_otel_jsonl_body(
     mut db: bsqlite.Database,
     jsonl_body: str,
     default_project_id: str,
     now: i64,
 ) -> OtelIngestResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let st_span = db.prepare(SQL_INSERT_SPAN)?
+    let st_metric_res = try db.prepare(SQL_INSERT_METRIC)
+    let st_metric = match move st_metric_res {
+        .Ok(s) => move s
+        .Err(e) => {
+            close_stmt(move st_span, mut db)
+            fail e
+        }
+    }
+    let batch_seed = make_id("b")
+    let seq: u64 = 0u64
     let spans: i64 = 0i64
     let metrics: i64 = 0i64
     let errors: i64 = 0i64
     let rejected: i64 = 0i64
-    for raw_line in jsonl_body.split("\n") {
-        let line = raw_line.trim()
-        if line.is_empty() { continue }
-        let kind: str = try {
-            ingest_jsonl_line(mut db, line, default_project_id, now)?
-        } catch {
-            OtelError { .. } => "rejected"
-            _ => ?
+    let loop_res: Result<(), bsqlite.Error> = try {
+        for raw_line in jsonl_body.split("\n") {
+            let line = raw_line.trim()
+            if line.is_empty() { continue }
+            seq += 1u64
+            let kind: str = try {
+                ingest_jsonl_line_prepared(mut db, mut st_span, mut st_metric, line, default_project_id, batch_seed, seq, now)?
+            } catch {
+                OtelError { .. } => "rejected"
+                _ => ?
+            }
+            if kind == "span" {
+                spans += 1i64
+            } else if kind == "metric" {
+                metrics += 1i64
+            } else if kind == "error" {
+                errors += 1i64
+            } else {
+                rejected += 1i64
+            }
         }
-        if kind == "span" {
-            spans += 1i64
-        } else if kind == "metric" {
-            metrics += 1i64
-        } else if kind == "error" {
-            errors += 1i64
-        } else {
-            rejected += 1i64
-        }
+        ()
     }
+    close_stmt(move st_metric, mut db)
+    close_stmt(move st_span, mut db)
+    if loop_res is .Err(e) { fail e }
     OtelIngestResult { spans: spans, metrics: metrics, errors: errors, rejected: rejected }
 }
 
@@ -445,41 +569,69 @@ pub fn ingest_otel_jsonl(
     }
 }
 
-priv fn compute_service_rollup(
-    mut db: bsqlite.Database,
-    project_id: str,
-    service: str,
-) -> Option<LatencyRollup> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(service.clone())]
-    let rs = db.query_params(
-        "SELECT status, duration_ms FROM fw_otel_spans WHERE project_id = ?1 AND service = ?2",
-        params.view_of(),
-    )?
-    if rs.rows.is_empty() { return .None }
-    let durs: Vec<f64> = []
-    let sum: f64 = 0.0
-    let err_count: i64 = 0i64
-    for row in rs.rows {
-        let st = ascii_lower(row_str(row, 0u64))
-        let d = row_f64(row, 1u64)
-        if st == "error" || st == "err" {
-            err_count += 1i64
-        }
-        durs.push(d)
-        sum += d
-    }
-    durs.sort_by(cmp_f64_asc)
+priv fn percentile_sorted_vals(xs: [f64], p: f64) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    if xs.len() == 1u64 { return round4(xs[0u64]) }
+    let last = (xs.len() - 1u64).to_f64()
+    let pos = std.f64.clamp(p, 0.0, 1.0) * last
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = std.f64.ceil(pos).to_u64()
+    if lo == hi || hi >= xs.len() { return round4(xs[lo]) }
+    let frac = pos - lo.to_f64()
+    round4(xs[lo] + frac * (xs[hi] - xs[lo]))
+}
+
+priv fn finalize_rollup(project_id: str, service: str, durs: [f64], sum: f64, err_count: i64) -> LatencyRollup {
     let count = durs.len().to_i64()
-    .Some(LatencyRollup {
+    LatencyRollup {
         project_id: project_id.clone(),
         service: service.clone(),
         span_count: count,
         error_count: err_count,
-        p50_ms: percentile_sorted(durs.view_of(), 0.50),
-        p95_ms: percentile_sorted(durs.view_of(), 0.95),
-        p99_ms: percentile_sorted(durs.view_of(), 0.99),
+        p50_ms: percentile_sorted_vals(durs, 0.50),
+        p95_ms: percentile_sorted_vals(durs, 0.95),
+        p99_ms: percentile_sorted_vals(durs, 0.99),
         avg_ms: round4(sum / count.to_f64()),
-    })
+    }
+}
+
+priv fn val_is_err_status(v: bsqlite.OwnedVal) -> bool {
+    match v {
+        .Text(bs) => {
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            s == "error" || s == "err"
+        }
+        _ => false
+    }
+}
+
+priv fn stream_rollups_stmt(
+    mut st: bsqlite.Statement, mut db: bsqlite.Database, project_id: str,
+) -> Vec<LatencyRollup> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<LatencyRollup> = []
+    let cur_svc = ""
+    let durs: Vec<f64> = Vec.with_capacity(256u64)
+    let sum: f64 = 0.0
+    let err_count: i64 = 0i64
+    while st.step(mut db)? == .Row {
+        let svc = val_to_str(st.column(0u32)?)
+        let d = val_to_f64(st.column(1u32)?)
+        let is_err = val_is_err_status(st.column(2u32)?)
+        if !cur_svc.is_empty() && svc != cur_svc {
+            out.push(finalize_rollup(project_id, cur_svc, durs.view_of(), sum, err_count))
+            durs = Vec.with_capacity(256u64)
+            sum = 0.0
+            err_count = 0i64
+        }
+        cur_svc = svc
+        if is_err { err_count += 1i64 }
+        durs.push(d)
+        sum += d
+    }
+    if !cur_svc.is_empty() && !durs.is_empty() {
+        out.push(finalize_rollup(project_id, cur_svc, durs.view_of(), sum, err_count))
+    }
+    out
 }
 
 pub fn query_latency_rollups(
@@ -488,26 +640,20 @@ pub fn query_latency_rollups(
     service: str,
 ) -> Vec<LatencyRollup> needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
     validate_otel_project(project_id)?
-    let out: Vec<LatencyRollup> = []
     let svc_trim = service.trim()
-    if !svc_trim.is_empty() {
-        if compute_service_rollup(mut db, project_id, svc_trim)? is .Some(r) {
-            out.push(r)
-        }
-        return out
+    let sql = if svc_trim.is_empty() {
+        "SELECT service, duration_ms, status FROM fw_otel_spans WHERE project_id = ?1 ORDER BY service ASC, duration_ms ASC"
+    } else {
+        "SELECT service, duration_ms, status FROM fw_otel_spans WHERE project_id = ?1 AND service = ?2 ORDER BY duration_ms ASC"
     }
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone())]
-    let rs = db.query_params(
-        "SELECT DISTINCT service FROM fw_otel_spans WHERE project_id = ?1 ORDER BY service ASC",
-        p.view_of(),
-    )?
-    for row in rs.rows {
-        let svc = row_str(row, 0u64)
-        if compute_service_rollup(mut db, project_id, svc)? is .Some(r) {
-            out.push(r)
-        }
+    let st = db.prepare(sql)?
+    let res: Result<Vec<LatencyRollup>, bsqlite.Error> = try {
+        st.bind(1u32, sql_text(project_id.clone()))?
+        if !svc_trim.is_empty() { st.bind(2u32, sql_text(svc_trim))? }
+        stream_rollups_stmt(mut st, mut db, project_id)?
     }
-    out
+    close_stmt(move st, mut db)
+    res?
 }
 
 pub fn list_error_groups(

@@ -9,10 +9,12 @@ const MAX_HTTP_BODY_BYTES: u64 = 8_388_608u64
 const HTTP_READ_TIMEOUT_MS: i64 = 5_000i64
 const IDLE_CONN_MAX_MS: i64 = 15_000i64
 const IDLE_CONN_CAP: u64 = 64u64
+const KEEP_ALIVE_MAX_REQS: u32 = 256u32
+const ACCEPT_BURST_CAP: u32 = 16u32
 const LISTEN_TOKEN: u64 = 0u64
 const LOOP_TICK_INTERVAL_MS: i64 = 30_000i64
 
-const SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n"
+const SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'\r\n"
 
 pub struct HttpRequest {
     pub method: str
@@ -21,9 +23,14 @@ pub struct HttpRequest {
     pub auth_header: str = ""
     pub host_header: str = ""
     pub origin_header: str = ""
+    pub referer_header: str = ""
     pub fetch_site: str = ""
     pub idempotency_key: str = ""
     pub content_type: str = ""
+    pub webhook_sig: str = ""
+    pub webhook_ts: str = ""
+    pub project_header: str = ""
+    pub keep_alive: bool = false
     pub body: str = ""
 }
 
@@ -50,12 +57,18 @@ pub struct ServerCache {
 
 priv struct HeaderMeta {
     clen: u64 = 0u64
+    has_cl: bool = false
     auth: str = ""
     host: str = ""
     origin: str = ""
+    referer: str = ""
     fetch_site: str = ""
     idem: str = ""
     ctype: str = ""
+    wh_sig: str = ""
+    wh_ts: str = ""
+    proj: str = ""
+    conn_hdr: str = ""
     bad: bool = false
     too_large: bool = false
 }
@@ -65,10 +78,11 @@ priv struct HeaderSeen {
     host: bool = false
     auth: bool = false
     orig: bool = false
+    referer: bool = false
     fs: bool = false
 }
 
-priv struct IdleConn { raw: i32, since_ms: i64 }
+priv struct IdleConn { raw: i32, since_ms: i64, reqs: u32 = 0u32 }
 
 // ---------------------------------------------------------------------------
 // Response Builders & Wire Framing
@@ -96,8 +110,14 @@ pub fn http_wire_headers(res: HttpResponse) -> str {
     "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}Cache-Control: ${cache}\r\nConnection: close\r\n\r\n"
 }
 
-priv fn send_http_response(conn: std.os.Fd, res: HttpResponse) needs { std.sys.Net } fails { std.sys.IoError } {
-    let hdr = std.bytes.of_str(http_wire_headers(res))
+pub fn http_wire_headers_conn(res: HttpResponse, keep_alive: bool) -> str {
+    if !keep_alive { return http_wire_headers(res) }
+    let cache = if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }
+    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}Cache-Control: ${cache}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=15, max=256\r\n\r\n"
+}
+
+priv fn send_http_response(conn: std.os.Fd, res: HttpResponse, keep_alive: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr = std.bytes.of_str(http_wire_headers_conn(res, keep_alive))
     let body = std.bytes.of_str(res.body)
     let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), body.view_of())?
 }
@@ -179,6 +199,7 @@ pub fn query_i64(query: str, key: str, fallback: i64) -> i64 {
 priv fn parse_cl_header(mut m: HeaderMeta, mut seen: HeaderSeen, raw_cl: str) {
     if seen.cl { m.bad = true }
     seen.cl = true
+    m.has_cl = true
     let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(raw_cl)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
     match parsed_opt {
         .Some(n) => if n > MAX_HTTP_BODY_BYTES { m.too_large = true } else { m.clen = n }
@@ -193,14 +214,31 @@ priv fn parse_header_line(mut m: HeaderMeta, mut seen: HeaderSeen, line: str) {
     if lower.starts_with("authorization:") { if seen.auth { m.bad = true }; seen.auth = true; m.auth = line[14u64..line.len()].trim(); return }
     if lower.starts_with("host:") { if seen.host { m.bad = true }; seen.host = true; m.host = lower[5u64..lower.len()].trim(); return }
     if lower.starts_with("origin:") { if seen.orig { m.bad = true }; seen.orig = true; m.origin = lower[7u64..lower.len()].trim(); return }
+    if lower.starts_with("referer:") { if seen.referer { m.bad = true }; seen.referer = true; m.referer = lower[8u64..lower.len()].trim(); return }
     if lower.starts_with("sec-fetch-site:") { if seen.fs { m.bad = true }; seen.fs = true; m.fetch_site = lower[15u64..lower.len()].trim(); return }
     if lower.starts_with("idempotency-key:") { m.idem = line[16u64..line.len()].trim(); return }
     if lower.starts_with("x-idempotency-key:") { m.idem = line[18u64..line.len()].trim(); return }
+    if lower.starts_with("x-freewill-signature:") { m.wh_sig = line[21u64..line.len()].trim(); return }
+    if lower.starts_with("x-hub-signature-256:") { m.wh_sig = line[20u64..line.len()].trim(); return }
+    if lower.starts_with("x-freewill-timestamp:") { m.wh_ts = line[21u64..line.len()].trim(); return }
+    if lower.starts_with("x-freewill-project:") { m.proj = line[19u64..line.len()].trim(); return }
+    if lower.starts_with("connection:") { m.conn_hdr = lower[11u64..lower.len()].trim(); return }
     if lower.starts_with("content-type:") { m.ctype = lower[13u64..lower.len()].trim() }
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
 }
 
 priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
     let m = HeaderMeta {}
+    if has_nul_byte(hdr_block) {
+        m.bad = true
+        return m
+    }
     let seen = HeaderSeen {}
     let lines = hdr_block.lines()
     for i in 1u64..lines.len() {
@@ -215,15 +253,23 @@ priv fn build_http_request(hdr_block: str, move meta: HeaderMeta, body: str) -> 
     if lines.is_empty() { return .None }
     let parts = lines[0u64].trim().split(" ")
     if parts.len() < 2u64 { return .None }
+    let method = parts[0u64].trim()
     let target = parts[1u64].trim()
+    if method.is_empty() || !target.starts_with("/") { return .None }
+    let ver = if parts.len() >= 3u64 { parts[2u64].trim() } else { "HTTP/1.1" }
+    let is_h11 = ver == "HTTP/1.1"
+    let keep_alive = if meta.conn_hdr.contains("close") { false } else if meta.conn_hdr.contains("keep-alive") { true } else { is_h11 }
     let q_opt: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
     let raw_path = if q_opt is .Some(qi) { target[0u64..qi].clone() } else { target.clone() }
     let query = if q_opt is .Some(qi) { target[(qi + 1u64)..target.len()].clone() } else { "" }
+    let dec_path = url_decode(raw_path)
+    if !dec_path.starts_with("/") || dec_path.contains("..") || has_nul_byte(dec_path) { return .None }
     .Some(HttpRequest {
-        method: parts[0u64].trim(), path: url_decode(raw_path), query: query,
+        method: method, path: dec_path, query: query,
         auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin,
-        fetch_site: meta.fetch_site, idempotency_key: meta.idem, content_type: meta.ctype,
-        body: body.clone(),
+        referer_header: meta.referer, fetch_site: meta.fetch_site, idempotency_key: meta.idem,
+        content_type: meta.ctype, webhook_sig: meta.wh_sig, webhook_ts: meta.wh_ts,
+        project_header: meta.proj, keep_alive: keep_alive, body: body.clone(),
     })
 }
 
@@ -234,24 +280,19 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     let meta = parse_headers_meta(hdr_block)
     if meta.bad || meta.too_large { return .None }
     let body_start = sep_pos + 4u64
-    let body = if body_start < raw.len() {
+    let body = if meta.has_cl && meta.clen == 0u64 {
+        ""
+    } else if body_start < raw.len() {
         let rem = raw.len() - body_start
-        let take = if meta.clen > 0u64 && rem > meta.clen { meta.clen } else { rem }
+        let take = if meta.has_cl && rem > meta.clen { meta.clen } else { rem }
         raw[body_start..raw.floor_char_boundary(body_start + take)].clone()
     } else { "" }
     build_http_request(hdr_block, move meta, body)
 }
 
 // ---------------------------------------------------------------------------
-// Host / Origin / Sec-Fetch-Site CSRF & DNS-Rebinding Guard
+// Host / Origin / Referer / Sec-Fetch-Site CSRF, Auth & Webhook HMAC Guard
 // ---------------------------------------------------------------------------
-
-priv fn ct_eq(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    let diff: u8 = 0u8
-    for i in 0u64..a.len() { diff = diff | (a.byte(i) ^ b.byte(i)) }
-    diff == 0u8
-}
 
 priv fn bearer_matches(auth_header: str, expected: str) -> bool {
     if expected.is_empty() { return false }
@@ -259,6 +300,11 @@ priv fn bearer_matches(auth_header: str, expected: str) -> bool {
     if trimmed.len() < 7u64 { return false }
     if ascii_lower(trimmed[0u64..7u64].clone()) != "bearer " { return false }
     ct_eq(trimmed[7u64..trimmed.len()].trim(), expected)
+}
+
+priv fn is_loopback_bind(bind_host: str) -> bool {
+    let b = ascii_lower(bind_host.trim())
+    b.is_empty() || b == "127.0.0.1" || b == "localhost" || b == "[::1]"
 }
 
 priv fn allowed_host_names(bind_host: str, extra_csv: str) -> Vec<str> {
@@ -275,8 +321,12 @@ priv fn allowed_host_names(bind_host: str, extra_csv: str) -> Vec<str> {
 pub fn api_host_allowed(host_header: str, port: u16, bind_host: str, extra_csv: str) -> bool {
     let h = ascii_lower(host_header.trim())
     if h.is_empty() { return false }
+    if h == "127.0.0.1" || h == "localhost" || h == "[::1]" { return true }
+    let ps = std.text.show(port)
+    if h == "127.0.0.1:${ps}" || h == "localhost:${ps}" || h == "[::1]:${ps}" { return true }
+    if extra_csv.is_empty() && is_loopback_bind(bind_host) { return false }
     for n in allowed_host_names(bind_host, extra_csv) {
-        if h == n || h == "${n}:${port}" { return true }
+        if h == n || h == "${n}:${ps}" { return true }
     }
     false
 }
@@ -293,19 +343,56 @@ priv fn api_origin_allowed(origin: str, port: u16, bind_host: str, extra_csv: st
     false
 }
 
+priv fn api_referer_allowed(referer: str, port: u16, bind_host: str, extra_csv: str) -> bool {
+    let r = ascii_lower(referer.trim())
+    if r.is_empty() { return true }
+    if !r.starts_with("http://") { return false }
+    let rest = r[7u64..r.len()].clone()
+    let slash_idx = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let origin_only = "http://${rest[0u64..slash_idx].clone()}"
+    api_origin_allowed(origin_only, port, bind_host, extra_csv)
+}
+
+/// Verifies HMAC-SHA256 webhook signature (constant-time) with +-5m replay window.
+/// Signed message format: "${ts_header}.${body}" when ts_header is present,
+/// or raw "${body}" when ts_header is absent (unless timestamp is malformed).
+pub fn verify_webhook_signature(secret: str, sig_header: str, ts_header: str, body: str, now: i64) -> bool {
+    let sec = secret.trim()
+    if sec.is_empty() { return true }
+    let sig_raw = ascii_lower(sig_header.trim())
+    let sig_hex = if sig_raw.starts_with("sha256=") { sig_raw[7u64..sig_raw.len()].clone() } else { sig_raw }
+    if sig_hex.len() != 64u64 { return false }
+    let ts_trim = ts_header.trim()
+    let payload = if ts_trim.is_empty() {
+        body.clone()
+    } else {
+        let ts_val = try { std.num.parse_i64(ts_trim)? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        let ts_ms = if ts_val < 10_000_000_000i64 { ts_val * 1000i64 } else { ts_val }
+        let delta = if now >= ts_ms { now - ts_ms } else { ts_ms - now }
+        if delta > 300_000i64 { return false }
+        "${ts_trim}.${body}"
+    }
+    let expected = hmac_sha256_hex(sec, payload)
+    ct_eq(sig_hex, expected)
+}
+
 pub fn api_request_trusted(req: HttpRequest, cfg: HttpServerConfig) -> bool {
     if !cfg.api_token.is_empty() && bearer_matches(req.auth_header, cfg.api_token) { return true }
+    if !cfg.api_token.is_empty() && !is_loopback_bind(cfg.bind_host) { return false }
     if !api_host_allowed(req.host_header, cfg.port, cfg.bind_host, cfg.extra_hosts) { return false }
     let fs = ascii_lower(req.fetch_site.trim())
     if fs == "cross-site" || fs == "same-site" { return false }
+    if !req.referer_header.is_empty() && !api_referer_allowed(req.referer_header, cfg.port, cfg.bind_host, cfg.extra_hosts) {
+        return false
+    }
     if req.origin_header.is_empty() { return true }
     api_origin_allowed(req.origin_header, cfg.port, cfg.bind_host, cfg.extra_hosts)
 }
 
 pub fn check_http_guard(req: HttpRequest, cfg: HttpServerConfig) -> Option<HttpResponse> {
-    let is_api = req.path.starts_with("/api/") || req.path.starts_with("/v1/") || req.path.starts_with("/webhooks/")
+    let is_api = req.path.starts_with("/api/") || req.path.starts_with("/v1/") || req.path.starts_with("/webhooks/") || req.method != "GET"
     if is_api {
-        if !api_request_trusted(req, cfg) { return .Some(http_error(403u16, "Forbidden: untrusted Host or cross-site Origin")) }
+        if !api_request_trusted(req, cfg) { return .Some(http_error(403u16, "Forbidden: untrusted Host, Origin, Referer, or missing Bearer token")) }
         return .None
     }
     if !api_host_allowed(req.host_header, cfg.port, cfg.bind_host, cfg.extra_hosts) {
@@ -359,14 +446,37 @@ priv fn validate_http_head(hdr_block: str, cfg: HttpServerConfig) -> Result<Head
     .Ok(meta)
 }
 
-priv fn extract_http_body(buf: std.bytes.Bytes, hdr_end: u64, clen: u64) -> str {
+priv fn extract_http_body(buf: std.bytes.Bytes, hdr_end: u64, has_cl: bool, clen: u64) -> str {
+    if has_cl && clen == 0u64 { return "" }
     if hdr_end >= buf.len() { return "" }
     let rem = buf.len() - hdr_end
-    let take = if clen > 0u64 && rem > clen { clen } else { rem }
+    let take = if has_cl && rem > clen { clen } else { rem }
     std.text.from_utf8_lossy(buf.view_of()[hdr_end..(hdr_end + take)])
 }
 
-priv fn read_http_request(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<HttpRequest, HttpResponse> needs { std.sys.Net, std.sys.Clock } {
+priv enum ReadStep { NeedMore, Eof, Ready, Err(HttpResponse) }
+
+priv fn step_http_headers(
+    buf: std.bytes.Bytes, cfg: HttpServerConfig, mut hdr_end: u64, mut hdr_block: str, mut meta: HeaderMeta, mut have_headers: bool,
+) -> ReadStep {
+    if !have_headers {
+        if find_crlf_crlf(buf.view_of()) is .Some(pos) {
+            have_headers = true
+            hdr_end = pos + 4u64
+            hdr_block = std.text.from_utf8_lossy(buf.view_of()[0u64..pos])
+            match validate_http_head(hdr_block, cfg) {
+                .Ok(m) => { meta = m }
+                .Err(e) => return .Err(e)
+            }
+        } else if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return .Err(http_error(400u16, "HTTP headers too large"))
+        }
+    }
+    if have_headers && buf.len() >= hdr_end + meta.clen { return .Ready }
+    .NeedMore
+}
+
+priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Option<HttpRequest>, HttpResponse> needs { std.sys.Net, std.sys.Clock } {
     let _nb = try std.sys.Net.set_nonblocking(fd, true)
     let deadline = now_ms() + HTTP_READ_TIMEOUT_MS
     let buf = std.bytes.Bytes.with_capacity(4096u64)
@@ -381,30 +491,80 @@ priv fn read_http_request(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<HttpRe
         let n = recv_upto_deadline(fd, mut buf, if space > 32_768u64 { 32_768u64 } else { space }, deadline)
         if n < 0i64 { return .Err(http_error(408u16, "Request read timed out")) }
         if n == 0i64 { break }
-        if !have_headers {
-            if find_crlf_crlf(buf.view_of()) is .Some(pos) {
-                have_headers = true
-                hdr_end = pos + 4u64
-                hdr_block = std.text.from_utf8_lossy(buf.view_of()[0u64..pos])
-                meta = match validate_http_head(hdr_block, cfg) { .Ok(m) => m, .Err(e) => return .Err(e) }
-            } else if buf.len() >= MAX_HTTP_HEADER_BYTES { return .Err(http_error(400u16, "HTTP headers too large")) }
+        match step_http_headers(buf, cfg, mut hdr_end, mut hdr_block, mut meta, mut have_headers) {
+            .Ready => break
+            .Err(e) => return .Err(e)
+            .NeedMore | .Eof => {}
         }
-        if have_headers && buf.len() >= hdr_end + meta.clen { break }
     }
-    if buf.is_empty() || !have_headers { return .Err(http_error(400u16, "Malformed HTTP request")) }
-    let body = extract_http_body(buf, hdr_end, meta.clen)
-    match move build_http_request(hdr_block, move meta, body) { .Some(req) => .Ok(req), .None => .Err(http_error(400u16, "Malformed HTTP request")) }
+    if buf.is_empty() { return .Ok(.None) }
+    if !have_headers { return .Err(http_error(400u16, "Malformed HTTP request")) }
+    if meta.has_cl && buf.len() < hdr_end + meta.clen { return .Err(http_error(400u16, "Incomplete HTTP request body")) }
+    let body = extract_http_body(buf, hdr_end, meta.has_cl, meta.clen)
+    match move build_http_request(hdr_block, move meta, body) {
+        .Some(req) => .Ok(.Some(req))
+        .None => .Err(http_error(400u16, "Malformed HTTP request"))
+    }
 }
 
-priv fn handle_http_conn(
+priv fn handle_one_http_request(
+    mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, conn: std.os.Fd, can_keep_alive: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let (res, keep) = match move read_http_request_opt(conn, cfg) {
+        .Ok(.None) => return false
+        .Ok(.Some(req)) => {
+            let ka = can_keep_alive && req.keep_alive
+            (route_http_cached(mut db, mut cache, req, now_ms()), ka)
+        }
+        .Err(err_res) => (err_res, false)
+    }
+    let sent = try { send_http_response(conn, res, keep)?; true } catch { std.sys.IoError { .. } => false }
+    sent && keep
+}
+
+priv fn handle_http_conn_close(
     mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, move conn: std.os.Fd,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     defer std.sys.Net.close_quiet(move conn)
-    let res = match move read_http_request(conn, cfg) {
-        .Ok(req) => route_http_cached(mut db, mut cache, req, now_ms())
-        .Err(err_res) => err_res
+    let _ = handle_one_http_request(mut db, mut cache, cfg, conn, false)
+    try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn park_conn(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, reqs: u32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if idle.len() >= IDLE_CONN_CAP {
+        std.sys.Net.close_quiet(move conn)
+        return
     }
-    try { send_http_response(conn, res)?; std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
+    let raw = std.os.into_raw(move conn)
+    let tok = std.sys.Token { raw: raw.to_u64() + 1u64 }
+    let parked = try { std.sys.Poll.register(mut p, raw, tok, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+    if parked {
+        idle.push(IdleConn { raw: raw, since_ms: now_ms(), reqs: reqs })
+    } else {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+priv fn serve_conn_keepalive(
+    mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
+    mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, prev_reqs: u32,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let reqs = prev_reqs
+    let burst: u32 = 0u32
+    while burst < 4u32 {
+        let can_ka = reqs + 1u32 < KEEP_ALIVE_MAX_REQS && idle.len() < IDLE_CONN_CAP
+        let keep = handle_one_http_request(mut db, mut cache, cfg, conn, can_ka)
+        reqs += 1u32
+        burst += 1u32
+        if !keep {
+            try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
+            std.sys.Net.close_quiet(move conn)
+            return
+        }
+        let more = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
+        if more == 0u64 { break }
+    }
+    park_conn(mut p, mut idle, move conn, reqs)
 }
 
 priv fn idle_index(idle: [IdleConn], raw: i32) -> Option<u64> {
@@ -427,23 +587,24 @@ priv fn wait_budget_ns(idle: [IdleConn], now: i64, last_tick: i64) -> u64 {
     ms.to_u64() * 1_000_000u64
 }
 
-priv fn drop_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, raw: i32) needs { std.sys.Net, std.sys.Poll } {
+priv fn drop_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, raw: i32) -> u32 needs { std.sys.Net, std.sys.Poll } {
     try { std.sys.Poll.deregister(mut p, raw)? } catch { std.sys.IoError { .. } => () }
     if idle_index(idle.view_of(), raw) is .Some(i) {
-        let _gone: Option<IdleConn> = try { .Some(idle.remove(i)?) } catch { std.NotFound { .. } => .None }
+        let removed: Option<IdleConn> = try { .Some(idle.remove(i)?) } catch { std.NotFound { .. } => .None }
+        if removed is .Some(ic) { return ic.reqs }
     }
+    0u32
 }
 
 priv fn take_conn(
     mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
     let ready = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 1u64 }
-    if ready > 0u64 { handle_http_conn(mut db, mut cache, cfg, move conn); return }
-    let raw = std.os.into_raw(move conn)
-    let tok = std.sys.Token { raw: raw.to_u64() + 1u64 }
-    let parked = try { std.sys.Poll.register(mut p, raw, tok, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
-    if parked { idle.push(IdleConn { raw: raw, since_ms: now_ms() }); return }
-    handle_http_conn(mut db, mut cache, cfg, std.os.from_raw(raw))
+    if ready > 0u64 {
+        serve_conn_keepalive(mut db, mut cache, cfg, mut p, mut idle, move conn, 0u32)
+        return
+    }
+    park_conn(mut p, mut idle, move conn, 0u32)
 }
 
 priv fn background_loop_tick(mut db: bsqlite.Database, mut cache: ServerCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -459,19 +620,35 @@ priv fn serve_poll_event(
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
     if ev.token.raw != LISTEN_TOKEN {
         let raw = (ev.token.raw - 1u64).to_i32()
-        if idle_index(idle.view_of(), raw) is .Some(_) { drop_idle(mut p, mut idle, raw); handle_http_conn(mut db, mut cache, cfg, std.os.from_raw(raw)) }
+        if idle_index(idle.view_of(), raw) is .Some(_) {
+            let prev_reqs = drop_idle(mut p, mut idle, raw)
+            serve_conn_keepalive(mut db, mut cache, cfg, mut p, mut idle, std.os.from_raw(raw), prev_reqs)
+        }
         return true
     }
-    let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
-        std.sys.IoError { kind, .. } => { if kind is .Invalid { return false }; .None }
+    let accepted: u32 = 0u32
+    while accepted < ACCEPT_BURST_CAP {
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Invalid { return false }
+                .None
+            }
+        }
+        match move got {
+            .Some(conn) => {
+                take_conn(mut db, mut cache, cfg, mut p, mut idle, move conn)
+                accepted += 1u32
+            }
+            .None => break
+        }
     }
-    match move got { .Some(conn) => take_conn(mut db, mut cache, cfg, mut p, mut idle, move conn), .None => {} }
     true
 }
 
 priv fn serve_poll_loop(
     mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, listener: std.os.Fd,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let _nb = try std.sys.Net.set_nonblocking(listener, true)
     let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
     defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
     let lraw = listener.borrow().raw_fd()
@@ -485,7 +662,7 @@ priv fn serve_poll_loop(
         for i in 0u64..evs.len() {
             if !serve_poll_event(mut db, mut cache, cfg, mut p, mut idle, evs[i], listener) { return true }
         }
-        for raw in idle_expired(idle.view_of(), now_ms()) { drop_idle(mut p, mut idle, raw); std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        for raw in idle_expired(idle.view_of(), now_ms()) { let _ = drop_idle(mut p, mut idle, raw); std.sys.Net.close_quiet(std.os.from_raw(raw)) }
         background_loop_tick(mut db, mut cache)
     }
     true
@@ -502,7 +679,7 @@ pub fn serve_http_loop(
             std.sys.IoError { kind, .. } => { if kind is .Invalid { running = false }; .None }
         }
         match move accepted {
-            .Some(conn) => { handle_http_conn(mut db, mut cache, cfg, move conn); background_loop_tick(mut db, mut cache) }
+            .Some(conn) => { handle_http_conn_close(mut db, mut cache, cfg, move conn); background_loop_tick(mut db, mut cache) }
             .None => {}
         }
     }

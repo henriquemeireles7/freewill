@@ -93,22 +93,25 @@ priv fn validate_gen3_project(project_id: str) fails { Gen3Error } {
 }
 
 pub fn is_four_stops_action(action: str) -> bool {
-    let a = ascii_lower(action.trim())
+    let a = normalize_security_text(action)
+    if a.is_empty() { return false }
     a == "payment"
         || a == "refund"
         || a == "budget_increase"
         || a == "live_price_change"
         || a == "payout"
         || a == "locked_gate_edit"
+        || contains_four_stops_signal(a)
 }
 
 pub fn is_money_gated_system(system_id: str) -> bool {
-    let s = ascii_lower(system_id.trim())
+    let s = normalize_security_text(system_id)
+    if s.is_empty() { return false }
     s == "revenue-paid-experiments"
         || s.contains("payment")
         || s.contains("billing")
-        || s.contains("ads")
         || s.contains("pricing")
+        || contains_four_stops_signal(s)
 }
 
 pub fn describe_gen3_system(system_id: str) -> Gen3SystemSpec {
@@ -181,12 +184,13 @@ priv fn append_ledger(
 
 priv fn count_recent_heal_failures(
     mut db: bsqlite.Database,
+    project_id: str,
     fingerprint: str,
     since_ms: i64,
 ) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(fingerprint.clone()), sql_int(since_ms)]
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(fingerprint.clone()), sql_int(since_ms)]
     let rs = db.query_params(
-        "SELECT COUNT(*) FROM fw_gen3_ledger WHERE fingerprint = ?1 AND kind = 'l0_heal' AND succeeded = 0 AND ts_ms >= ?2",
+        "SELECT COUNT(*) FROM fw_gen3_ledger WHERE project_id = ?1 AND fingerprint = ?2 AND kind = 'l0_heal' AND succeeded = 0 AND ts_ms >= ?3",
         p.view_of(),
     )?
     if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
@@ -194,12 +198,13 @@ priv fn count_recent_heal_failures(
 
 priv fn has_recent_wake_cooldown(
     mut db: bsqlite.Database,
+    project_id: str,
     fingerprint: str,
     since_ms: i64,
 ) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(fingerprint.clone()), sql_int(since_ms)]
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(fingerprint.clone()), sql_int(since_ms)]
     let rs = db.query_params(
-        "SELECT COUNT(*) FROM fw_gen3_ledger WHERE fingerprint = ?1 AND kind = 'strong_ai_wake' AND ts_ms >= ?2",
+        "SELECT COUNT(*) FROM fw_gen3_ledger WHERE project_id = ?1 AND fingerprint = ?2 AND kind = 'strong_ai_wake' AND ts_ms >= ?3",
         p.view_of(),
     )?
     !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) > 0i64
@@ -293,11 +298,16 @@ pub fn route_gen3_finding(
         fail Gen3Error { message: "system_id and title are required" }
     }
     let clean_detail = sanitize_text(raw_detail, 1024u64)
-    let clean_action = ascii_lower(sanitize_text(four_stops_action, 64u64))
+    let clean_action = normalize_security_text(sanitize_text(four_stops_action, 64u64))
     let clean_heal = sanitize_text(heal_action, 200u64)
     let fp = "g3_${sha256_short("${project_id}|${clean_sys}|${clean_title}", 12u64)}"
     let finding_id = make_id("fnd")
-    let money_gated = is_four_stops_action(clean_action) || is_money_gated_system(clean_sys)
+    let money_gated = is_four_stops_action(four_stops_action)
+        || is_four_stops_action(clean_action)
+        || is_money_gated_system(system_id)
+        || is_money_gated_system(clean_sys)
+        || contains_four_stops_signal(heal_action)
+        || contains_four_stops_signal(title)
 
     if money_gated {
         let action_kind = if clean_action.is_empty() { "money_gated_system" } else { clean_action.clone() }
@@ -340,7 +350,7 @@ pub fn route_gen3_finding(
         }
     }
 
-    if !clean_heal.is_empty() && count_recent_heal_failures(mut db, fp, now - HEAL_CIRCUIT_WINDOW_MS)? < HEAL_MAX_FAILURES_24H {
+    if !clean_heal.is_empty() && count_recent_heal_failures(mut db, project_id, fp, now - HEAL_CIRCUIT_WINDOW_MS)? < HEAL_MAX_FAILURES_24H {
         insert_finding_row(mut db, finding_id, project_id, clean_sys, fp, clean_title, severity, blocks_sales, "", clean_heal, "healed_at_zero", "l0_heal", "{}", now)?
         let _ = append_ledger(mut db, project_id, clean_sys, fp, "l0_heal", true, clean_heal, now)?
         return Gen3RouteDecision {
@@ -359,7 +369,7 @@ pub fn route_gen3_finding(
         }
     }
 
-    if !blocks_sales && severity < 4i64 && has_recent_wake_cooldown(mut db, fp, now - WAKE_COOLDOWN_MS)? {
+    if !blocks_sales && severity < 4i64 && has_recent_wake_cooldown(mut db, project_id, fp, now - WAKE_COOLDOWN_MS)? {
         insert_finding_row(mut db, finding_id, project_id, clean_sys, fp, clean_title, severity, blocks_sales, "", clean_heal, "suppressed_cooldown", "l0_check", "{}", now)?
         let _ = append_ledger(mut db, project_id, clean_sys, fp, "suppressed_cooldown", true, "within 6h wake cooldown", now)?
         return Gen3RouteDecision {
@@ -474,7 +484,7 @@ pub fn decide_approval(
     approval_token: str,
     decided_by: str,
     now: i64,
-) -> ApprovalRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Gen3Error } {
+) -> ApprovalRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Gen3Error } {
     let dec = ascii_lower(decision.trim())
     if dec != "approved" && dec != "rejected" {
         fail Gen3Error { message: "decision must be approved or rejected" }
@@ -484,8 +494,20 @@ pub fn decide_approval(
         fail Gen3Error { message: "decided_by is required" }
     }
     let tok_trim = approval_token.trim()
-    if dec == "approved" && tok_trim.len() < MIN_APPROVAL_TOKEN_LEN {
-        fail Gen3Error { message: "approved decision requires non-empty approval_token (min 8 chars)" }
+    let tok_digest = ""
+    if dec == "approved" {
+        if tok_trim.len() < MIN_APPROVAL_TOKEN_LEN || !is_strong_approval_token(tok_trim) {
+            fail Gen3Error { message: "approved decision requires strong approval_token (min 8 non-trivial chars)" }
+        }
+        if !verify_approval_secret_env(tok_trim) {
+            fail Gen3Error { message: "approval_token verification failed" }
+        }
+        tok_digest = "sha256:${sha256_short(tok_trim, 32u64)}"
+        let rep_p: Vec<bsqlite.OwnedVal> = [sql_text(tok_digest.clone())]
+        let rep = db.query_params("SELECT COUNT(*) FROM fw_approvals WHERE approval_token = ?1", rep_p.view_of())?
+        if !rep.rows.is_empty() && row_i64(rep.rows[0u64], 0u64) > 0i64 {
+            fail Gen3Error { message: "approval_token replay rejected" }
+        }
     }
     let q_p: Vec<bsqlite.OwnedVal> = [sql_text(approval_id.clone())]
     let rs = db.query_params(
@@ -505,10 +527,9 @@ pub fn decide_approval(
     let title = row_str(row, 4u64)
     let detail = row_str(row, 5u64)
     let created_ms = row_i64(row, 7u64)
-    let safe_tok = if dec == "approved" { sanitize_text(tok_trim, 128u64) } else { "" }
     let u_p: Vec<bsqlite.OwnedVal> = [
         sql_text(dec.clone()),
-        sql_text(safe_tok.clone()),
+        sql_text(tok_digest.clone()),
         sql_text(clean_who.clone()),
         sql_int(now),
         sql_text(approval_id.clone()),
@@ -526,11 +547,17 @@ pub fn decide_approval(
         title: title,
         detail: detail,
         status: dec,
-        approval_token: safe_tok,
+        approval_token: tok_digest,
         decided_by: clean_who,
         created_ms: created_ms,
         decided_ms: now,
     }
+}
+
+pub fn approval_project_id(mut db: bsqlite.Database, approval_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(approval_id.clone())]
+    let rs = db.query_params("SELECT project_id FROM fw_approvals WHERE id = ?1 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(row_str(rs.rows[0u64], 0u64)) }
 }
 
 pub fn record_heal_failure(

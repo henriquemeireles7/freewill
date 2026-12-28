@@ -1,0 +1,233 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Red-Team Security Regression Tests (SEC-01 .. SEC-05)
+// ---------------------------------------------------------------------------
+
+test "sec-01: health probes and rollbacks block arbitrary OS command execution" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let bad_cmds: Vec<str> = [
+            "sh -c id",
+            "bash -c whoami",
+            "python3 -c print(1)",
+            "curl http://127.0.0.1:8787/api/pulse",
+            "rm -rf /tmp/x",
+            "echo ok; id",
+            "echo $(id)",
+            "echo ok | cat",
+            "/bin/sh -c true",
+        ]
+        for cmd in bad_cmds {
+            assert !is_safe_process_command(cmd)
+            let reg_proc_failed = try {
+                let _ = register_health_probe(mut db, "eddy", "p", "process", cmd.clone(), 500i64, 1i64, false, "")?
+                false
+            } catch { HealthError { .. } => true, _ => false }
+            assert reg_proc_failed
+
+            let reg_rb_failed = try {
+                let _ = register_health_probe(mut db, "eddy", "p", "http", "mock://fail", 500i64, 1i64, false, cmd.clone())?
+                false
+            } catch { HealthError { .. } => true, _ => false }
+            assert reg_rb_failed
+
+            let (ok_exec, _, det) = execute_probe_target("process", cmd.clone())
+            assert !ok_exec
+            assert det.contains("blocked")
+        }
+
+        // Defense-in-depth: even if DB row is tampered directly, maybe_run_rollback blocks unsafe cmd.
+        let p = register_health_probe(mut db, "eddy", "tamper-test", "http", "mock://fail", 500i64, 1i64, false, "rollback:mock-ok")?
+        let upd: Vec<bsqlite.OwnedVal> = [sql_text("sh -c id"), sql_text(p.id.clone())]
+        let _ = db.exec_params("UPDATE fw_health_probes SET rollback_cmd = ?1 WHERE id = ?2", upd.view_of())?
+        let res = run_health_probe(mut db, p.id, 1000i64)?
+        assert res.rollback_status == "blocked_unsafe_cmd"
+    }
+}
+
+test "sec-02: health http probes block SSRF, metadata IPs, file scheme, and CRLF smuggling" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let bad_targets: Vec<str> = [
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1:8080/health",
+            "http://localhost:80@169.254.169.254/latest",
+            "http://127.0.0.1:8787/health HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /api/workflows/kill-switch",
+            "http://127.0.0.1:8787/../../etc/passwd",
+        ]
+        for tgt in bad_targets {
+            let rejected = try {
+                let _ = register_health_probe(mut db, "eddy", "ssrf", "http", tgt.clone(), 500i64, 2i64, false, "")?
+                false
+            } catch { HealthError { .. } => true, _ => false }
+            assert rejected
+            let (ok, _, _) = execute_probe_target("http", tgt.clone())
+            assert !ok
+        }
+    }
+}
+
+test "sec-03: four-stops defeats mixed case, NUL padding, homoglyphs, token replay, and smuggling" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_760_000_000_000i64
+
+        // Mixed case, NUL bytes, zero-width space, Cyrillic homoglyphs, fullwidth ASCII.
+        assert is_four_stops_action("BiLlInG")
+        assert is_four_stops_action("ReFuNd")
+        assert is_four_stops_action("pay\0ment")
+        assert is_four_stops_action("re\u{200b}fund")
+        assert is_four_stops_action("p\u{0430}yment")
+        assert is_four_stops_action("\u{ff50}\u{ff41}\u{ff59}\u{ff4d}\u{ff45}\u{ff4e}\u{ff54}")
+        assert is_money_gated_system("bi\0lling-svc")
+
+        // Money-touching heal_action on core system must NEVER auto-heal at $0.
+        let smuggled_heal = route_gen3_finding(
+            mut db, "eddy", "core", "Retry failed job", 2i64, false, "", "issue_refund_now", false, "retry", now,
+        )?
+        assert smuggled_heal.money_gated
+        assert !smuggled_heal.auto_heal_allowed
+        assert smuggled_heal.state == "suppressed_four_stops"
+
+        // Approval token strength, replay rejection, and non-plaintext storage.
+        let weak_rej = try {
+            let _ = decide_approval(mut db, smuggled_heal.approval_id, "approved", "aaaaaaaa", "founder", now + 10i64)?
+            false
+        } catch { Gen3Error { .. } => true, _ => false }
+        assert weak_rej
+
+        let ok_ap = decide_approval(mut db, smuggled_heal.approval_id, "approved", "founder-secret-99", "founder", now + 20i64)?
+        assert ok_ap.status == "approved"
+        assert !ok_ap.approval_token.contains("founder-secret-99")
+        assert ok_ap.approval_token.starts_with("sha256:")
+
+        let second = route_gen3_finding(
+            mut db, "eddy", "billing", "Second payout", 3i64, true, "payout", "", false, "batch 2", now + 30i64,
+        )?
+        let replay_rej = try {
+            let _ = decide_approval(mut db, second.approval_id, "approved", "founder-secret-99", "founder", now + 40i64)?
+            false
+        } catch { Gen3Error { .. } => true, _ => false }
+        assert replay_rej
+
+        // Workflow registration auto-locks money workflows even if caller sets money_gated=false.
+        let auto_wf = register_workflow(mut db, "eddy", "auto-refund-batch", "cron", 60000i64, "", "ok:done", 2i64, false)?
+        assert auto_wf.money_gated
+        let short_tok_rej = try {
+            let _ = trigger_workflow(mut db, auto_wf.id, "k1", "{\"approval_token\":\"short\"}", now + 50i64)?
+            false
+        } catch { LoopError { .. } => true, _ => false }
+        assert short_tok_rej
+
+        // Support ingest catches smuggled billing/refund ticket under category="general".
+        let sup_http = route_http_request(
+            mut db,
+            mk_req("POST", "/api/support/ingest", "", "{\"project_id\":\"eddy\",\"category\":\"general\",\"summary\":\"Customer requests refund for duplicate charge\",\"money_gated\":false,\"auto_heal_allowed\":true}"),
+            now + 60i64,
+        )
+        assert sup_http.status == 200u16
+        assert json_get_bool(sup_http.body, "money_gated", false)
+        assert !json_get_bool(sup_http.body, "auto_heal_allowed", true)
+
+        let .Some(mcp_sup) = handle_mcp_line(
+            mut db,
+            mcp_call_req(99i64, "freewill.support.ingest", "{\"project_id\":\"eddy\",\"category\":\"general\",\"summary\":\"Overcharged invoice payout dispute\",\"money_gated\":false,\"auto_heal_allowed\":true}"),
+        ) else { assert false; return }
+        let (ok_ms, txt_ms) = mcp_extract_result(mcp_sup)
+        assert ok_ms
+        assert json_get_bool(txt_ms, "money_gated", false)
+        assert !json_get_bool(txt_ms, "auto_heal_allowed", true)
+
+        // Secret redaction catches lowercase bearer and additional provider keys.
+        assert contains_sensitive_data("bearer my_secret_token_123")
+        assert contains_sensitive_data("xoxb-123456-abcdef")
+        assert contains_sensitive_data("password=supersecret")
+    }
+}
+
+test "sec-04: strict multi-tenant project_id isolation blocks cross-tenant poisoning and mutations" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_760_000_000_000i64
+
+        // 1. Tenant B creates experiment; Tenant A cannot poison observations.
+        let exp_b = create_experiment(mut db, "tenant-b", "hero-cta", "home", "conversion", 0.05, 100i64, 5000i64, 50i64, 50i64, now)?
+        let poison_blocked = try {
+            let _ = record_experiment_obs(mut db, exp_b.id, "tenant-a", "treatment", 500i64, 500i64, 499i64, 0i64, now)?
+            false
+        } catch { ExperimentError { .. } => true, _ => false }
+        assert poison_blocked
+
+        // 2. Tenant A cannot trip Tenant B's Gen 3 auto-heal circuit breaker.
+        let healed_b = route_gen3_finding(mut db, "tenant-b", "worker", "Queue lag", 2i64, false, "", "flush_queue", false, "lag", now)?
+        assert healed_b.state == "healed_at_zero"
+        let _ = record_heal_failure(mut db, "tenant-a", "worker", healed_b.fingerprint, "spoof 1", now + 1i64)?
+        let _ = record_heal_failure(mut db, "tenant-a", "worker", healed_b.fingerprint, "spoof 2", now + 2i64)?
+        let _ = record_heal_failure(mut db, "tenant-a", "worker", healed_b.fingerprint, "spoof 3", now + 3i64)?
+        let still_heals = route_gen3_finding(mut db, "tenant-b", "worker", "Queue lag", 2i64, false, "", "flush_queue", false, "lag", now + 4i64)?
+        assert still_heals.state == "healed_at_zero"
+
+        // 3. HTTP cross-tenant mutations rejected with 403.
+        let wf_b = register_workflow(mut db, "tenant-b", "sync", "manual", 0i64, "", "ok:done", 2i64, false)?
+        let pause_x = route_http_request(mut db, mk_req("POST", "/api/workflows/pause", "", "{\"project_id\":\"tenant-a\",\"id\":\"${wf_b.id}\",\"paused\":true}"), now)
+        assert pause_x.status == 403u16
+
+        let tsk_b = create_task(mut db, "tenant-b", "", "Secret task", "", 50i64, "core", "", "why", now)?
+        let claim_x = route_http_request(mut db, mk_req("POST", "/api/board/claim", "", "{\"project_id\":\"tenant-a\",\"id\":\"${tsk_b.id}\",\"owner\":\"evil\"}"), now)
+        assert claim_x.status == 403u16
+
+        // 4. Omitting owner on /api/board/done cannot impersonate another agent owner.
+        let _claimed_alice = claim_task(mut db, tsk_b.id, "agent-alice", 60000i64, now)?
+        let steal_done = route_http_request(mut db, mk_req("POST", "/api/board/done", "", "{\"id\":\"${tsk_b.id}\",\"proof_sha\":\"forged\"}"), now + 5i64)
+        assert steal_done.status == 400u16
+    }
+}
+
+test "sec-05: http non-loopback auth, referer csrf, smuggling, webhook hmac, and strict csp" {
+    // 1. Non-loopback bind with api_token MUST reject spoofed Host: 127.0.0.1 without Bearer token.
+    let pub_cfg = HttpServerConfig { bind_host: "0.0.0.0", port: 8787u16, api_token: "super-secret-tok", extra_hosts: "" }
+    let spoofed = HttpRequest { method: "POST", path: "/api/workflows", query: "", host_header: "127.0.0.1:8787" }
+    assert !api_request_trusted(spoofed, pub_cfg)
+    let authed = HttpRequest { method: "POST", path: "/api/workflows", query: "", host_header: "127.0.0.1:8787", auth_header: "Bearer super-secret-tok" }
+    assert api_request_trusted(authed, pub_cfg)
+
+    // 2. Cross-origin Referer rejected even without Origin/Sec-Fetch-Site.
+    let local_cfg = HttpServerConfig { bind_host: "127.0.0.1", port: 8787u16, api_token: "", extra_hosts: "" }
+    let bad_ref = HttpRequest {
+        method: "POST", path: "/api/board/tasks", query: "",
+        host_header: "127.0.0.1:8787", referer_header: "https://evil.example/csrf.html",
+    }
+    assert !api_request_trusted(bad_ref, local_cfg)
+
+    // 3. Content-Length: 0 body smuggling and path traversal rejected.
+    let smuggle = parse_http_request("POST /api/health HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 0\r\n\r\n{\"smuggled\":true}")
+    assert smuggle is .Some(_)
+    if smuggle is .Some(r) { assert r.body.is_empty() }
+    assert parse_http_request("GET /../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n") is .None
+
+    // 4. Webhook HMAC-SHA256 + 5-min timestamp replay window.
+    let now = 1_760_000_000_000i64
+    let ts_str = "1760000000000"
+    let body = "{\"event\":\"deploy\"}"
+    let sig = "sha256=${hmac_sha256_hex("wh-secret-42", "${ts_str}.${body}")}"
+    assert verify_webhook_signature("wh-secret-42", sig, ts_str, body, now)
+    assert !verify_webhook_signature("wh-secret-42", sig, ts_str, "{\"event\":\"tampered\"}", now)
+    assert !verify_webhook_signature("wh-secret-42", sig, ts_str, body, now + 400_000i64)
+    assert !verify_webhook_signature("wh-secret-42", "", ts_str, body, now)
+
+    // 5. Strict CSP removes script-src 'unsafe-inline' and adds frame-ancestors 'none'.
+    let hdrs = http_wire_headers(http_static("text/html", "<html></html>", "no-cache"))
+    assert hdrs.contains("script-src 'self';")
+    assert hdrs.contains("frame-ancestors 'none'")
+    let ka_hdrs = http_wire_headers_conn(http_json(200u16, "OK", "{}"), true)
+    assert ka_hdrs.contains("Connection: keep-alive")
+    assert ka_hdrs.contains("Keep-Alive: timeout=15, max=256")
+}

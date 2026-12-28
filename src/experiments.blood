@@ -279,6 +279,14 @@ pub fn record_experiment_obs(
     assigned: i64, visitors: i64, conversions: i64, revenue_cents: i64, now: i64,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, ExperimentError } {
     validate_exp_project(project_id)?
+    let chk_p: Vec<bsqlite.OwnedVal> = [sql_text(experiment_id.clone())]
+    let chk = db.query_params("SELECT project_id FROM fw_experiments WHERE id = ?1 LIMIT 1", chk_p.view_of())?
+    if chk.rows.is_empty() {
+        fail ExperimentError { message: "experiment not found" }
+    }
+    if row_str(chk.rows[0u64], 0u64) != project_id {
+        fail ExperimentError { message: "cross-project experiment observation rejected" }
+    }
     let clean_arm = ascii_lower(arm.trim())
     if clean_arm != "control" && clean_arm != "treatment" {
         fail ExperimentError { message: "arm must be control or treatment" }
@@ -299,15 +307,27 @@ pub fn record_experiment_obs(
     id
 }
 
-priv fn load_arm_totals(mut db: bsqlite.Database, experiment_id: str, arm: str) -> ArmTotals needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(experiment_id.clone()), sql_text(arm.clone())]
+priv fn load_arm_totals(mut db: bsqlite.Database, experiment_id: str, project_id: str, arm: str) -> ArmTotals needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(experiment_id.clone()), sql_text(project_id.clone()), sql_text(arm.clone())]
     let rs = db.query_params(
-        "SELECT COALESCE(SUM(assigned), 0), COALESCE(SUM(visitors), 0), COALESCE(SUM(conversions), 0) FROM fw_exp_observations WHERE experiment_id = ?1 AND arm = ?2",
+        "SELECT COALESCE(SUM(assigned), 0), COALESCE(SUM(visitors), 0), COALESCE(SUM(conversions), 0) FROM fw_exp_observations WHERE experiment_id = ?1 AND project_id = ?2 AND arm = ?3",
         p.view_of(),
     )?
     if rs.rows.is_empty() { return ArmTotals {} }
     let r = rs.rows[0u64]
     ArmTotals { assigned: row_i64(r, 0u64), visitors: row_i64(r, 1u64), conversions: row_i64(r, 2u64) }
+}
+
+pub fn experiment_project_id(mut db: bsqlite.Database, experiment_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(experiment_id.clone())]
+    let rs = db.query_params("SELECT project_id FROM fw_experiments WHERE id = ?1 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(row_str(rs.rows[0u64], 0u64)) }
+}
+
+pub fn axiom_project_id(mut db: bsqlite.Database, axiom_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(axiom_id.clone())]
+    let rs = db.query_params("SELECT project_id FROM fw_axioms WHERE id = ?1 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(row_str(rs.rows[0u64], 0u64)) }
 }
 
 priv fn beta_win_prob(c_vis: i64, c_conv: i64, t_vis: i64, t_conv: i64) -> f64 {
@@ -356,8 +376,8 @@ pub fn evaluate_experiment(
     )?
     if rs.rows.is_empty() { fail ExperimentError { message: "experiment not found" } }
     let exp = row_to_experiment(rs.rows[0u64])
-    let ctrl = load_arm_totals(mut db, experiment_id, "control")?
-    let trt = load_arm_totals(mut db, experiment_id, "treatment")?
+    let ctrl = load_arm_totals(mut db, experiment_id, exp.project_id, "control")?
+    let trt = load_arm_totals(mut db, experiment_id, exp.project_id, "treatment")?
     let srm = evaluate_srm(ctrl.assigned, trt.assigned, exp.control_weight, exp.treatment_weight)
     let c_rate = if ctrl.visitors > 0i64 { ctrl.conversions.to_f64() / ctrl.visitors.to_f64() } else { 0.0 }
     let t_rate = if trt.visitors > 0i64 { trt.conversions.to_f64() / trt.visitors.to_f64() } else { 0.0 }

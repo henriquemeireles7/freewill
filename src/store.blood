@@ -13,18 +13,19 @@ pub fn store_busy_backoff(attempt: i64) needs { std.sys.Clock } {
 
 priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let cur = db.query("PRAGMA journal_mode")?
-    if !cur.rows.is_empty() && ascii_lower(row_str(cur.rows[0u64], 0u64)) == "wal" {
-        return
+    if cur.rows.is_empty() || ascii_lower(row_str(cur.rows[0u64], 0u64)) != "wal" {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
     }
-    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000")?
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_workflows','fw_tasks','fw_otel_spans','fw_experiments','fw_gen3_findings','fw_health_probes','fw_rollbacks')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 7i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('fw_workflows','fw_tasks','fw_otel_spans','fw_experiments','fw_gen3_findings','fw_health_probes','fw_rollbacks')) OR (type = 'index' AND name IN ('idx_fw_spans_rollup','idx_fw_tasks_proj_prio'))")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 9i64 {
         return
     }
     let ddl = """
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS fw_control (
             scope TEXT PRIMARY KEY,
             active INTEGER NOT NULL DEFAULT 0,
@@ -98,6 +99,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             closed_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_fw_tasks_proj_status ON fw_tasks(project_id, status, priority DESC, updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_tasks_proj_prio ON fw_tasks(project_id, priority DESC, updated_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_fw_tasks_owner ON fw_tasks(owner, status);
         CREATE INDEX IF NOT EXISTS idx_fw_tasks_parent ON fw_tasks(parent_id);
 
@@ -131,6 +133,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             ts_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_fw_spans_proj_svc ON fw_otel_spans(project_id, service, ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_spans_rollup ON fw_otel_spans(project_id, service, duration_ms, status);
         CREATE INDEX IF NOT EXISTS idx_fw_spans_trace ON fw_otel_spans(trace_id);
 
         CREATE TABLE IF NOT EXISTS fw_otel_metrics (
@@ -313,11 +316,20 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             ts_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_fw_rollbacks_proj ON fw_rollbacks(project_id, ts_ms DESC);
+        COMMIT;
     """
     let _ = db.exec(ddl)?
 }
 
-pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn open_rw_keyed(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let key_res = try std.crypto.SipKey.random()
+    match key_res {
+        .Ok(k) => bsqlite.Database.open_rw_with_key(db_path, k)?
+        .Err(_) => bsqlite.Database.open_rw(db_path)?
+    }
+}
+
+pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     if db_path == ":memory:" {
         let db = bsqlite.Database.open_memory_rw()?
         let res = try init_schema(mut db)
@@ -336,7 +348,7 @@ pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails {
     } catch {
         std.NotFound { .. } | std.sys.IoError { .. } => false
     }
-    let db = bsqlite.Database.open_rw(db_path)?
+    let db = open_rw_keyed(db_path)?
     db.set_busy_timeout(std.time.millis(5000i64))
     let res = try enable_wal(mut db)
     if res is .Ok(_) {
@@ -349,7 +361,7 @@ pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails {
     db
 }
 
-pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let attempt: i64 = 0i64
     while attempt < STORE_BUSY_TRIES {
         match move try open_store(db_path) {

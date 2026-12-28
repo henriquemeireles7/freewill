@@ -237,7 +237,7 @@ priv fn dispatch_gen3(
     cmd: str,
     args: [str],
     ts: i64,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if cmd == "gen3-spec" {
         let spec: Gen3SystemSpec = describe_gen3_system(oeg_arg_str(args, 0u64, "core"))
         let _flags = (is_four_stops_action(oeg_arg_str(args, 1u64, "")), is_money_gated_system(spec.system_id))

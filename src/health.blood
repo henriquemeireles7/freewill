@@ -115,42 +115,65 @@ priv fn rollback_from_row(row: bsqlite.OutRow) -> RollbackRecord {
     }
 }
 
-priv fn has_alpha_token(lower: str, needle: str) -> bool {
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= lower.len() {
-        let is_sep = if i == lower.len() {
-            true
-        } else {
-            let b = lower.byte(i)
-            !(b >= 'a' && b <= 'z')
-        }
-        if is_sep {
-            if i > start && lower[start..i].clone() == needle {
-                return true
-            }
-            start = i + 1u64
-        }
-        i += 1u64
-    }
-    false
-}
-
 priv fn is_rollback_money_blocked(money_gated: bool, rollback_cmd: str) -> bool {
     if money_gated { return true }
-    let lower = ascii_lower(rollback_cmd)
-    if lower.contains("payment") || lower.contains("refund") || lower.contains("price") {
+    contains_four_stops_signal(rollback_cmd)
+}
+
+priv fn has_shell_metachar(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 || b == ';' || b == '|' || b == '&' || b == '$'
+            || b == '`' || b == '(' || b == ')' || b == '{' || b == '}' || b == '<'
+            || b == '>' || b == '\'' || b == '"' || b == '\\' || b == '*' || b == '?'
+            || b == '~' || b == '!'
+        {
+            return true
+        }
+    }
+    s.contains("..")
+}
+
+/// Strict allowlist for local health probes and non-money auto-rollback commands.
+/// Prevents arbitrary OS command execution (sh, bash, python, curl, rm, etc.).
+pub fn is_safe_process_command(cmdline: str) -> bool {
+    let trimmed = cmdline.trim()
+    if trimmed.is_empty() || trimmed.len() > 256u64 || has_shell_metachar(trimmed) {
+        return false
+    }
+    let tokens = split_command_tokens(trimmed)
+    if tokens.is_empty() || tokens.len() > 8u64 { return false }
+    let bin = tokens[0u64].clone()
+    if bin.contains("/") { return false }
+    if bin == "echo" || bin == "true" || bin == "false" || bin == "pgrep" {
         return true
     }
-    if lower.contains("payout") || lower.contains("billing") {
-        return true
+    if bin == "freewill" {
+        return tokens.len() >= 2u64 && (tokens[1u64] == "doctor" || tokens[1u64] == "pulse" || tokens[1u64] == "version")
     }
-    has_alpha_token(lower, "ad") || has_alpha_token(lower, "ads")
+    if bin == "systemctl" {
+        return tokens.len() >= 2u64 && (tokens[1u64] == "is-active" || tokens[1u64] == "status" || tokens[1u64] == "restart")
+    }
+    if bin == "launchctl" {
+        return tokens.len() >= 2u64 && (tokens[1u64] == "list" || tokens[1u64] == "kickstart")
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
 // Target Execution (HTTP Loopback, Process & Deterministic Mocks)
 // ---------------------------------------------------------------------------
+
+priv fn is_clean_http_path(path: str) -> bool {
+    if path.is_empty() || path.byte(0u64) != '/' || path.contains("..") { return false }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == '<' || b == '>' || b == '"' || b == '\\' || b == '#' {
+            return false
+        }
+    }
+    true
+}
 
 priv fn parse_local_http_target(target: str) -> Option<(u16, str)> {
     let rest = if target.starts_with("http://127.0.0.1:") {
@@ -162,12 +185,22 @@ priv fn parse_local_http_target(target: str) -> Option<(u16, str)> {
     }
     let slash_idx = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
     let port_str = rest[0u64..slash_idx].clone()
+    if port_str.is_empty() || port_str.contains("@") { return .None }
     let path = if slash_idx < rest.len() { rest[slash_idx..rest.len()].clone() } else { "/" }
+    if !is_clean_http_path(path) { return .None }
     let port_u64 = try { std.num.parse_u64(port_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
     if port_u64 == 0u64 || port_u64 > 65535u64 {
         return .None
     }
     .Some((port_u64.to_u16(), path))
+}
+
+priv fn is_valid_http_probe_target(target: str) -> bool {
+    let t = target.trim()
+    if t == "mock://ok" || t == "mock://fail" || t.starts_with("mock://slow:") {
+        return !has_shell_metachar(t)
+    }
+    parse_local_http_target(t) is .Some(_)
 }
 
 priv fn http_status_ok(resp: str) -> bool {
@@ -228,6 +261,9 @@ priv fn split_command_tokens(cmdline: str) -> Vec<str> {
 }
 
 priv fn run_process_command(cmdline: str, timeout_ns: u64) -> (bool, i64, str) needs { std.sys.Clock, std.sys.Process } {
+    if !is_safe_process_command(cmdline) {
+        return (false, 0i64, "blocked unsafe process command")
+    }
     let tokens = split_command_tokens(cmdline)
     if tokens.is_empty() {
         return (false, 0i64, "empty command")
@@ -306,9 +342,19 @@ pub fn register_health_probe(
     if clean_kind != "http" && clean_kind != "process" {
         fail HealthError { message: "invalid probe kind" }
     }
+    if clean_kind == "http" && !is_valid_http_probe_target(target) {
+        fail HealthError { message: "unsupported or unsafe http probe target" }
+    }
+    if clean_kind == "process" && !target.trim().starts_with("mock://") && !is_safe_process_command(target) {
+        fail HealthError { message: "disallowed process probe command" }
+    }
     let slo = if slo_latency_ms > 0i64 { slo_latency_ms } else { 500i64 }
     let thresh = if fail_threshold > 0i64 { fail_threshold } else { 2i64 }
     let clean_rb = sanitize_text(rollback_cmd, 256u64)
+    if !clean_rb.is_empty() && !clean_rb.starts_with("rollback:") && !is_rollback_money_blocked(money_gated, rollback_cmd) && !is_safe_process_command(rollback_cmd) {
+        fail HealthError { message: "disallowed rollback command" }
+    }
+    let eff_money = money_gated || contains_four_stops_signal(name) || contains_four_stops_signal(rollback_cmd)
     let id = make_id("prb")
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(id.clone()),
@@ -319,7 +365,7 @@ pub fn register_health_probe(
         sql_int(slo),
         sql_int(thresh),
         sql_int(0i64),
-        sql_bool(money_gated),
+        sql_bool(eff_money),
         sql_text(clean_rb.clone()),
         sql_text("unknown"),
         sql_int(0i64),
@@ -338,7 +384,7 @@ pub fn register_health_probe(
         slo_latency_ms: slo,
         fail_threshold: thresh,
         consecutive_fails: 0i64,
-        money_gated: money_gated,
+        money_gated: eff_money,
         rollback_cmd: clean_rb,
         last_status: "unknown",
         last_latency_ms: 0i64,
@@ -463,6 +509,8 @@ priv fn maybe_run_rollback(
         (false, "blocked_four_stops", "blocked by Four-Stops money lock")
     } else if cmd == "rollback:mock-ok" {
         (true, "executed", "mock rollback executed")
+    } else if !is_safe_process_command(cmd) {
+        (false, "blocked_unsafe_cmd", "blocked disallowed rollback command")
     } else {
         let (ok, _, out_txt) = run_process_command(cmd, 5_000_000_000u64)
         (true, if ok { "executed" } else { "failed" }, out_txt)
@@ -580,6 +628,12 @@ pub fn list_rollbacks(mut db: bsqlite.Database, project_id: str) -> Vec<Rollback
         out.push(rollback_from_row(row))
     }
     out
+}
+
+pub fn probe_project_id(mut db: bsqlite.Database, probe_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(probe_id.clone())]
+    let rs = db.query_params("SELECT project_id FROM fw_health_probes WHERE id = ?1 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(row_str(rs.rows[0u64], 0u64)) }
 }
 
 pub fn resolve_incident(
