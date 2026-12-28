@@ -228,3 +228,31 @@ test "dispatch_board handles cli commands cleanly" {
         assert unknown.is_none()
     }
 }
+
+
+test "search_tasks global priority index stays fast on huge board" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let i: i64 = 0i64
+        while i < 2000i64 {
+            let proj = if i % 2i64 == 0i64 { "p_even" } else { "p_odd" }
+            let p: Vec<bsqlite.OwnedVal> = [
+                sql_text("tsk_big_${i}"),
+                sql_text(proj),
+                sql_text("Huge board task ${i}"),
+                sql_int(i % 100i64),
+                sql_int(1700000000000i64 + i),
+                sql_int(1700000000000i64 + i),
+            ]
+            let _ = db.exec_params("INSERT INTO fw_tasks (id, project_id, title, status, priority, created_ms, updated_ms) VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6)", p.view_of())?
+            i += 1i64
+        }
+        let _ = db.exec("COMMIT")?
+        let res = search_tasks(mut db, "", "", "", "", "", 25i64)?
+        assert res.total == 2000i64
+        assert res.tasks.len() == 25u64
+        assert res.tasks[0u64].priority == 99i64
+    }
+}
