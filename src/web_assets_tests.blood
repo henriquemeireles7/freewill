@@ -1,8 +1,8 @@
 namespace freewill
 
-test "web assets list and lookup all five embedded paths" {
+test "web assets list and lookup all seven embedded paths" {
     let paths = list_web_asset_paths()
-    assert paths.len() == 5u64
+    assert paths.len() == 7u64
     for p in paths {
         let opt = get_web_asset(p)
         assert opt is .Some(_)
@@ -31,6 +31,11 @@ test "web assets include required Mission Control UI markers" {
         assert a.body.contains("view-otel")
         assert a.body.contains("view-experiments")
         assert a.body.contains("view-gen3")
+        assert a.body.contains("view-crm-contacts")
+        assert a.body.contains("view-crm-accounts")
+        assert a.body.contains("view-crm-pipeline")
+        assert a.body.contains("view-crm-tickets")
+        assert a.body.contains("crm-dialog")
     }
 
     let css = get_web_asset("/styles.css")
@@ -58,6 +63,17 @@ test "web assets include required Mission Control UI markers" {
         assert a.body.contains("preloadAllViews")
         assert a.body.contains("Promise.allSettled")
         assert a.body.contains("four_stops_gate")
+        assert a.body.contains("/crm.js")
+        assert a.body.contains("/crm.css")
+    }
+
+    let crm_css = get_web_asset("/crm.css")
+    assert crm_css is .Some(_)
+    if crm_css is .Some(a) {
+        assert a.content_type == "text/css; charset=utf-8"
+        assert a.body.contains(".crm-kanban")
+        assert !a.body.contains("@import")
+        assert !a.body.contains("url(")
     }
 
     let svg = get_web_asset("/favicon.svg")
@@ -73,9 +89,39 @@ test "embedded web assets match web directory files byte for byte" {
         let html_disk = std.sys.Fs.read_text("web/index.html")?
         let css_disk = std.sys.Fs.read_text("web/styles.css")?
         let js_disk = std.sys.Fs.read_text("web/app.js")?
+        let crm_disk = std.sys.Fs.read_text("web/crm.js")?
+        let crm_css_disk = std.sys.Fs.read_text("web/crm.css")?
         assert web_asset_index_html() == html_disk
         assert web_asset_styles_css() == css_disk
         assert web_asset_app_js() == js_disk
+        assert web_asset_crm_js() == crm_disk
+        assert web_asset_crm_css() == crm_css_disk
+    }
+}
+
+test "crm screens use real crm routes and never inject html" {
+    let crm = get_web_asset("/crm.js")
+    assert crm is .Some(_)
+    if crm is .Some(a) {
+        assert a.content_type == "application/javascript; charset=utf-8"
+        assert a.body.contains("textContent")
+        assert !a.body.contains("innerHTML")
+        assert !a.body.contains("outerHTML")
+        assert !a.body.contains("insertAdjacentHTML")
+        assert !a.body.contains("document.write")
+        assert !a.body.contains("eval(")
+        assert !a.body.contains("new Function")
+        assert a.body.contains("/api/crm/contacts")
+        assert a.body.contains("/api/crm/timeline")
+        assert a.body.contains("/api/crm/consents/check")
+        assert a.body.contains("/api/crm/accounts")
+        assert a.body.contains("/api/crm/pipelines")
+        assert a.body.contains("/api/crm/deals")
+        assert a.body.contains("/api/crm/forecast")
+        assert a.body.contains("/api/crm/tickets")
+        assert a.body.contains("/api/crm/tickets/csat/summary")
+        assert a.body.contains("four_stops_approval_required")
+        assert !a.body.contains("/api/approvals/decide")
     }
 }
 
@@ -85,7 +131,7 @@ test "dispatch_ui_check handles ui-assets command and ignores unknown" {
     assert hit is .Some(_)
     if hit is .Some(json) {
         assert json.contains("\"ok\":true")
-        assert json.contains("\"count\":5")
+        assert json.contains("\"count\":7")
         assert json.contains("\"/index.html\"")
     }
     assert dispatch_ui_check("other-cmd", empty.view_of()) is .None

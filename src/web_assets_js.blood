@@ -384,7 +384,32 @@ pub fn web_asset_app_js() -> str {
     markViewLoaded("gen3");
   }
 
-  function loadView(viewName) {
+  // CRM screens hold PII, so crm.js loads on first use and never during preload or the 15s auto-sync.
+  let crmScript = null;
+  function loadCrm(viewName) {
+    if (!crmScript) {
+      // CRM code and styles stay off the first paint; both load in parallel on the first CRM visit.
+      const fetchAsset = (tag, attrs, path) => new Promise((resolve, reject) => {
+        const el = document.createElement(tag);
+        Object.assign(el, attrs);
+        el.onload = resolve;
+        el.onerror = () => { el.remove(); reject(new Error(`could not load ${path}`)); };
+        document.head.append(el);
+      });
+      crmScript = Promise.all([
+        fetchAsset("link", { rel: "stylesheet", href: "/crm.css" }, "/crm.css"),
+        fetchAsset("script", { src: "/crm.js" }, "/crm.js"),
+      ]).catch((err) => { crmScript = null; throw err; })
+        .finally(() => document.documentElement.setAttribute("data-crm-assets", "true"));
+    }
+    return crmScript.then(() => window.FreewillCrm.load(viewName)).catch((err) => {
+      const root = document.querySelector(`#view-${viewName} [data-crm-root]`);
+      if (root) root.textContent = `CRM screens unavailable: ${err.message}. Use Refresh to retry.`;
+    });
+  }
+
+  function loadView(viewName, auto) {
+    if (viewName.startsWith("crm-")) return auto ? Promise.resolve() : loadCrm(viewName);
     if (viewName === "overview") return loadApprovals();
     if (viewName === "loops") return loadLoops();
     if (viewName === "board") return loadBoard();
@@ -394,8 +419,8 @@ pub fn web_asset_app_js() -> str {
     return Promise.resolve();
   }
 
-  async function syncActiveView() {
-    await Promise.allSettled([loadPulse(), loadView(state.view)]);
+  async function syncActiveView(auto) {
+    await Promise.allSettled([loadPulse(), loadView(state.view, auto === true)]);
   }
 
   async function preloadAllViews() {
@@ -536,13 +561,15 @@ pub fn web_asset_app_js() -> str {
     });
   }
 
+  window.FreewillMC = { api, showToast, switchView };
+
   let savedTheme = "dark";
   try { savedTheme = localStorage.getItem("freewill_theme") || "dark"; } catch (err) { state.storageWarning = String(err); }
   applyTheme(savedTheme);
   bindEvents();
   pushActivity("Mission Control initialized");
   preloadAllViews();
-  setInterval(syncActiveView, 15000);
+  setInterval(() => syncActiveView(true), 15000);
 })();
 "###
 }

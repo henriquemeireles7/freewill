@@ -59,6 +59,12 @@ pub fn web_asset_index_html() -> str {
         <button class="nav-item" type="button" data-view="otel"><span class="nav-code mono">04</span><span class="nav-label">OTel Telemetry</span></button>
         <button class="nav-item" type="button" data-view="experiments"><span class="nav-code mono">05</span><span class="nav-label">Experiments &amp; Axioms</span></button>
         <button class="nav-item" type="button" data-view="gen3"><span class="nav-code mono">06</span><span class="nav-label">Gen 3 &amp; Health</span></button>
+        <div class="nav-heading nav-heading-crm">Customers</div>
+        <button class="nav-item" type="button" data-view="crm-contacts"><span class="nav-code mono">07</span><span class="nav-label">Contacts</span></button>
+        <button class="nav-item" type="button" data-view="crm-accounts"><span class="nav-code mono">08</span><span class="nav-label">Accounts</span></button>
+        <button class="nav-item" type="button" data-view="crm-pipeline"><span class="nav-code mono">09</span><span class="nav-label">Deal Pipeline</span></button>
+        <button class="nav-item" type="button" data-view="crm-tickets"><span class="nav-code mono">10</span><span class="nav-label">Ticket Queue</span></button>
+        <label class="crm-project"><span>CRM project</span><input id="crm-project" type="text" value="freewill" maxlength="64" autocomplete="off" spellcheck="false"></label>
         <div class="sidebar-footer">
           <div class="mono meta-line">Engine <span id="meta-version">freewill 0.1.0</span></div>
           <div class="mono meta-line">Last Sync <span id="meta-sync">--:--:--</span></div>
@@ -230,9 +236,90 @@ pub fn web_asset_index_html() -> str {
             </section>
           </div>
         </section>
+        <section id="view-crm-contacts" class="view" aria-labelledby="h-crm-contacts" data-crm-view hidden>
+          <div class="view-header">
+            <div><h1 id="h-crm-contacts">Contacts</h1><p class="view-desc">Customer profile, linked identities, channel consent, related deals and tickets, and the unified activity timeline.</p></div>
+            <span class="endpoint-tag mono">GET /api/crm/contacts</span>
+          </div>
+          <section class="panel">
+            <form id="crm-contact-lookup" class="crm-lookup" role="search" aria-label="Find a contact">
+              <label class="field"><span>Identity type</span><select id="crm-lookup-kind"><option value="id">Contact ID</option></select></label>
+              <label class="field crm-grow"><span>Exact value</span><input id="crm-lookup-value" type="search" autocomplete="off" spellcheck="false" required maxlength="320"></label>
+              <div class="form-actions"><button type="submit" class="btn btn-primary">Open Contact</button></div>
+            </form>
+          </section>
+          <div id="crm-contact-body" class="crm-body" data-crm-root aria-live="polite"><div class="crm-state" role="status">Loading CRM screens&hellip;</div></div>
+        </section>
+
+        <section id="view-crm-accounts" class="view" aria-labelledby="h-crm-accounts" data-crm-view hidden>
+          <div class="view-header">
+            <div><h1 id="h-crm-accounts">Accounts</h1><p class="view-desc">Companies with their linked contacts, owner, lifetime-value revenue rollup and typed custom fields.</p></div>
+            <span class="endpoint-tag mono">GET /api/crm/accounts</span>
+          </div>
+          <div class="crm-split">
+            <section class="panel crm-split-list">
+              <div class="panel-head"><h2>All Accounts</h2></div>
+              <div class="crm-filters">
+                <label class="field"><span>Lifecycle</span><select id="crm-acct-lifecycle"><option value="">Any lifecycle</option><option value="prospect">Prospect</option><option value="customer">Customer</option><option value="churned">Churned</option></select></label>
+                <label class="field"><span>Owner</span><input id="crm-acct-owner" type="search" autocomplete="off" maxlength="128"></label>
+                <label class="field"><span>Tag</span><input id="crm-acct-tag" type="search" autocomplete="off" maxlength="48"></label>
+              </div>
+              <div id="crm-account-list" data-crm-root aria-live="polite"><div class="crm-state" role="status">Loading CRM screens&hellip;</div></div>
+            </section>
+            <div id="crm-account-detail" class="crm-body" aria-live="polite"></div>
+          </div>
+        </section>
+
+        <section id="view-crm-pipeline" class="view" aria-labelledby="h-crm-pipeline" data-crm-view hidden>
+          <div class="view-header">
+            <div><h1 id="h-crm-pipeline">Deal Pipeline</h1><p class="view-desc">Open deals by stage with value and win probability, a weighted forecast checked against won revenue, and deals that went stale.</p></div>
+            <div class="header-actions crm-filters">
+              <label class="field"><span>Pipeline</span><select id="crm-pipe-select"></select></label>
+              <label class="field"><span>Forecast currency</span><select id="crm-pipe-currency"></select></label>
+            </div>
+          </div>
+          <section class="panel">
+            <div class="panel-head"><h2>Forecast</h2><span class="endpoint-tag mono">GET /api/crm/forecast</span></div>
+            <div id="crm-forecast" class="crm-forecast" aria-live="polite"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><h2>Open Deals by Stage</h2><span class="endpoint-tag mono">GET /api/crm/deals?status=open</span></div>
+            <p id="crm-kanban-note" class="crm-note" role="status"></p>
+            <div id="crm-kanban" class="crm-kanban" data-crm-root tabindex="0" aria-label="Deal pipeline board, scroll horizontally for more stages"><div class="crm-state" role="status">Loading CRM screens&hellip;</div></div>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><h2>Stale Deals</h2><span class="endpoint-tag mono">GET /api/crm/deals/stale</span></div>
+            <div id="crm-stale" aria-live="polite"></div>
+          </section>
+        </section>
+
+        <section id="view-crm-tickets" class="view" aria-labelledby="h-crm-tickets" data-crm-view hidden>
+          <div class="view-header">
+            <div><h1 id="h-crm-tickets">Ticket Queue</h1><p class="view-desc">Support tickets ordered by priority and resolution due time, with SLA breach flags, assignees, Four-Stops locks and CSAT.</p></div>
+            <span class="endpoint-tag mono">GET /api/crm/tickets</span>
+          </div>
+          <section class="panel">
+            <div class="panel-head"><h2>Customer Satisfaction</h2><span class="endpoint-tag mono">GET /api/crm/tickets/csat/summary</span></div>
+            <div id="crm-csat" class="crm-csat" aria-live="polite"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><h2>Queue</h2><span id="crm-tk-count" class="crm-note mono" role="status"></span></div>
+            <div class="crm-filters">
+              <label class="field"><span>Status</span><select id="crm-tk-status"><option value="active" selected>Active (not solved)</option><option value="">All statuses</option><option value="new">New</option><option value="open">Open</option><option value="pending">Pending</option><option value="on_hold">On hold</option><option value="solved">Solved</option><option value="closed">Closed</option></select></label>
+              <label class="field"><span>Priority</span><select id="crm-tk-priority"><option value="">Any priority</option><option value="urgent">Urgent</option><option value="high">High</option><option value="normal">Normal</option><option value="low">Low</option></select></label>
+              <label class="field"><span>Assignee</span><input id="crm-tk-assignee" type="search" autocomplete="off" maxlength="128"></label>
+              <label class="check-field"><input id="crm-tk-breached" type="checkbox"><span>SLA breached only</span></label>
+            </div>
+            <div id="crm-ticket-table" data-crm-root aria-live="polite"><div class="crm-state" role="status">Loading CRM screens&hellip;</div></div>
+          </section>
+        </section>
       </main>
     </div>
   </div>
+  <dialog id="crm-dialog" class="crm-dialog" aria-labelledby="crm-dialog-title">
+    <div class="crm-dialog-head"><h2 id="crm-dialog-title">Record</h2><button id="crm-dialog-close" class="icon-btn" type="button" aria-label="Close dialog"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="square"/></svg></button></div>
+    <div id="crm-dialog-body" class="crm-dialog-body"></div>
+  </dialog>
   <script src="/app.js" defer></script>
 </body>
 </html>
