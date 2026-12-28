@@ -1,0 +1,27 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Customer Support: Tickets on Threads, SLA Timers, Macros & CSAT
+// ---------------------------------------------------------------------------
+
+pub fn init_crm_support_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("SELECT 1")?
+}
+
+pub fn route_crm_support(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if !req.path.starts_with("/api/crm/tickets") { return .None }
+    .None
+}
+
+pub fn push_tools_crm_support(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    let _ = tools.len()
+}
+
+pub fn dispatch_mcp_crm_support(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !name.starts_with("freewill.crm_ticket") { return .None }
+    .None
+}

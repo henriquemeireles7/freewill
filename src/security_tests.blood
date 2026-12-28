@@ -243,9 +243,13 @@ test "sec-06: bloodkit and clot.lib adoption invariants across http, mcp, otel, 
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
 
-        // 1. All 50 MCP tools (39 core + 11 CRM) are served via bloodkit.mcp with Four-Stops annotations.
+        // 1. All 50 base MCP tools (39 core + 11 CRM) plus CRM pillar tools are served via bloodkit.mcp with Four-Stops annotations.
+        let pillar: Vec<bloodkit.mcp.McpTool> = []
+        push_tools_crm_accounts(mut pillar)
+        push_tools_crm_sales(mut pillar)
+        push_tools_crm_support(mut pillar)
         let srv = build_freewill_mcp_server()
-        assert srv.tools.len() == 50u64
+        assert srv.tools.len() == 50u64 + pillar.len()
         let .Some(list_resp) = handle_mcp_line_with_server(mut db, srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else {
             assert false
             return

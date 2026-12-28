@@ -314,7 +314,10 @@ pub fn route_crm_api(
     if route_crm_inbox_segments(mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
     if route_crm_campaigns(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_ms_val, now_s) is .Some(res) { return .Some(res) }
     if route_crm_attr_gdpr(mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
-    route_crm_feedback_ref_content(mut ops_db, mut crm_db, proj, req, c, now_s)
+    if route_crm_feedback_ref_content(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
+    if route_crm_accounts(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
+    if route_crm_sales(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
+    route_crm_support(mut ops_db, mut crm_db, proj, req, c, now_s)
 }
 
 // ---------------------------------------------------------------------------
@@ -332,6 +335,9 @@ pub fn push_tools_crm(mut tools: Vec<bloodkit.mcp.McpTool>) {
     add_mcp_tool(mut tools, "freewill.crm_gdpr_export", "Export a complete portable GDPR/LGPD JSON bundle for a contact with SHA-256 audit receipt", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
     add_mcp_tool(mut tools, "freewill.crm_gdpr_forget", "Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
     add_mcp_tool(mut tools, "freewill.crm_top_feedback", "Rank customer feature requests by summed voter LTV cents", r#"{"type":"object","properties":{"project_id":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    push_tools_crm_accounts(mut tools)
+    push_tools_crm_sales(mut tools)
+    push_tools_crm_support(mut tools)
     add_mcp_tool(mut tools, "freewill.crm_queue_content", "Queue outbound channel content into pending_approval with Four-Stops gate", r#"{"type":"object","properties":{"project_id":{"type":"string"},"channel":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"scheduled_s":{"type":"integer"}},"required":["project_id","channel","title"]}"#, true)
 }
 
@@ -393,6 +399,9 @@ pub fn dispatch_mcp_crm(
     if !name.starts_with("freewill.crm_") { return .None }
     let now_s = ts_ms / 1000i64
     if mcp_crm_contacts_dispatch(mut crm_db, name, args, now_s) is .Some(r) { return .Some(r) }
+    if dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, name, args, now_s) is .Some(r) { return .Some(r) }
+    if dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s) is .Some(r) { return .Some(r) }
+    if dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s) is .Some(r) { return .Some(r) }
     let proj = d_str(args, "project_id", "freewill")
     if name == "freewill.crm_queue_campaign" {
         return .Some(try {

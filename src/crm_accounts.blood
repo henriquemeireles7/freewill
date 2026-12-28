@@ -1,0 +1,27 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Client Records v2: Companies/Accounts, Contact Links, Owners & Custom Fields
+// ---------------------------------------------------------------------------
+
+pub fn init_crm_accounts_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("SELECT 1")?
+}
+
+pub fn route_crm_accounts(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if !req.path.starts_with("/api/crm/accounts") { return .None }
+    .None
+}
+
+pub fn push_tools_crm_accounts(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    let _ = tools.len()
+}
+
+pub fn dispatch_mcp_crm_accounts(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !name.starts_with("freewill.crm_account") { return .None }
+    .None
+}
