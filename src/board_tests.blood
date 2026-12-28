@@ -272,15 +272,6 @@ test "v3 upgrade restores workflow indexes and dependency traversal terminates o
     }
 }
 
-test "partial requests retain their original read deadline across polls" {
-    let state = IdleConn { raw: 7i32, since_ms: 5i64 }
-    state.buf.push_str("G")
-    let peers: Vec<IdleConn> = [IdleConn { raw: 8i32, since_ms: 4i64 }, state]
-    assert wait_budget_ns(peers.view_of(), 5i64, 5i64) == HTTP_READ_TIMEOUT_MS.to_u64() * 1_000_000u64
-    let expired = idle_expired(peers.view_of(), 5i64 + HTTP_READ_TIMEOUT_MS)
-    assert expired.len() == 1u64 && expired[0u64] == 7i32
-}
-
 test "v4 upgrade adds project-recent gen3 and metrics indexes and lands on v6 idempotently" {
     provide { std.sys.Host } {
         let db = open_store(":memory:")?

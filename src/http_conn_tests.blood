@@ -1,0 +1,382 @@
+namespace freewill
+
+priv fn hct_fd_count() -> i64 needs { std.sys.Fs } {
+    match try std.sys.Fs.list("/proc/self/fd") {
+        .Ok(es) => es.len().to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+priv fn hct_client(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }, .None)?
+    let _nb = try std.sys.Net.set_nonblocking(c, true)
+    c
+}
+
+priv fn hct_send(c: std.os.Fd, msg: str) -> bool needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.from_vec(std.bytes.of_str(msg))
+    let pos = 0u64
+    while pos < tx.len() {
+        let n = send_raw(c.borrow().raw_fd(), tx, pos)
+        if n == -1i64 { return false }
+        if n > 0i64 { pos += n.to_u64() }
+    }
+    true
+}
+
+/// Reads until EOF (true) or the deadline passes (false).
+priv fn hct_drain_eof(c: std.os.Fd, mut got: std.bytes.Bytes, max_ms: i64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let deadline = now_ms() + max_ms
+    while now_ms() < deadline {
+        let n = recv_raw(c.borrow().raw_fd(), mut got, 1_048_576u64)
+        if n == -2i64 { std.time.sleep(std.time.nanos(500_000u64)) } else if n <= 0i64 { return true }
+    }
+    false
+}
+
+/// Drives the poll loop until the client sees EOF (true) or the wait budget runs out (false).
+priv fn hct_until_eof(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
+    mut srv: PollServer, listener: std.os.Fd, client: std.os.Fd, mut got: std.bytes.Bytes, max_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let deadline = now_ms() + max_ms
+    while now_ms() < deadline {
+        let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000_000u64)
+        loop {
+            let n = recv_raw(client.borrow().raw_fd(), mut got, 65_536u64)
+            if n == -2i64 { break }
+            if n <= 0i64 { return true }
+        }
+    }
+    false
+}
+
+/// Drives the poll loop until a full keep-alive response head has arrived on the client.
+priv fn hct_until_reply(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
+    mut srv: PollServer, listener: std.os.Fd, client: std.os.Fd, mut got: std.bytes.Bytes, max_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let deadline = now_ms() + max_ms
+    while now_ms() < deadline {
+        let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000_000u64)
+        loop {
+            let n = recv_raw(client.borrow().raw_fd(), mut got, 65_536u64)
+            if n <= 0i64 { break }
+        }
+        if find_crlf_crlf(got.view_of()) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn hct_pump_until_empty(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
+    mut srv: PollServer, listener: std.os.Fd, max_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let deadline = now_ms() + max_ms
+    while now_ms() < deadline {
+        let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000_000u64)
+        if srv.conns.is_empty() { return true }
+    }
+    srv.conns.is_empty()
+}
+
+priv fn hct_text(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn hct_big_body(min_bytes: u64) -> str {
+    let s = "0123456789abcdef"
+    while s.len() < min_bytes { s = "${s}${s}" }
+    s
+}
+
+test "partial requests retain their original read deadline across polls" {
+    let lim = HttpConnLimits {}
+    let state = HttpConn { raw: 7i32, since_ms: 5i64 }
+    state.buf.push_str("G")
+    let peers: Vec<HttpConn> = [HttpConn { raw: 8i32, since_ms: 4i64, reqs: 1u32 }, state]
+    assert wait_budget_ns(peers.view_of(), lim, 5i64, LOOP_TICK_INTERVAL_MS) == HTTP_READ_TIMEOUT_MS.to_u64() * 1_000_000u64
+    assert wait_budget_ns(peers.view_of(), lim, 5i64, 7i64) == 7_000_000u64
+    assert wait_budget_ns(peers.view_of(), lim, 5i64, -3i64) == 1_000_000u64
+    let expired = expired_conns(peers.view_of(), lim, 5i64 + HTTP_READ_TIMEOUT_MS)
+    assert expired.len() == 1u64 && expired[0u64] == 7i32
+}
+
+test "eviction prefers the oldest idle connection, then the oldest unfinished request, never a writer" {
+    let writer = HttpConn { raw: 1i32, since_ms: 1i64 }
+    writer.out.push_str("pending")
+    let partial = HttpConn { raw: 2i32, since_ms: 2i64 }
+    partial.buf.push_str("GET /")
+    let mixed: Vec<HttpConn> = [writer.clone(), partial.clone(), HttpConn { raw: 3i32, since_ms: 9i64, reqs: 1u32 }, HttpConn { raw: 4i32, since_ms: 6i64, reqs: 1u32 }]
+    assert (eviction_victim(mixed.view_of()) ?? 99u64) == 3u64
+    let readers: Vec<HttpConn> = [writer.clone(), HttpConn { raw: 5i32, since_ms: 8i64, buf: std.bytes.Bytes.from_vec(std.bytes.of_str("G")) }, partial.clone()]
+    assert (eviction_victim(readers.view_of()) ?? 99u64) == 2u64
+    let fresh_old: Vec<HttpConn> = [partial.clone(), HttpConn { raw: 6i32, since_ms: 1i64 }]
+    assert (eviction_victim(fresh_old.view_of()) ?? 99u64) == 1u64
+    let fresh_new: Vec<HttpConn> = [HttpConn { raw: 6i32, since_ms: 3i64 }, partial.clone()]
+    assert (eviction_victim(fresh_new.view_of()) ?? 99u64) == 1u64
+    let writers: Vec<HttpConn> = [writer.clone(), writer.clone()]
+    assert eviction_victim(writers.view_of()) is .None
+    let lim = HttpConnLimits { write_timeout_ms: 50i64 }
+    let w = writer.clone()
+    w.write_deadline_ms = 70i64
+    assert conn_deadline(w, lim) == 70i64
+    assert conn_deadline(HttpConn { raw: 6i32, since_ms: 3i64 }, lim) == 3i64 + lim.read_timeout_ms
+    assert conn_deadline(HttpConn { raw: 6i32, since_ms: 3i64, reqs: 2u32 }, lim) == 3i64 + lim.idle_timeout_ms
+    let ws: Vec<HttpConn> = [w.clone()]
+    assert expired_conns(ws.view_of(), lim, 69i64).is_empty()
+    assert expired_conns(ws.view_of(), lim, 70i64).len() == 1u64
+}
+
+test "connection limits parse with bounds and fall back to defaults on bad input" {
+    let d = http_conn_limits_parse("", "")
+    assert d.max_conns == HTTP_MAX_CONNS_DEFAULT && d.write_timeout_ms == HTTP_WRITE_TIMEOUT_MS_DEFAULT
+    let ok = http_conn_limits_parse(" 32 ", "2500")
+    assert ok.max_conns == 32u64 && ok.write_timeout_ms == 2_500i64
+    for bad in ["0", "-1", "4097", "abc", "99999999999999999999"] {
+        assert http_conn_limits_parse(bad, bad).max_conns == HTTP_MAX_CONNS_DEFAULT
+    }
+    assert http_conn_limits_parse("1", "99").write_timeout_ms == HTTP_WRITE_TIMEOUT_MS_DEFAULT
+    assert http_conn_limits_parse("4096", "600000").max_conns == HTTP_MAX_CONNS_LIMIT
+}
+
+test "one-byte stalled header never blocks a healthy GET and is answered 408 at its read deadline" {
+    provide { std.sys.Host } {
+        provide { std.sys.Poll.Live } {
+            let db = open_store(":memory:")?
+            defer bsqlite.Database.close(move db)
+            let crm_db = open_crm_store(":memory:")?
+            defer bsqlite.Database.close(move crm_db)
+            let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let cfg = HttpServerConfig { port: port }
+            let cache = ServerCache { last_tick_ms: now_ms() }
+            let .Some(srv) = poll_server_open(listener, HttpConnLimits { read_timeout_ms: 150i64 }) else { assert false; return }
+            defer poll_server_close(move srv)
+
+            let slow = hct_client(port)?
+            defer std.sys.Net.close_quiet(move slow)
+            assert hct_send(slow, "G")
+            let healthy = hct_client(port)?
+            defer std.sys.Net.close_quiet(move healthy)
+            assert hct_send(healthy, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+
+            let t0 = mono_ms()
+            let ok_buf = std.bytes.Bytes.new()
+            assert hct_until_eof(mut db, mut crm_db, mut cache, cfg, mut srv, listener, healthy, mut ok_buf, 2_000i64)
+            assert mono_ms() - t0 < 140i64
+            assert hct_text(ok_buf).starts_with("HTTP/1.1 200 OK\r\n")
+
+            let slow_buf = std.bytes.Bytes.new()
+            assert hct_until_eof(mut db, mut crm_db, mut cache, cfg, mut srv, listener, slow, mut slow_buf, 2_000i64)
+            assert mono_ms() - t0 >= 150i64
+            assert hct_text(slow_buf).starts_with("HTTP/1.1 408 ")
+            assert srv.conns.is_empty()
+        }
+    }
+}
+
+test "400 open/drop/stall cycles answer drops with 400, stalls with 408 and leak no descriptors" {
+    provide { std.sys.Host } {
+        provide { std.sys.Poll.Live } {
+            let db = open_store(":memory:")?
+            defer bsqlite.Database.close(move db)
+            let crm_db = open_crm_store(":memory:")?
+            defer bsqlite.Database.close(move crm_db)
+            let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let cfg = HttpServerConfig { port: port }
+            let cache = ServerCache { last_tick_ms: now_ms() }
+            let .Some(srv) = poll_server_open(listener, HttpConnLimits { read_timeout_ms: 40i64, idle_timeout_ms: 40i64, max_conns: 512u64 }) else { assert false; return }
+            defer poll_server_close(move srv)
+            let before = hct_fd_count()
+            assert before > 0i64
+
+            let partial = "POST /api/tasks HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n${hct_big_body(2_000u64)}"
+            let rejected = 0u64
+            let stalls = Vec.new<i32>()
+            let i = 0u64
+            while i < 400u64 {
+                let c = hct_client(port)?
+                let kind = i % 4u64
+                if kind == 0u64 {
+                    assert hct_send(c, partial)
+                    let _sw = try std.sys.Net.shutdown_write(c)
+                    let got = std.bytes.Bytes.new()
+                    if hct_until_eof(mut db, mut crm_db, mut cache, cfg, mut srv, listener, c, mut got, 2_000i64) && hct_text(got).starts_with("HTTP/1.1 400 ") {
+                        rejected += 1u64
+                    }
+                    std.sys.Net.close_quiet(move c)
+                } else if kind == 2u64 {
+                    assert hct_send(c, "G")
+                    stalls.push(std.os.into_raw(move c))
+                } else {
+                    if kind == 1u64 { assert hct_send(c, partial) }
+                    std.sys.Net.close_quiet(move c)
+                }
+                let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 1_000_000u64)
+                i += 1u64
+            }
+            assert rejected == 100u64
+            assert hct_pump_until_empty(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000i64)
+            let timed_out = 0u64
+            for raw in stalls {
+                let fd = std.os.from_raw(raw)
+                let got = std.bytes.Bytes.new()
+                if hct_drain_eof(fd, mut got, 1_000i64) && hct_text(got).starts_with("HTTP/1.1 408 ") { timed_out += 1u64 }
+                std.sys.Net.close_quiet(move fd)
+            }
+            assert timed_out == 100u64
+            assert hct_fd_count() == before
+        }
+    }
+}
+
+test "full table evicts the oldest idle keep-alive connection and still serves the newcomer" {
+    provide { std.sys.Host } {
+        provide { std.sys.Poll.Live } {
+            let db = open_store(":memory:")?
+            defer bsqlite.Database.close(move db)
+            let crm_db = open_crm_store(":memory:")?
+            defer bsqlite.Database.close(move crm_db)
+            let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let cfg = HttpServerConfig { port: port }
+            let cache = ServerCache { last_tick_ms: now_ms() }
+            let .Some(srv) = poll_server_open(listener, HttpConnLimits { max_conns: 2u64 }) else { assert false; return }
+            defer poll_server_close(move srv)
+            let get_ka = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n"
+
+            let a = hct_client(port)?
+            defer std.sys.Net.close_quiet(move a)
+            assert hct_send(a, get_ka)
+            let a_buf = std.bytes.Bytes.new()
+            assert hct_until_reply(mut db, mut crm_db, mut cache, cfg, mut srv, listener, a, mut a_buf, 2_000i64)
+            assert hct_text(a_buf).starts_with("HTTP/1.1 200 OK\r\n")
+            std.time.sleep(std.time.nanos(3_000_000u64))
+
+            let b = hct_client(port)?
+            defer std.sys.Net.close_quiet(move b)
+            assert hct_send(b, get_ka)
+            let b_buf = std.bytes.Bytes.new()
+            assert hct_until_reply(mut db, mut crm_db, mut cache, cfg, mut srv, listener, b, mut b_buf, 2_000i64)
+            assert srv.conns.len() == 2u64
+
+            let c = hct_client(port)?
+            defer std.sys.Net.close_quiet(move c)
+            assert hct_send(c, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            let c_buf = std.bytes.Bytes.new()
+            assert hct_until_eof(mut db, mut crm_db, mut cache, cfg, mut srv, listener, c, mut c_buf, 2_000i64)
+            assert hct_text(c_buf).starts_with("HTTP/1.1 200 OK\r\n")
+
+            let a_tail = std.bytes.Bytes.new()
+            assert recv_raw(a.borrow().raw_fd(), mut a_tail, 4_096u64) == 0i64
+            let b_tail = std.bytes.Bytes.new()
+            assert recv_raw(b.borrow().raw_fd(), mut b_tail, 4_096u64) == -2i64
+            assert srv.conns.len() == 1u64
+
+            assert hct_send(b, get_ka)
+            let b_again = std.bytes.Bytes.new()
+            assert hct_until_reply(mut db, mut crm_db, mut cache, cfg, mut srv, listener, b, mut b_again, 2_000i64)
+            assert hct_text(b_again).starts_with("HTTP/1.1 200 OK\r\n")
+        }
+    }
+}
+
+test "backpressured response flushes on writable, then a stalled reader is cut at the write deadline" {
+    provide { std.sys.Host } {
+        provide { std.sys.Poll.Live } {
+            let db = open_store(":memory:")?
+            defer bsqlite.Database.close(move db)
+            let crm_db = open_crm_store(":memory:")?
+            defer bsqlite.Database.close(move crm_db)
+            let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let cfg = HttpServerConfig { port: port }
+            let cache = ServerCache { last_tick_ms: now_ms() }
+            let .Some(srv) = poll_server_open(listener, HttpConnLimits { max_conns: 1u64, write_timeout_ms: 80i64 }) else { assert false; return }
+            defer poll_server_close(move srv)
+            let big = http_static("text/plain", hct_big_body(16_777_216u64), "")
+            let total = big.body.len()
+            let full = http_wire_headers_conn(big, true).len() + total
+
+            let reader = hct_client(port)?
+            defer std.sys.Net.close_quiet(move reader)
+            let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 50_000_000u64)
+            assert srv.conns.len() == 1u64
+            let rc = srv.conns.remove(0u64)?
+            start_response(mut srv, move rc, big, true)
+            assert srv.conns.len() == 1u64 && conn_writing(srv.conns[0u64])
+            let got = std.bytes.Bytes.new()
+            let deadline = now_ms() + 5_000i64
+            while got.len() < full && now_ms() < deadline {
+                loop { if recv_raw(reader.borrow().raw_fd(), mut got, 1_048_576u64) <= 0i64 { break } }
+                let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 1_000_000u64)
+            }
+            assert got.len() == full
+            assert srv.conns.len() == 1u64 && !conn_writing(srv.conns[0u64])
+            assert hct_send(reader, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n")
+            let again = std.bytes.Bytes.new()
+            assert hct_until_reply(mut db, mut crm_db, mut cache, cfg, mut srv, listener, reader, mut again, 2_000i64)
+            assert hct_text(again).starts_with("HTTP/1.1 200 OK\r\n")
+
+            let stalled = srv.conns.remove(0u64)?
+            start_response(mut srv, move stalled, big, true)
+            assert conn_writing(srv.conns[0u64])
+            let extra = hct_client(port)?
+            defer std.sys.Net.close_quiet(move extra)
+            let extra_buf = std.bytes.Bytes.new()
+            assert hct_until_eof(mut db, mut crm_db, mut cache, cfg, mut srv, listener, extra, mut extra_buf, 2_000i64)
+            assert hct_text(extra_buf).starts_with("HTTP/1.1 503 ")
+            let t0 = mono_ms()
+            assert hct_pump_until_empty(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000i64)
+            assert mono_ms() - t0 < 1_000i64
+            let cut = std.bytes.Bytes.new()
+            assert hct_drain_eof(reader, mut cut, 2_000i64)
+            assert cut.len() < full
+        }
+    }
+}
+
+test "descriptor exhaustion evicts the oldest idle connection, then pauses accepting instead of spinning" {
+    assert fd_pressure(std.sys.IoKind.Other { code: std.os.EMFILE }) && fd_pressure(std.sys.IoKind.Other { code: std.os.ENFILE })
+    assert !fd_pressure(std.sys.IoKind.WouldBlock) && !fd_pressure(std.sys.IoKind.Other { code: std.os.ECONNABORTED })
+    provide { std.sys.Host } {
+        provide { std.sys.Poll.Live } {
+            let db = open_store(":memory:")?
+            defer bsqlite.Database.close(move db)
+            let crm_db = open_crm_store(":memory:")?
+            defer bsqlite.Database.close(move crm_db)
+            let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let cfg = HttpServerConfig { port: port }
+            let cache = ServerCache { last_tick_ms: now_ms() }
+            let .Some(srv) = poll_server_open(listener, HttpConnLimits { max_conns: 4u64 }) else { assert false; return }
+            defer poll_server_close(move srv)
+
+            let a = hct_client(port)?
+            defer std.sys.Net.close_quiet(move a)
+            assert hct_send(a, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n")
+            let a_buf = std.bytes.Bytes.new()
+            assert hct_until_reply(mut db, mut crm_db, mut cache, cfg, mut srv, listener, a, mut a_buf, 2_000i64)
+            assert srv.conns.len() == 1u64
+
+            assert relieve_fd_pressure(mut srv, listener, mono_ms())
+            assert srv.conns.is_empty() && srv.accept_paused_until is .None
+            let a_tail = std.bytes.Bytes.new()
+            assert hct_drain_eof(a, mut a_tail, 1_000i64)
+
+            let paused_at = mono_ms()
+            assert !relieve_fd_pressure(mut srv, listener, paused_at)
+            assert srv.accept_paused_until is .Some(_)
+            let d = hct_client(port)?
+            defer std.sys.Net.close_quiet(move d)
+            assert hct_send(d, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            let d_buf = std.bytes.Bytes.new()
+            assert hct_until_eof(mut db, mut crm_db, mut cache, cfg, mut srv, listener, d, mut d_buf, 2_000i64)
+            assert mono_ms() - paused_at >= ACCEPT_BACKOFF_MS
+            assert hct_text(d_buf).starts_with("HTTP/1.1 200 OK\r\n")
+            assert srv.accept_paused_until is .None
+        }
+    }
+}

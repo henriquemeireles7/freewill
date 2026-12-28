@@ -1,0 +1,598 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Non-Blocking std.sys.Poll Connection Loop: Burst Reads, Buffered Writes,
+// Connection Cap with Oldest-Idle Eviction, Read/Idle/Write Deadlines
+// ---------------------------------------------------------------------------
+
+const IDLE_CONN_MAX_MS: i64 = bloodkit.http.DEFAULT_IDLE_TIMEOUT_MS
+const KEEP_ALIVE_MAX_REQS: u32 = 256u32
+const ACCEPT_BURST_CAP: u32 = 16u32
+const LISTEN_TOKEN: u64 = 0u64
+const LOOP_TICK_INTERVAL_MS: i64 = 30_000i64
+const READ_CHUNK_BYTES: u64 = 32_768u64
+const READ_BURST_BYTES: u64 = 262_144u64
+const WRITE_BURST_STEPS: u32 = 32u32
+const ACCEPT_BACKOFF_MS: i64 = 50i64
+pub const HTTP_MAX_CONNS_DEFAULT: u64 = 128u64
+pub const HTTP_MAX_CONNS_LIMIT: u64 = 4_096u64
+pub const HTTP_WRITE_TIMEOUT_MS_DEFAULT: i64 = 10_000i64
+
+pub struct HttpConnLimits {
+    pub max_conns: u64 = HTTP_MAX_CONNS_DEFAULT
+    pub read_timeout_ms: i64 = HTTP_READ_TIMEOUT_MS
+    pub idle_timeout_ms: i64 = IDLE_CONN_MAX_MS
+    pub write_timeout_ms: i64 = HTTP_WRITE_TIMEOUT_MS_DEFAULT
+}
+
+/// Poller registration of a connection; Unarmed until it first has to wait.
+@derive(std.Eq)
+priv enum ConnArm {
+    Unarmed,
+    Readable,
+    Writable,
+}
+
+/// Lifecycle stage, derived from buffers alone so it can never disagree with them.
+priv enum ConnStage {
+    Fresh,
+    Reading,
+    Idle,
+    Writing,
+}
+
+priv struct HttpConn {
+    raw: i32
+    since_ms: i64
+    reqs: u32 = 0u32
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    hdr_end: u64 = 0u64
+    scan: HeadScan = HeadScan {}
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out_pos: u64 = 0u64
+    out_keep: bool = false
+    write_deadline_ms: i64 = 0i64
+    arm: ConnArm = .Unarmed
+}
+
+priv struct PollServer {
+    p: std.sys.Poller
+    lim: HttpConnLimits
+    conns: Vec<HttpConn> = Vec.new<HttpConn>()
+    evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    accept_paused_until: Option<i64> = .None
+}
+
+priv fn bounded_or(raw: str, fallback: i64, lo: i64, hi: i64) -> i64 {
+    let t = raw.trim()
+    if t.is_empty() { return fallback }
+    let v = try { std.num.parse_i64(t)? } catch { std.Malformed { .. } | std.Overflow { .. } => return fallback }
+    if v < lo || v > hi { fallback } else { v }
+}
+
+pub fn http_conn_limits_parse(max_conns_raw: str, write_timeout_raw: str) -> HttpConnLimits {
+    HttpConnLimits {
+        max_conns: bounded_or(max_conns_raw, HTTP_MAX_CONNS_DEFAULT.to_i64(), 1i64, HTTP_MAX_CONNS_LIMIT.to_i64()).to_u64(),
+        write_timeout_ms: bounded_or(write_timeout_raw, HTTP_WRITE_TIMEOUT_MS_DEFAULT, 100i64, 600_000i64),
+    }
+}
+
+pub fn http_conn_limits_from_env() -> HttpConnLimits needs { std.sys.Env } {
+    http_conn_limits_parse(std.sys.Env.var("FREEWILL_MAX_CONNS") ?? "", std.sys.Env.var("FREEWILL_WRITE_TIMEOUT_MS") ?? "")
+}
+
+// ---------------------------------------------------------------------------
+// Connection State, Deadlines & Eviction Policy
+// ---------------------------------------------------------------------------
+
+priv fn conn_stage(c: HttpConn) -> ConnStage {
+    if c.out_pos < c.out.len() { return .Writing }
+    if !c.buf.is_empty() { return .Reading }
+    if c.reqs == 0u32 { .Fresh } else { .Idle }
+}
+
+priv fn conn_writing(c: HttpConn) -> bool {
+    conn_stage(c) is .Writing
+}
+
+/// Fresh connections run on the read deadline from accept; only a served keep-alive connection idles longer.
+priv fn conn_deadline(c: HttpConn, lim: HttpConnLimits) -> i64 {
+    match conn_stage(c) {
+        .Writing => c.write_deadline_ms
+        .Idle => c.since_ms + lim.idle_timeout_ms
+        .Fresh | .Reading => c.since_ms + lim.read_timeout_ms
+    }
+}
+
+priv fn conn_index(conns: [HttpConn], raw: i32) -> Option<u64> {
+    for i in 0u64..conns.len() { if conns[i].raw == raw { return .Some(i) } }
+    .None
+}
+
+/// Oldest idle keep-alive connection first, then the oldest unfinished request (fresh or partial); never a pending writer.
+priv fn eviction_victim(conns: [HttpConn]) -> Option<u64> {
+    let pick: Option<u64> = .None
+    let pick_rank = 2u8
+    let pick_since = 0i64
+    for i in 0u64..conns.len() {
+        let rank = match conn_stage(conns[i]) {
+            .Writing => continue
+            .Idle => 0u8
+            .Fresh | .Reading => 1u8
+        }
+        if rank < pick_rank || (rank == pick_rank && conns[i].since_ms < pick_since) {
+            pick = .Some(i)
+            pick_rank = rank
+            pick_since = conns[i].since_ms
+        }
+    }
+    pick
+}
+
+/// Connection deadlines run on the monotonic clock so a wall-clock step never stretches or mass-expires them.
+priv fn mono_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+priv fn wait_budget_ns(conns: [HttpConn], lim: HttpConnLimits, now: i64, cap_ms: i64) -> u64 {
+    let ms = std.num.max(1i64, cap_ms)
+    for c in conns {
+        ms = std.num.min(ms, std.num.max(1i64, conn_deadline(c, lim) - now))
+    }
+    ms.to_u64() * 1_000_000u64
+}
+
+// ---------------------------------------------------------------------------
+// Raw Socket I/O (fd stays owned by the connection table)
+// ---------------------------------------------------------------------------
+
+priv fn io_retryable(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .WouldBlock => true
+        .Other(code) => code == std.os.EINTR
+        _ => false
+    }
+}
+
+priv fn fd_pressure(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other(code) => code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM
+        _ => false
+    }
+}
+
+priv fn recv_raw(raw: i32, mut buf: std.bytes.Bytes, want: u64) -> i64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let n: i64 = try { std.sys.Net.recv_upto(fd, mut buf, want)?.to_i64() } catch {
+        std.sys.IoError { kind, .. } => if io_retryable(kind) { -2i64 } else { 0i64 }
+    }
+    let _ = std.os.into_raw(move fd)
+    n
+}
+
+priv fn send_raw(raw: i32, tx: std.bytes.Bytes, from: u64) -> i64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let n: i64 = try { std.sys.Net.send_from(fd, tx, from)?.to_i64() } catch {
+        std.sys.IoError { kind, .. } => if io_retryable(kind) { -2i64 } else { -1i64 }
+    }
+    let _ = std.os.into_raw(move fd)
+    n
+}
+
+/// Registers with the poller only when a connection must wait; re-arms only when the interest changes.
+priv fn arm_conn(mut p: std.sys.Poller, mut c: HttpConn, writable: bool) -> bool needs { std.sys.Poll } {
+    let want: ConnArm = if writable { .Writable } else { .Readable }
+    if c.arm == want { return true }
+    let tok = std.sys.Token { raw: c.raw.to_u64() + 1u64 }
+    let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let ok = try {
+        if c.arm is .Unarmed { std.sys.Poll.register(mut p, c.raw, tok, interest)? } else { std.sys.Poll.modify(mut p, c.raw, tok, interest)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if ok { c.arm = want }
+    ok
+}
+
+priv fn close_conn(mut p: std.sys.Poller, c: HttpConn, linger: bool) needs { std.sys.Net, std.sys.Poll } {
+    if !(c.arm is .Unarmed) { try { std.sys.Poll.deregister(mut p, c.raw)? } catch { std.sys.IoError { .. } => () } }
+    let fd = std.os.from_raw(c.raw)
+    if linger { try { std.sys.Net.shutdown_write(fd)? } catch { std.sys.IoError { .. } => () } }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn unsent_tail(hdr: [u8], body: [u8], wrote: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(hdr.len + body.len - wrote)
+    if wrote < hdr.len {
+        out.push_bytes(hdr[wrote..hdr.len])
+        out.push_bytes(body)
+    } else {
+        out.push_bytes(body[(wrote - hdr.len)..body.len])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Request Reading: drain up to READ_BURST_BYTES per readiness event
+// ---------------------------------------------------------------------------
+
+priv fn advance_head(mut c: HttpConn, cfg: HttpServerConfig, before: u64) -> ReadStep {
+    if c.hdr_end == 0u64 && c.buf.len() < MAX_HTTP_HEADER_BYTES {
+        let from = if before > 3u64 { before - 3u64 } else { 0u64 }
+        if find_crlf_crlf(c.buf.view_of()[from..c.buf.len()]) is .None { return .NeedMore }
+    }
+    let have = c.hdr_end != 0u64
+    let hdr = ""
+    let pos = c.hdr_end
+    let scan = c.scan.clone()
+    let step = step_http_headers(c.buf, cfg, mut pos, mut hdr, mut scan, mut have)
+    c.hdr_end = pos
+    c.scan = scan
+    step
+}
+
+priv fn read_burst(mut c: HttpConn, cfg: HttpServerConfig, now: i64) -> ReadStep needs { std.sys.Net } {
+    let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
+    let taken = 0u64
+    while taken < READ_BURST_BYTES {
+        if c.buf.len() >= max_total { return .Err(http_error(413u16, "Request too large")) }
+        let before = c.buf.len()
+        let n = recv_raw(c.raw, mut c.buf, std.num.min(max_total - before, READ_CHUNK_BYTES))
+        if n == -2i64 { return .NeedMore }
+        if n <= 0i64 { return .Ready }
+        if before == 0u64 && c.reqs > 0u32 { c.since_ms = now }
+        taken += n.to_u64()
+        match advance_head(mut c, cfg, before) {
+            .NeedMore => {}
+            .Ready => return .Ready
+            .Err(e) => return .Err(e)
+        }
+    }
+    .NeedMore
+}
+
+// ---------------------------------------------------------------------------
+// Response Writing: one vectored send, then Writable-driven flush under a deadline
+// ---------------------------------------------------------------------------
+
+priv fn keep_conn(mut srv: PollServer, move c: HttpConn, writable: bool) needs { std.sys.Net, std.sys.Poll } {
+    if !arm_conn(mut srv.p, mut c, writable) {
+        close_conn(mut srv.p, c, false)
+        return
+    }
+    srv.conns.push(move c)
+}
+
+priv fn finish_response(mut srv: PollServer, move c: HttpConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !c.out_keep {
+        close_conn(mut srv.p, c, true)
+        return
+    }
+    keep_conn(mut srv, HttpConn { raw: c.raw, since_ms: mono_ms(), reqs: c.reqs + 1u32, arm: c.arm }, false)
+}
+
+priv fn start_response(mut srv: PollServer, move c: HttpConn, res: HttpResponse, keep: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hdr = std.bytes.of_str(http_wire_headers_conn(res, keep))
+    let body: [u8] = res.body
+    let total = hdr.len() + body.len
+    let fd = std.os.from_raw(c.raw)
+    let sent: i64 = try { std.sys.Net.send_vectored2(fd, hdr.view_of(), body)?.to_i64() } catch {
+        std.sys.IoError { kind, .. } => if io_retryable(kind) { 0i64 } else { -1i64 }
+    }
+    let _ = std.os.into_raw(move fd)
+    if sent < 0i64 {
+        close_conn(mut srv.p, c, false)
+        return
+    }
+    c.out_keep = keep
+    if sent.to_u64() >= total {
+        finish_response(mut srv, move c)
+        return
+    }
+    c.out = unsent_tail(hdr.view_of(), body, sent.to_u64())
+    c.out_pos = 0u64
+    c.write_deadline_ms = mono_ms() + srv.lim.write_timeout_ms
+    keep_conn(mut srv, move c, true)
+}
+
+priv fn flush_out(mut srv: PollServer, move c: HttpConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let steps = 0u32
+    while steps < WRITE_BURST_STEPS && conn_writing(c) {
+        let n = send_raw(c.raw, c.out, c.out_pos)
+        if n == -2i64 { break }
+        if n <= 0i64 {
+            close_conn(mut srv.p, c, false)
+            return
+        }
+        c.out_pos += n.to_u64()
+        steps += 1u32
+    }
+    if conn_writing(c) {
+        srv.conns.push(move c)
+        return
+    }
+    finish_response(mut srv, move c)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch, Accept with Connection Cap, Deadline Sweep & Poll Step
+// ---------------------------------------------------------------------------
+
+priv fn serve_ready(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
+    mut srv: PollServer, move c: HttpConn, move step: ReadStep,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let result: Result<Option<HttpRequest>, HttpResponse> = match move step {
+        .NeedMore => {
+            keep_conn(mut srv, move c, false)
+            return
+        }
+        .Ready => finish_read(c.buf, c.hdr_end, c.scan, cfg)
+        .Err(e) => .Err(e)
+    }
+    let (res, keep) = match move result {
+        .Ok(.None) => {
+            close_conn(mut srv.p, c, false)
+            return
+        }
+        .Ok(.Some(req)) => {
+            let ka = c.reqs + 1u32 < KEEP_ALIVE_MAX_REQS && req.keep_alive
+            (route_http_cached_with_crm(mut db, mut crm_db, mut cache, req, now_ms()), ka)
+        }
+        .Err(err_res) => (err_res, false)
+    }
+    start_response(mut srv, move c, res, keep)
+}
+
+priv fn serve_conn_event(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
+    mut srv: PollServer, raw: i32,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let idx = conn_index(srv.conns.view_of(), raw)
+    if idx is .None { return }
+    let taken: Option<HttpConn> = try { .Some(srv.conns.remove(idx ?? 0u64)?) } catch { std.NotFound { .. } => .None }
+    match move taken {
+        .Some(c) => {
+            if conn_writing(c) {
+                flush_out(mut srv, move c)
+                return
+            }
+            let step = read_burst(mut c, cfg, mono_ms())
+            serve_ready(mut db, mut crm_db, mut cache, cfg, mut srv, move c, move step)
+        }
+        .None => {}
+    }
+}
+
+priv fn evict_one(mut srv: PollServer) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let victim = eviction_victim(srv.conns.view_of())
+    if victim is .None { return false }
+    let gone: Option<HttpConn> = try { .Some(srv.conns.remove(victim ?? 0u64)?) } catch { std.NotFound { .. } => .None }
+    if gone is .Some(v) { close_conn(mut srv.p, v, false) }
+    true
+}
+
+priv fn admit_conn(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
+    mut srv: PollServer, move conn: std.os.Fd,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    if srv.conns.len() >= srv.lim.max_conns && !evict_one(mut srv) {
+        let _ = try send_http_response(conn, http_error(503u16, "Server at connection limit"), false)
+        try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    let now = mono_ms()
+    let c = HttpConn { raw: std.os.into_raw(move conn), since_ms: now }
+    let step = read_burst(mut c, cfg, now)
+    serve_ready(mut db, mut crm_db, mut cache, cfg, mut srv, move c, move step)
+}
+
+priv fn accept_burst(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
+    mut srv: PollServer, listener: std.os.Fd,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let tries: u32 = 0u32
+    while tries < ACCEPT_BURST_CAP {
+        tries += 1u32
+        let got: Result<std.os.Fd, std.sys.IoKind> = try { .Ok(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match move got {
+            .Ok(conn) => admit_conn(mut db, mut crm_db, mut cache, cfg, mut srv, move conn)
+            .Err(kind) => {
+                if kind is .Invalid { return false }
+                if !fd_pressure(kind) || tries > 1u32 || !relieve_fd_pressure(mut srv, listener, mono_ms()) { break }
+            }
+        }
+    }
+    true
+}
+
+/// Out of descriptors on a burst's first accept, where readiness proves a client is queued: free the eviction
+/// victim's fd, or stop polling the listener for ACCEPT_BACKOFF_MS. Later accepts fail EMFILE even on an empty
+/// queue, so they only end the burst and the level-triggered listener reports a queued client again.
+priv fn relieve_fd_pressure(mut srv: PollServer, listener: std.os.Fd, now: i64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if evict_one(mut srv) { return true }
+    try { std.sys.Poll.deregister(mut srv.p, listener.borrow().raw_fd())? } catch { std.sys.IoError { .. } => () }
+    srv.accept_paused_until = .Some(now + ACCEPT_BACKOFF_MS)
+    false
+}
+
+priv fn resume_accept(mut srv: PollServer, listener: std.os.Fd, now: i64) needs { std.sys.Poll } {
+    let .Some(until) = srv.accept_paused_until else { return }
+    if now < until { return }
+    let tok = std.sys.Token { raw: LISTEN_TOKEN }
+    let ok = try { std.sys.Poll.register(mut srv.p, listener.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+    srv.accept_paused_until = if ok { .None } else { .Some(now + ACCEPT_BACKOFF_MS) }
+}
+
+priv fn expired_conns(conns: [HttpConn], lim: HttpConnLimits, now: i64) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    for c in conns {
+        if now >= conn_deadline(c, lim) { out.push(c.raw) }
+    }
+    out
+}
+
+priv fn sweep_conns(mut srv: PollServer, now: i64) needs { std.sys.Net, std.sys.Poll } {
+    for raw in expired_conns(srv.conns.view_of(), srv.lim, now) {
+        let idx = conn_index(srv.conns.view_of(), raw)
+        if idx is .None { continue }
+        let gone: Option<HttpConn> = try { .Some(srv.conns.remove(idx ?? 0u64)?) } catch { std.NotFound { .. } => .None }
+        if gone is .Some(c) {
+            let partial = conn_stage(c) is .Reading
+            if partial {
+                let fd = std.os.from_raw(raw)
+                let _ = try send_http_response(fd, http_error(408u16, "Request read timed out"), false)
+                let _ = std.os.into_raw(move fd)
+            }
+            close_conn(mut srv.p, c, partial)
+        }
+    }
+}
+
+priv fn background_loop_tick(mut db: bsqlite.Database, mut cache: ServerCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = now_ms()
+    if now - cache.last_tick_ms < LOOP_TICK_INTERVAL_MS { return }
+    cache.last_tick_ms = now
+    let _res = try tick_due_workflows(mut db, now)
+}
+
+priv fn poll_server_open(listener: std.os.Fd, lim: HttpConnLimits) -> Option<PollServer> needs { std.sys.Net, std.sys.Poll } {
+    let _nb = try std.sys.Net.set_nonblocking(listener, true)
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .None }
+    let lraw = listener.borrow().raw_fd()
+    let armed = try { std.sys.Poll.register(mut p, lraw, std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+    if !armed {
+        try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () }
+        return .None
+    }
+    .Some(PollServer { p: p, lim: lim.clone() })
+}
+
+priv fn poll_server_close(move srv: PollServer) needs { std.sys.Net, std.sys.Poll } {
+    while !srv.conns.is_empty() {
+        let c = try { srv.conns.pop()? } catch { std.NotFound { .. } => break }
+        close_conn(mut srv.p, c, false)
+    }
+    try { std.sys.Poll.close(mut srv.p)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn poll_step(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
+    mut srv: PollServer, listener: std.os.Fd, max_wait_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let now = mono_ms()
+    resume_accept(mut srv, listener, now)
+    let cap_ms = LOOP_TICK_INTERVAL_MS - (now_ms() - cache.last_tick_ms)
+    if srv.accept_paused_until is .Some(until) { cap_ms = std.num.min(cap_ms, until - now) }
+    let budget = std.num.min(max_wait_ns, wait_budget_ns(srv.conns.view_of(), srv.lim, now, cap_ms))
+    let _n = try { std.sys.Poll.wait(mut srv.p, mut srv.evs, .Some(budget))? } catch { std.sys.IoError { .. } => 0u64 }
+    let tokens = Vec.new<u64>()
+    for ev in srv.evs.view_of() { tokens.push(ev.token.raw) }
+    for tok in tokens {
+        if tok == LISTEN_TOKEN {
+            if !accept_burst(mut db, mut crm_db, mut cache, cfg, mut srv, listener) { return false }
+        } else {
+            serve_conn_event(mut db, mut crm_db, mut cache, cfg, mut srv, (tok - 1u64).to_i32())
+        }
+    }
+    sweep_conns(mut srv, mono_ms())
+    background_loop_tick(mut db, mut cache)
+    true
+}
+
+priv fn serve_poll_loop(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, listener: std.os.Fd, lim: HttpConnLimits,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    match move poll_server_open(listener, lim) {
+        .None => false
+        .Some(srv) => {
+            let max_wait_ns = LOOP_TICK_INTERVAL_MS.to_u64() * 1_000_000u64
+            while poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, max_wait_ns) {}
+            poll_server_close(move srv)
+            true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocking Fallback (no std.sys.Poll): one request per connection
+// ---------------------------------------------------------------------------
+
+priv fn recv_upto_deadline(
+    fd: std.os.Fd, mut buf: std.bytes.Bytes, chunk: u64, deadline_ms: i64,
+) -> i64 needs { std.sys.Net, std.sys.Clock } {
+    let spins: u64 = 0u64
+    loop {
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, chunk)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => return n.to_i64()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if !(kind is .WouldBlock) { return 0i64 }
+                if mono_ms() >= deadline_ms { return -1i64 }
+                if spins >= 64u64 {
+                    let wait_ns: u64 = if spins < 80u64 { 25_000u64 } else if spins < 96u64 { 150_000u64 } else { 1_000_000u64 }
+                    std.time.sleep(std.time.nanos(wait_ns))
+                }
+                spins += 1u64
+                continue
+            }
+        }
+    }
+}
+
+priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Option<HttpRequest>, HttpResponse> needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let c = HttpConn { raw: -1i32, since_ms: mono_ms() }
+    let deadline = c.since_ms + HTTP_READ_TIMEOUT_MS
+    let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
+    loop {
+        if c.buf.len() >= max_total { return .Err(http_error(413u16, "Request too large")) }
+        let before = c.buf.len()
+        let n = recv_upto_deadline(fd, mut c.buf, std.num.min(max_total - before, READ_CHUNK_BYTES), deadline)
+        if n < 0i64 { return .Err(http_error(408u16, "Request read timed out")) }
+        if n == 0i64 { break }
+        match advance_head(mut c, cfg, before) {
+            .Ready => break
+            .Err(e) => return .Err(e)
+            .NeedMore => {}
+        }
+    }
+    finish_read(c.buf, c.hdr_end, c.scan, cfg)
+}
+
+priv fn handle_http_conn_close(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, move conn: std.os.Fd,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move conn)
+    let res = match move read_http_request_opt(conn, cfg) {
+        .Ok(.None) => return
+        .Ok(.Some(req)) => route_http_cached_with_crm(mut db, mut crm_db, mut cache, req, now_ms())
+        .Err(err_res) => err_res
+    }
+    let _ = try send_http_response(conn, res, false)
+    try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn serve_http_loop_with_crm(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, listener: std.os.Fd, cfg: HttpServerConfig,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let cache = ServerCache { last_tick_ms: now_ms(), mcp: mcp_remote_state_from_env() }
+    let lim = http_conn_limits_from_env()
+    let polled = provide { std.sys.Poll.Live } { serve_poll_loop(mut db, mut crm_db, mut cache, cfg, listener, lim) }
+    let running = !polled
+    while running {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Invalid { running = false }
+                if fd_pressure(kind) { std.time.sleep(std.time.millis(ACCEPT_BACKOFF_MS)) }
+                .None
+            }
+        }
+        match move accepted {
+            .Some(conn) => { handle_http_conn_close(mut db, mut crm_db, mut cache, cfg, move conn); background_loop_tick(mut db, mut cache) }
+            .None => {}
+        }
+    }
+}

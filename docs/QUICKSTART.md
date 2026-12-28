@@ -30,6 +30,8 @@ FREEWILL_DB=/tmp/freewill-demo.db ./build/freewill serve --host 127.0.0.1 --port
 # Shorthand equivalent: --addr 127.0.0.1:8787
 ```
 
+Connection limits are read at startup: `FREEWILL_MAX_CONNS` (1-4096, default 128; when full the oldest idle connection is evicted) and `FREEWILL_WRITE_TIMEOUT_MS` (100-600000, default 10000; a client that stops reading a response is disconnected after this long). Out-of-range values fall back to the defaults.
+
 Verify the live pulse endpoint:
 
 ```sh

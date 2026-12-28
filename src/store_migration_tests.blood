@@ -1,0 +1,106 @@
+namespace freewill
+
+const SMT_READ_INDEXES: str = "('idx_fw_runs_recent','idx_fw_runs_history','idx_fw_retry_due','idx_fw_cron_due','idx_fw_status_recent','idx_fw_gen3_proj_recent','idx_fw_metrics_proj_recent')"
+
+priv fn smt_seed_rows(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        INSERT INTO fw_workflows (id, project_id, name, trigger_kind, paused, next_run_ms) VALUES
+            ('wf1','eddy','nightly','cron',0,100),('wf2','eddy','hook','webhook',0,0),('wf3','freewill','paused','cron',1,50);
+        INSERT INTO fw_workflow_runs (id, workflow_id, project_id, idempotency_key, status, next_retry_ms, started_ms) VALUES
+            ('r1','wf1','eddy','k1','ok',0,10),('r2','wf1','eddy','k2','retry',500,20),('r3','wf2','eddy','k3','queued',0,30),
+            ('r4','wf3','freewill','k4','failed',0,40),('r5','wf1','eddy','k5','ok',0,50);
+        INSERT INTO fw_tasks (id, project_id, title, status, priority, updated_ms) VALUES
+            ('t1','eddy','one','open',90,5),('t2','eddy','two','done',10,6),('t3','freewill','three','open',50,7),('t4','eddy','four','claimed',70,8);
+        INSERT INTO fw_task_deps VALUES ('t1','t3'),('t4','t1');
+    """)?
+}
+
+priv fn smt_make_legacy(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        DROP INDEX idx_fw_runs_recent; DROP INDEX idx_fw_runs_history; DROP INDEX idx_fw_retry_due;
+        DROP INDEX idx_fw_cron_due; DROP INDEX idx_fw_status_recent; DROP INDEX idx_fw_gen3_proj_recent; DROP INDEX idx_fw_metrics_proj_recent;
+        DROP TABLE fw_mcp_tokens; DROP TABLE fw_mcp_audit;
+    """)?
+    if ver < 3i64 { let _ = db.exec("DROP INDEX idx_fw_tasks_prio")? }
+    let _ = db.exec("PRAGMA user_version = ${ver}")?
+}
+
+priv fn smt_index_count(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ${SMT_READ_INDEXES}")?
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+priv fn smt_mcp_tables(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('fw_mcp_tokens','fw_mcp_audit')")?
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+priv fn smt_row_counts(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT (SELECT COUNT(*) FROM fw_workflows), (SELECT COUNT(*) FROM fw_workflow_runs), (SELECT COUNT(*) FROM fw_tasks), (SELECT COUNT(*) FROM fw_task_deps)")?
+    let r = rs.rows[0u64]
+    "${row_i64(r, 0u64)}/${row_i64(r, 1u64)}/${row_i64(r, 2u64)}/${row_i64(r, 3u64)}"
+}
+
+priv fn smt_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA user_version")?
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+priv fn smt_integrity(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA integrity_check")?
+    row_str(rs.rows[0u64], 0u64)
+}
+
+test "pre-a21ab5a v3 database file with rows gains the read indexes idempotently across two reopens" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/fw-migration-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/legacy.db"
+
+        let seed = open_store(path)?
+        let seeded = try {
+            smt_make_legacy(mut seed, 3i64)?
+            smt_seed_rows(mut seed)?
+            (smt_index_count(mut seed)?, smt_mcp_tables(mut seed)?, smt_user_version(mut seed)?, smt_row_counts(mut seed)?)
+        }
+        bsqlite.Database.close(move seed)
+        let (legacy_indexes, legacy_mcp, legacy_ver, legacy_rows) = seeded?
+        assert legacy_indexes == 0i64 && legacy_mcp == 0i64 && legacy_ver == 3i64
+        assert legacy_rows == "3/5/4/2"
+
+        for _round in 0u64..2u64 {
+            let db = open_store(path)?
+            let seen = try {
+                (smt_index_count(mut db)?, smt_mcp_tables(mut db)?, smt_user_version(mut db)?, smt_row_counts(mut db)?, smt_integrity(mut db)?)
+            }
+            bsqlite.Database.close(move db)
+            let (indexes, mcp_tables, ver, rows, integrity) = seen?
+            assert indexes == 7i64 && mcp_tables == 2i64
+            assert ver == 6i64
+            assert rows == legacy_rows
+            assert integrity == "ok"
+        }
+    }
+}
+
+test "v2 and unversioned legacy schemas with rows also converge on the current read indexes idempotently" {
+    provide { std.sys.Host } {
+        for ver in [2i64, 0i64] {
+            let db = open_store(":memory:")?
+            defer bsqlite.Database.close(move db)
+            smt_make_legacy(mut db, ver)?
+            smt_seed_rows(mut db)?
+            assert smt_index_count(mut db)? == 0i64
+            init_schema(mut db)?
+            init_schema(mut db)?
+            assert smt_index_count(mut db)? == 7i64 && smt_mcp_tables(mut db)? == 2i64
+            assert smt_user_version(mut db)? == 6i64
+            assert smt_row_counts(mut db)? == "3/5/4/2"
+            let prio = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_fw_tasks_prio'")?
+            assert row_i64(prio.rows[0u64], 0u64) == 1i64
+            let due = db.query("SELECT id FROM fw_workflow_runs WHERE status='retry' AND next_retry_ms <= 600 ORDER BY next_retry_ms")?
+            assert due.rows.len() == 1u64 && row_str(due.rows[0u64], 0u64) == "r2"
+        }
+    }
+}
