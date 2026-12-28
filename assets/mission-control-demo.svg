@@ -1,0 +1,246 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 584" width="960" height="584" role="img" aria-labelledby="mc-title mc-desc">
+  <title id="mc-title">freewill Mission Control Operator Dashboard (Demo)</title>
+  <desc id="mc-desc">Embedded zero-CDN dark-mode Mission Control UI showing the Four-Stops money lock, Global Kill Switch, Pending Four-Stops Approvals queue, six subsystem KPIs, and OTel p50/p95/p99 latency rollups using synthetic demo data.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="0.5" y="0.5" width="959" height="583" rx="12" fill="#0D1117" stroke="#2B3648"/>
+
+  <!-- Topbar -->
+  <path d="M 1 12 Q 1 1 12 1 L 948 1 Q 959 1 959 12 L 959 52 L 1 52 Z" fill="#141922"/>
+  <line x1="1" y1="52" x2="959" y2="52" stroke="#2B3648"/>
+
+  <!-- Brand Mark -->
+  <g transform="translate(18, 14)">
+    <rect x="2" y="2" width="20" height="20" rx="3" fill="none" stroke="#F1F5F9" stroke-width="1.75"/>
+    <path d="M7 8h10M7 12h6M7 16h3" stroke="#3B82F6" stroke-width="2" stroke-linecap="square"/>
+    <circle cx="16.5" cy="15.5" r="2.25" fill="#14B8A6"/>
+  </g>
+  <text x="50" y="31" class="sans" font-size="14" font-weight="700" fill="#F1F5F9">freewill</text>
+  <text x="106" y="31" class="mono" font-size="13" fill="#8E9EB5">//</text>
+  <text x="128" y="31" class="sans" font-size="13.5" font-weight="500" fill="#B4C1D4">Mission Control</text>
+
+  <!-- Connected Pill -->
+  <rect x="242" y="15" width="128" height="24" rx="4" fill="#10292A" stroke="#14B8A6"/>
+  <circle cx="255" cy="27" r="3.5" fill="#5EEAD4"/>
+  <text x="265" y="31" class="sans" font-size="11" font-weight="600" fill="#5EEAD4">Connected · WAL</text>
+
+  <!-- Topbar Right Controls -->
+  <!-- Four-Stops Pill -->
+  <rect x="498" y="15" width="154" height="24" rx="4" fill="#2A1A17" stroke="#D95D39"/>
+  <path d="M512 20.5L507.5 22.3v3.3c0 2.7 1.9 4.9 4.5 5.6 2.6-.7 4.5-2.9 4.5-5.6v-3.3L512 20.5z" fill="none" stroke="#FCA58C" stroke-width="1.2"/>
+  <path d="M510.2 25.8l1.2 1.2 2.6-2.6" fill="none" stroke="#FCA58C" stroke-width="1.2" stroke-linecap="square"/>
+  <text x="524" y="31" class="sans" font-size="10.5" font-weight="700" letter-spacing="0.4" fill="#FCA58C">FOUR-STOPS LOCKED</text>
+
+  <!-- Kill Switch Button -->
+  <rect x="662" y="13" width="112" height="28" rx="5" fill="#2A1A17" stroke="#D95D39"/>
+  <text x="718" y="31" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#FCA58C">Kill Switch: Off</text>
+
+  <!-- Theme Toggle Button -->
+  <rect x="782" y="13" width="90" height="28" rx="5" fill="#181F2A" stroke="#475569"/>
+  <text x="827" y="31" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#F1F5F9">Light Mode</text>
+
+  <!-- Refresh Button -->
+  <rect x="880" y="13" width="64" height="28" rx="5" fill="#2563EB"/>
+  <text x="912" y="31" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#FFFFFF">Refresh</text>
+
+  <!-- 6-KPI Strip -->
+  <g transform="translate(16, 64)">
+    <!-- KPI 1 -->
+    <rect x="0" y="0" width="146" height="68" rx="6" fill="#181F2A" stroke="#2B3648"/>
+    <text x="12" y="19" class="sans" font-size="10" font-weight="600" letter-spacing="0.5" fill="#8E9EB5">DURABLE LOOPS</text>
+    <text x="12" y="42" class="mono" font-size="18" font-weight="700" fill="#F1F5F9">6 / 0</text>
+    <text x="12" y="58" class="sans" font-size="10.5" fill="#8E9EB5">Active / Open DLQ</text>
+
+    <!-- KPI 2 -->
+    <rect x="156" y="0" width="146" height="68" rx="6" fill="#181F2A" stroke="#2B3648"/>
+    <text x="168" y="19" class="sans" font-size="10" font-weight="600" letter-spacing="0.5" fill="#8E9EB5">WORK BOARD</text>
+    <text x="168" y="42" class="mono" font-size="18" font-weight="700" fill="#F1F5F9">9 / 3 / 2</text>
+    <text x="168" y="58" class="sans" font-size="10.5" fill="#8E9EB5">Open / Active / Locks</text>
+
+    <!-- KPI 3 -->
+    <rect x="312" y="0" width="146" height="68" rx="6" fill="#181F2A" stroke="#2B3648"/>
+    <text x="324" y="19" class="sans" font-size="10" font-weight="600" letter-spacing="0.5" fill="#8E9EB5">OTEL TELEMETRY</text>
+    <text x="324" y="42" class="mono" font-size="18" font-weight="700" fill="#F1F5F9">1,420 / 0</text>
+    <text x="324" y="58" class="sans" font-size="10.5" fill="#8E9EB5">Spans / Spike Errors</text>
+
+    <!-- KPI 4 -->
+    <rect x="468" y="0" width="146" height="68" rx="6" fill="#181F2A" stroke="#2B3648"/>
+    <text x="480" y="19" class="sans" font-size="10" font-weight="600" letter-spacing="0.5" fill="#8E9EB5">EXPERIMENTS</text>
+    <text x="480" y="42" class="mono" font-size="18" font-weight="700" fill="#F1F5F9">2 / 4</text>
+    <text x="480" y="58" class="sans" font-size="10.5" fill="#8E9EB5">Running / Playbook</text>
+
+    <!-- KPI 5 -->
+    <rect x="624" y="0" width="148" height="68" rx="6" fill="#181F2A" stroke="#D95D39"/>
+    <text x="636" y="19" class="sans" font-size="10" font-weight="600" letter-spacing="0.5" fill="#FCA58C">GEN 3 &amp; FOUR-STOPS</text>
+    <text x="636" y="42" class="mono" font-size="18" font-weight="700" fill="#F1F5F9">11 / <tspan fill="#FCA58C">1</tspan></text>
+    <text x="636" y="58" class="sans" font-size="10.5" fill="#B4C1D4">$0 Heals / Pending</text>
+
+    <!-- KPI 6 -->
+    <rect x="782" y="0" width="146" height="68" rx="6" fill="#181F2A" stroke="#2B3648"/>
+    <text x="794" y="19" class="sans" font-size="10" font-weight="600" letter-spacing="0.5" fill="#8E9EB5">HEALTH &amp; SLOS</text>
+    <text x="794" y="42" class="mono" font-size="18" font-weight="700" fill="#5EEAD4">0 / 0</text>
+    <text x="794" y="58" class="sans" font-size="10.5" fill="#8E9EB5">Unhealthy / Incidents</text>
+  </g>
+
+  <!-- Sidebar -->
+  <g transform="translate(16, 144)">
+    <rect x="0" y="0" width="192" height="422" rx="8" fill="#141922" stroke="#2B3648"/>
+    <text x="14" y="24" class="sans" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8E9EB5">SUBSYSTEMS</text>
+
+    <!-- Active Nav Item -->
+    <rect x="8" y="34" width="176" height="34" rx="5" fill="#17253D" stroke="#3B82F6"/>
+    <text x="18" y="55" class="mono" font-size="11.5" font-weight="700" fill="#93C5FD">01</text>
+    <text x="42" y="55" class="sans" font-size="12.5" font-weight="600" fill="#F1F5F9">Overview &amp; Pulse</text>
+
+    <!-- Nav 02 -->
+    <text x="18" y="92" class="mono" font-size="11.5" fill="#8E9EB5">02</text>
+    <text x="42" y="92" class="sans" font-size="12.5" fill="#B4C1D4">Durable Loops</text>
+
+    <!-- Nav 03 -->
+    <text x="18" y="128" class="mono" font-size="11.5" fill="#8E9EB5">03</text>
+    <text x="42" y="128" class="sans" font-size="12.5" fill="#B4C1D4">Work Board</text>
+
+    <!-- Nav 04 -->
+    <text x="18" y="164" class="mono" font-size="11.5" fill="#8E9EB5">04</text>
+    <text x="42" y="164" class="sans" font-size="12.5" fill="#B4C1D4">OTel Telemetry</text>
+
+    <!-- Nav 05 -->
+    <text x="18" y="200" class="mono" font-size="11.5" fill="#8E9EB5">05</text>
+    <text x="42" y="200" class="sans" font-size="12.5" fill="#B4C1D4">Experiments &amp; Axioms</text>
+
+    <!-- Nav 06 -->
+    <text x="18" y="236" class="mono" font-size="11.5" fill="#8E9EB5">06</text>
+    <text x="42" y="236" class="sans" font-size="12.5" fill="#B4C1D4">Gen 3 &amp; Health</text>
+
+    <line x1="14" y1="334" x2="178" y2="334" stroke="#2B3648"/>
+    <text x="14" y="356" class="mono" font-size="11" fill="#8E9EB5">Engine  <tspan fill="#B4C1D4">freewill 0.1.0</tspan></text>
+    <text x="14" y="375" class="mono" font-size="11" fill="#8E9EB5">Store   <tspan fill="#B4C1D4">bsqlite WAL</tspan></text>
+    <text x="14" y="394" class="mono" font-size="11" fill="#8E9EB5">Mode    <tspan fill="#5EEAD4">Zero-CDN UI</tspan></text>
+    <text x="14" y="411" class="sans" font-size="10" fill="#8E9EB5">Synthetic demo snapshot</text>
+  </g>
+
+  <!-- Main Content Area -->
+  <!-- Row 1 Left: Global Kill Switch -->
+  <g transform="translate(220, 144)">
+    <rect x="0" y="0" width="356" height="126" rx="8" fill="#181F2A" stroke="#2B3648"/>
+    <text x="14" y="25" class="sans" font-size="13.5" font-weight="700" fill="#F1F5F9">Global Kill Switch</text>
+    <rect x="256" y="10" width="86" height="22" rx="4" fill="#10292A" stroke="#14B8A6"/>
+    <text x="299" y="24.5" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#5EEAD4">DISENGAGED</text>
+    <text x="14" y="47" class="sans" font-size="11.5" fill="#B4C1D4">Halts scheduled and webhook workflow runs immediately</text>
+    <text x="14" y="63" class="sans" font-size="11.5" fill="#B4C1D4">while preserving full SQLite audit history.</text>
+
+    <!-- Reason input + button -->
+    <rect x="14" y="80" width="206" height="30" rx="5" fill="#0D1117" stroke="#2B3648"/>
+    <text x="24" y="99" class="sans" font-size="11.5" fill="#8E9EB5">e.g. incident triage window</text>
+    <rect x="228" y="80" width="114" height="30" rx="5" fill="#C24124"/>
+    <text x="285" y="99" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#FFFFFF">Toggle Kill Switch</text>
+  </g>
+
+  <!-- Row 1 Right: System Invariants -->
+  <g transform="translate(588, 144)">
+    <rect x="0" y="0" width="356" height="126" rx="8" fill="#181F2A" stroke="#2B3648"/>
+    <text x="14" y="25" class="sans" font-size="13.5" font-weight="700" fill="#F1F5F9">System Invariants</text>
+    <rect x="248" y="10" width="94" height="22" rx="4" fill="#17253D" stroke="#3B82F6"/>
+    <text x="295" y="24.5" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#93C5FD">SINGLE BINARY</text>
+
+    <text x="14" y="51" class="sans" font-size="11.5" fill="#8E9EB5">Four-Stops Lock</text>
+    <text x="342" y="51" text-anchor="end" class="mono" font-size="11" font-weight="600" fill="#FCA58C">ENFORCED (auto_heal=false)</text>
+    <line x1="14" y1="60" x2="342" y2="60" stroke="#2B3648"/>
+
+    <text x="14" y="77" class="sans" font-size="11.5" fill="#8E9EB5">Storage Engine</text>
+    <text x="342" y="77" text-anchor="end" class="mono" font-size="11" fill="#F1F5F9">bsqlite WAL (5000ms busy)</text>
+    <line x1="14" y1="86" x2="342" y2="86" stroke="#2B3648"/>
+
+    <text x="14" y="103" class="sans" font-size="11.5" fill="#8E9EB5">Gen 3 Ladder</text>
+    <text x="342" y="103" text-anchor="end" class="mono" font-size="11" fill="#F1F5F9">$0 -&gt; $0 Heal -&gt; Small -&gt; Strong</text>
+  </g>
+
+  <!-- Row 2: Pending Four-Stops Approvals -->
+  <g transform="translate(220, 282)">
+    <rect x="0" y="0" width="724" height="128" rx="8" fill="#181F2A" stroke="#2B3648"/>
+    <text x="14" y="25" class="sans" font-size="13.5" font-weight="700" fill="#F1F5F9">Pending Four-Stops Approvals</text>
+    <text x="710" y="24" text-anchor="end" class="mono" font-size="11" fill="#8E9EB5">POST /api/approvals/decide</text>
+
+    <!-- Approval Item Card -->
+    <rect x="14" y="38" width="696" height="76" rx="6" fill="#1D2532" stroke="#D95D39"/>
+    <text x="26" y="60" class="sans" font-size="12.5" font-weight="700" fill="#F1F5F9">Billing refund escalation</text>
+    <text x="184" y="60" class="mono" font-size="11.5" fill="#93C5FD">tkt_demo_402</text>
+
+    <!-- Badges -->
+    <rect x="284" y="45" width="114" height="20" rx="4" fill="#2A1A17" stroke="#D95D39"/>
+    <text x="341" y="58.5" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#FCA58C">money_gated: true</text>
+
+    <rect x="406" y="45" width="108" height="20" rx="4" fill="#2A1A17" stroke="#D95D39"/>
+    <text x="460" y="58.5" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#FCA58C">auto_heal: false</text>
+
+    <rect x="522" y="45" width="64" height="20" rx="4" fill="#2E2414" stroke="#F59E0B"/>
+    <text x="554" y="58.5" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#FCD34D">PENDING</text>
+
+    <text x="26" y="83" class="sans" font-size="11.5" fill="#B4C1D4">project: <tspan class="mono" fill="#F1F5F9">demo-app</tspan> · Gen 3 blocked autonomous refund retry; awaiting operator approval token.</text>
+    <text x="26" y="101" class="mono" font-size="10.5" fill="#8E9EB5">table: fw_approvals · redaction: bearer/PEM/email stripped</text>
+
+    <!-- Action Buttons -->
+    <rect x="598" y="47" width="98" height="26" rx="5" fill="#2563EB"/>
+    <text x="647" y="64" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#FFFFFF">Approve</text>
+    <rect x="598" y="79" width="98" height="26" rx="5" fill="#181F2A" stroke="#D95D39"/>
+    <text x="647" y="96" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#FCA58C">Reject</text>
+  </g>
+
+  <!-- Row 3: OTel Latency Rollups -->
+  <g transform="translate(220, 422)">
+    <rect x="0" y="0" width="724" height="144" rx="8" fill="#181F2A" stroke="#2B3648"/>
+    <text x="14" y="25" class="sans" font-size="13.5" font-weight="700" fill="#F1F5F9">OTel Latency Rollups (p50 / p95 / p99)</text>
+    <text x="710" y="24" text-anchor="end" class="mono" font-size="11" fill="#8E9EB5">GET /api/otel/rollups · POST /v1/otel/jsonl</text>
+
+    <!-- Table Header -->
+    <rect x="14" y="36" width="696" height="24" rx="4" fill="#141922"/>
+    <text x="24" y="52" class="sans" font-size="10.5" font-weight="700" fill="#8E9EB5">SERVICE / SPAN</text>
+    <text x="276" y="52" text-anchor="end" class="sans" font-size="10.5" font-weight="700" fill="#8E9EB5">SPANS</text>
+    <text x="352" y="52" text-anchor="end" class="sans" font-size="10.5" font-weight="700" fill="#8E9EB5">P50</text>
+    <text x="424" y="52" text-anchor="end" class="sans" font-size="10.5" font-weight="700" fill="#8E9EB5">P95</text>
+    <text x="496" y="52" text-anchor="end" class="sans" font-size="10.5" font-weight="700" fill="#8E9EB5">P99</text>
+    <text x="522" y="52" class="sans" font-size="10.5" font-weight="700" fill="#8E9EB5">PROFILE</text>
+    <text x="698" y="52" text-anchor="end" class="sans" font-size="10.5" font-weight="700" fill="#8E9EB5">ERRORS</text>
+
+    <!-- Row 1 -->
+    <text x="24" y="79" class="mono" font-size="11.5" fill="#F1F5F9">api · POST /v1/checkout</text>
+    <text x="276" y="79" text-anchor="end" class="mono" font-size="11.5" fill="#B4C1D4">412</text>
+    <text x="352" y="79" text-anchor="end" class="mono" font-size="11.5" fill="#5EEAD4">14 ms</text>
+    <text x="424" y="79" text-anchor="end" class="mono" font-size="11.5" fill="#93C5FD">38 ms</text>
+    <text x="496" y="79" text-anchor="end" class="mono" font-size="11.5" fill="#FCD34D">62 ms</text>
+    <rect x="522" y="70" width="110" height="8" rx="4" fill="#0D1117"/>
+    <rect x="522" y="70" width="76" height="8" rx="4" fill="#3B82F6"/>
+    <rect x="522" y="70" width="28" height="8" rx="4" fill="#14B8A6"/>
+    <text x="698" y="79" text-anchor="end" class="mono" font-size="11.5" fill="#5EEAD4">0</text>
+    <line x1="14" y1="89" x2="710" y2="89" stroke="#2B3648"/>
+
+    <!-- Row 2 -->
+    <text x="24" y="106" class="mono" font-size="11.5" fill="#F1F5F9">worker · loop.health_sweep</text>
+    <text x="276" y="106" text-anchor="end" class="mono" font-size="11.5" fill="#B4C1D4">640</text>
+    <text x="352" y="106" text-anchor="end" class="mono" font-size="11.5" fill="#5EEAD4">6 ms</text>
+    <text x="424" y="106" text-anchor="end" class="mono" font-size="11.5" fill="#93C5FD">19 ms</text>
+    <text x="496" y="106" text-anchor="end" class="mono" font-size="11.5" fill="#B4C1D4">31 ms</text>
+    <rect x="522" y="97" width="110" height="8" rx="4" fill="#0D1117"/>
+    <rect x="522" y="97" width="44" height="8" rx="4" fill="#3B82F6"/>
+    <rect x="522" y="97" width="16" height="8" rx="4" fill="#14B8A6"/>
+    <text x="698" y="106" text-anchor="end" class="mono" font-size="11.5" fill="#5EEAD4">0</text>
+    <line x1="14" y1="116" x2="710" y2="116" stroke="#2B3648"/>
+
+    <!-- Row 3 -->
+    <text x="24" y="133" class="mono" font-size="11.5" fill="#F1F5F9">mcp · freewill_pulse</text>
+    <text x="276" y="133" text-anchor="end" class="mono" font-size="11.5" fill="#B4C1D4">368</text>
+    <text x="352" y="133" text-anchor="end" class="mono" font-size="11.5" fill="#5EEAD4">2 ms</text>
+    <text x="424" y="133" text-anchor="end" class="mono" font-size="11.5" fill="#93C5FD">8 ms</text>
+    <text x="496" y="133" text-anchor="end" class="mono" font-size="11.5" fill="#B4C1D4">14 ms</text>
+    <rect x="522" y="124" width="110" height="8" rx="4" fill="#0D1117"/>
+    <rect x="522" y="124" width="22" height="8" rx="4" fill="#3B82F6"/>
+    <rect x="522" y="124" width="8" height="8" rx="4" fill="#14B8A6"/>
+    <text x="698" y="133" text-anchor="end" class="mono" font-size="11.5" fill="#5EEAD4">0</text>
+  </g>
+</svg>
