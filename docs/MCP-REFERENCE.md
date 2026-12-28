@@ -1,205 +1,193 @@
 # MCP Tool Reference
 
-`freewill mcp` runs a newline-delimited JSON-RPC 2.0 Model Context Protocol server over `stdin`/`stdout`. Every tool operates against the configured WAL `bsqlite` database (`FREEWILL_DB`) and enforces `project_id` isolation and Four-Stops money locks.
+`freewill mcp` runs an MCP server that speaks newline-delimited JSON-RPC 2.0 over stdin and stdout, on protocol `2024-11-05`. It opens both databases: CRM tools read and write `crm.db`, and every other tool uses `freewill.db`. See [Architecture](ARCHITECTURE.md#two-databases-the-pii-wall).
 
-## Transport Envelope
+The code registers **57 tools**:
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"freewill_pulse","arguments":{}}}
+- 19 CRM tools
+- 8 decision tools
+- 30 engine tools
+
+This page is generated from the `add_mcp_tool` calls in `src/mcp.blood`, `src/crm_api.blood`, `src/crm_accounts_api.blood` and `src/decisions_api.blood`. The `push_tools_crm_sales` and `push_tools_crm_support` stubs register nothing yet. Required and optional arguments come from each tool's input schema. In the `Gate` column, **money-gated** is the `money_gated` flag set in code, and ¹ marks a tool that `tools/list` reports as gated even though the code does not set the flag.
+
+> [!IMPORTANT]
+> **Five tools are money-gated in code:** `freewill.crm_queue_campaign`, `freewill.crm_queue_content`, `freewill.decide`, `approval_decide` and `freewill.support.ingest`. They carry `money_gated: true` and `auto_heal_allowed: false`. Each of these calls does one of three things:
+>
+> - **Opens an approval.** Bulk or cold campaign sends, content publishing and billing tickets open a Four-Stops approval in `fw_approvals`.
+> - **Consumes a token.** `approval_decide` consumes a human approval token. So does `freewill.decide` when the decision is linked to an approval. Over MCP, that requires the server to have `FREEWILL_APPROVAL_TOKEN` set.
+> - **Runs ungated.** `freewill.crm_queue_campaign` queues a warm send to a single recipient without an approval. `freewill.support.ingest` files a non-billing ticket without one.
+
+`tools/list` publishes these flags under each tool's `annotations`.
+
+¹ **Listed only.** bloodkit's Four-Stops text matcher also flags `freewill.crm_lookup_contact` and `freewill.crm_record_revenue` as `money_gated`, because their descriptions mention Stripe. These two tools run without an approval. Only their `tools/list` annotations change.
+
+## Transport
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"freewill.crm_upsert_contact","arguments":{"project_id":"demo","full_name":"Ada Example","email":"ada@example.com"}}}' \
+  | FREEWILL_DB=./freewill.db ./build/freewill mcp
 ```
 
----
+Every CRM tool requires `project_id`, which must match `^[a-z0-9][a-z0-9._-]{0,63}$`.
 
-## 0. System & Pulse
+MCP runs over stdio only. Remote MCP over HTTP with scoped bearer tokens is in progress (cl-11b2).
 
-### `freewill_pulse`
-Returns a consolidated snapshot of all six subsystems (`PulseSummary`).
-- **Input:** `{}`
-- **Output:**
-```json
-{
-  "ok": true,
-  "version": "0.1.0",
-  "kill_switch_active": false,
-  "workflows_active": 4,
-  "dlq_open": 0,
-  "board_open": 3,
-  "board_in_progress": 1,
-  "active_locks": 1,
-  "otel_spans": 1420,
-  "otel_errors_open": 0,
-  "experiments_active": 2,
-  "axioms_playbook": 1,
-  "gen3_healed_zero": 7,
-  "approvals_pending": 0,
-  "probes_unhealthy": 0,
-  "incidents_open": 0
-}
-```
+## 1. CRM
 
----
+### 1.1 Client Records
 
-## 1. Durable Loops
+Contacts, identities, consent and suppression, companies/accounts, owners, custom fields, GDPR/LGPD.
 
-### `workflow_register`
-Creates a durable cron or webhook workflow.
-- **Input:**
-```json
-{"project_id":"demo","name":"nightly-rollup","trigger_kind":"cron","cron_interval_ms":60000,"webhook_path":"","step_spec":"rollup:otel","max_retries":3,"money_gated":false}
-```
-- **Output:** `{"ok":true,"id":"wf_a1b2c3d4"}`
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `freewill.crm_upsert_contact` | — | `project_id` | `canonical_person_id`, `full_name`, `email`, `phone`, `whatsapp_id`, `ig_handle`, `stripe_customer_id`, `lastlink_customer_id`, `tags_csv`, `enrichment_json` | Upsert a customer contact and sync normalized identities in isolated crm.db |
+| `freewill.crm_lookup_contact` | listed only ¹ | `project_id` | `contact_id`, `kind`, `value` | Resolve a customer contact by id or O(1) indexed identity (email/phone/whatsapp/ig/stripe/lastlink) |
+| `freewill.crm_record_consent` | — | `project_id`, `contact_id`, `channel`, `status` | `source`, `proof_hash` | Record channel opt-in/opt-out/revoked consent with SHA-256 proof and auto-suppression |
+| `freewill.crm_account_upsert` | — | `project_id` | `account_id`, `name`, `domain`, `industry`, `size_band`, `lifecycle`, `tags_csv`, `owner_id` | Upsert a company/account by id or normalized domain with lifecycle prospect/customer/churned, tags and owner |
+| `freewill.crm_account_get` | — | `project_id` | `account_id`, `lifecycle`, `owner_id`, `tag`, `limit`, `cursor` | Get an account view (linked contacts, LTV revenue rollup, custom fields) by account_id, or list accounts filtered by lifecycle/owner_id/tag with keyset cursor |
+| `freewill.crm_account_link` | — | `project_id`, `contact_id` | `account_id`, `role`, `is_primary`, `unlink`, `auto` | Link or unlink a contact to an account (one primary per contact), or auto-link by business email domain skipping free-mail |
+| `freewill.crm_owner_assign` | — | `project_id`, `record_kind`, `record_id` | `owner_id`, `unassign` | Assign or unassign an operator/agent owner handle for a contact/account/deal/ticket record |
+| `freewill.crm_owner_list` | — | `project_id`, `owner_id` | `record_kind`, `limit` | List records owned by an operator/agent handle, optionally filtered by record_kind |
+| `freewill.crm_field_define` | — | `project_id`, `record_kind`, `key`, `field_type` | `label`, `options_csv`, `required` | Define a typed custom field (text/number/bool/date/enum) for a record kind; max 100 per kind |
+| `freewill.crm_field_set` | — | `project_id`, `record_kind`, `record_id`, `key` | `value` | Set (or clear with empty value) a strictly validated custom field value on a record and return its fields |
+| `freewill.crm_gdpr_export` | — | `project_id`, `contact_id` | — | Export a complete portable GDPR/LGPD JSON bundle for a contact with SHA-256 audit receipt |
+| `freewill.crm_gdpr_forget` | — | `project_id`, `contact_id` | — | Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt |
 
-### `workflow_list`
-Lists workflows filtered optionally by `project_id`.
-- **Input:** `{"project_id":"demo"}`
-- **Output:** `{"ok":true,"workflows":[{"id":"wf_a1b2c3d4","name":"nightly-rollup","paused":false,"run_count":2}]}`
+### 1.2 Sales
 
-### `workflow_trigger`
-Enqueues and runs a workflow with an optional `idempotency_key`.
-- **Input:** `{"id":"wf_a1b2c3d4","idempotency_key":"manual-001","payload_json":"{}"}`
-- **Output:** `{"ok":true,"run_id":"run_01","status":"succeeded"}`
+The deal pipeline is in progress (cl-d2d3). Today this pillar covers payment events and LTV.
 
-### `workflow_tick`
-Executes all due, non-paused cron workflows unless the global kill switch is engaged.
-- **Input:** `{"project_id":"demo"}`
-- **Output:** `{"ok":true,"triggered":1,"skipped_kill_switch":false}`
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `freewill.crm_record_revenue` | listed only ¹ | `project_id`, `contact_id`, `provider`, `external_event_id`, `amount_cents` | `currency`, `status` | Record an idempotent Stripe or Lastlink revenue event and atomically update contact LTV |
 
-### `workflow_pause`
-Pauses or resumes a workflow.
-- **Input:** `{"id":"wf_a1b2c3d4","paused":true}`
-- **Output:** `{"ok":true,"id":"wf_a1b2c3d4","paused":true}`
+### 1.3 Customer Support
 
-### `workflow_kill_switch`
-Engages or disengages the global execution kill switch.
-- **Input:** `{"active":true,"reason":"incident-triage"}`
-- **Output:** `{"ok":true,"kill_switch_active":true,"reason":"incident-triage"}`
+Tickets with SLA timers are in progress (cl-5d61). Today support runs on inbox threads plus the ticket-ingest contract.
 
-### `workflow_dlq_replay`
-Replays an open dead-letter run by DLQ ID.
-- **Input:** `{"id":"dlq_01"}`
-- **Output:** `{"ok":true,"dlq_id":"dlq_01","replayed":true}`
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `freewill.crm_ingest_message` | — | `project_id`, `contact_id`, `channel`, `direction`, `body_text` | `external_thread_id`, `external_id` | Ingest inbound or outbound channel message, update 24h thread window, and append timeline |
+| `freewill.support.ingest` | **money-gated** | `project_id`, `summary` | `id`, `category`, `severity`, `created_ms`, `money_gated`, `auto_heal_allowed` | Ingest a getzeny.support ticket enforcing Four-Stops billing lock and Work Board tracking |
 
----
+### 1.4 Marketing
 
-## 2. Work Board
+Creating segments and campaigns, delivery feedback, referrals and the CAPI outbox are HTTP-only today. See [HTTP-only CRM routes](#http-only-crm-routes).
 
-### `board_task_create`
-Creates a task (and optional parent or DAG dependency edges).
-- **Input:**
-```json
-{"project_id":"demo","title":"Index p95 span query","priority":80,"tags_csv":"perf,otel","surface":"src/otel.blood","why":"Keep dashboard under 50ms"}
-```
-- **Output:** `{"ok":true,"id":"tsk_01"}`
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `freewill.crm_eval_segment` | — | `project_id` | `segment_id`, `stage_filter`, `tag_filter`, `channel_filter`, `min_ltv_cents` | Evaluate a saved or ad-hoc customer segment with parameterized SQL respecting consents and suppressions |
+| `freewill.crm_queue_campaign` | **money-gated** | `project_id`, `campaign_id` | `is_cold_outbound` | Queue a campaign send with Four-Stops approval gate for bulk (>1) or cold outbound broadcasts |
+| `freewill.crm_queue_content` | **money-gated** | `project_id`, `channel`, `title` | `body`, `scheduled_s` | Queue outbound channel content into pending_approval with Four-Stops gate |
 
-### `board_task_list`
-Searches and filters tasks in `<50ms` by `project_id`, `status`, `tag`, or free-text `query`.
-- **Input:** `{"project_id":"demo","status":"open","tag":"perf"}`
-- **Output:** `{"ok":true,"tasks":[{"id":"tsk_01","title":"Index p95 span query","status":"open","priority":80}]}`
+### 1.5 Decision evidence
 
-### `board_task_claim`
-Atomically claims an open task and acquires its surface collision lock if `surface` is set.
-- **Input:** `{"id":"tsk_01","owner":"agent-alpha","ttl_ms":300000}`
-- **Output:** `{"ok":true,"id":"tsk_01","status":"in_progress","lock_acquired":true}`
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `freewill.crm_top_feedback` | — | `project_id` | `limit` | Rank customer feature requests by summed voter LTV cents |
 
-### `board_task_done`
-Marks a task `done`, records its `proof_sha` and `result`, and releases any held surface lock.
-- **Input:** `{"id":"tsk_01","proof_sha":"a1b2c3d4e5f6","result":"p95 reduced to 11ms"}`
-- **Output:** `{"ok":true,"id":"tsk_01","status":"done"}`
+## 2. Decisions
 
-### `board_locks_list`
-Lists non-expired surface collision locks.
-- **Input:** `{"project_id":"demo"}`
-- **Output:** `{"ok":true,"locks":[{"surface_key":"demo:src/otel.blood","task_id":"tsk_01","owner":"agent-alpha"}]}`
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `freewill.propose_decision` | — | `title`, `context` | `project_id`, `app_id`, `format`, `bucket`, `proposer_agent`, `template_id`, `recommended_option_id`, `expected_impact`, `approval_id`, `options` | Propose a structured decision card (CHOICE requires 2-3 options, recommendation, and context) |
+| `freewill.decisions_feed` | — | — | `app`, `project_id`, `bucket`, `limit`, `include_suppressed` | Return the ranked For-You founder decision feed with 4-bucket balance, template quality, and Shadow CEO stats |
+| `freewill.decide` | **money-gated** | `chosen_option_id` | `decision_id`, `id`, `founder_why`, `approval_token`, `decided_by`, `spawn_task`, `auto_decide` | Decide an open decision, save taste rule, resolve linked Four-Stops approval, and atomically spawn work board task |
+| `freewill.vote_decision` | — | `vote` | `decision_id`, `id`, `reason` | Upvote (1) or downvote (-1) a decision question with a reason chip to tune or suppress noisy templates |
+| `freewill.skip_decision` | — | — | `decision_id`, `id` | Skip an open decision card (increments skip_count and applies skip decay) |
+| `freewill.ask_decision` | — | `title` | `project_id`, `app_id`, `question`, `context`, `bucket`, `proposer_agent` | Create a founder ASK card and automatically spawn a linked research,decision-options task |
+| `freewill.decision_lineage` | — | — | `decision_id`, `id` | Return end-to-bottom lineage: decision, options, votes, taste_rule, tasks, commit_receipts, otel_summary, experiments, financial_return_cents |
+| `freewill.record_commit_receipt` | — | `sha`, `project_id` | `task_id`, `decision_id`, `agent`, `verified_json`, `latency_ms`, `revenue_delta_cents` | Record a landed clot commit receipt linked to a task and decision with verified proof and revenue delta |
 
----
+Decision tools take `id` as an alias for `decision_id`. A `CHOICE` card needs 2–3 options plus a recommendation and context. To ground a card in customer evidence, pass ranked items from `freewill.crm_top_feedback` and revenue figures as the card's `context` and `expected_impact`. Nothing creates decisions from CRM data automatically.
 
-## 3. OTel Telemetry
+## 3. Engine
 
-### `otel_ingest_jsonl`
-Ingests newline-delimited span, metric, and error events with automatic secret redaction.
-- **Input:**
-```json
-{"jsonl":"{\"kind\":\"span\",\"project_id\":\"demo\",\"service\":\"api\",\"name\":\"GET /health\",\"duration_ms\":9.2,\"status\":\"ok\"}"}
-```
-- **Output:** `{"ok":true,"spans":1,"metrics":0,"errors":0}`
+The engine is the ops layer underneath the CRM. It covers durable loops, the work board, OTel, experiments, Gen 3 escalation and health.
 
-### `otel_rollups`
-Computes avg, p50, p95, and p99 span latencies per service and operation.
-- **Input:** `{"project_id":"demo","service":"api"}`
-- **Output:** `{"ok":true,"rollups":[{"service":"api","name":"GET /health","count":42,"avg_ms":10.4,"p50_ms":9.2,"p95_ms":18.7,"p99_ms":24.1}]}`
+`workflow_trigger` has no money gate of its own. When the target workflow was registered with `money_gated: true`, though, the call needs `approval_token` inside `payload_json`. Each token can be used once, and over MCP the server must have `FREEWILL_APPROVAL_TOKEN` set.
 
-### `otel_errors`
-Lists grouped error fingerprints ordered by spike alert status and recency.
-- **Input:** `{"project_id":"demo"}`
-- **Output:** `{"ok":true,"errors":[{"service":"api","error_type":"TimeoutError","count":12,"recent_15m":9,"spike_alert":true}]}`
+### 3.1 Pulse and durable loops
 
----
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `freewill_pulse` | — | — | — | Return the consolidated ops snapshot (loops, board, OTel, experiments, Gen 3, health); PII-free, no CRM counts |
+| `workflow_register` | — | `name` | `project_id`, `trigger_kind`, `cron_interval_ms`, `webhook_path`, `step_spec`, `max_retries`, `money_gated` | Create a durable cron, webhook, or manual workflow |
+| `workflow_list` | — | — | `project_id` | List registered workflows optionally filtered by project_id |
+| `workflow_trigger` | — | `id` | `idempotency_key`, `payload_json` | Trigger a workflow run with optional idempotency_key |
+| `workflow_tick` | — | — | `now_ms` | Execute all due cron workflows and retries unless kill switch is active |
+| `workflow_pause` | — | `id`, `paused` | — | Pause or resume a workflow |
+| `workflow_kill_switch` | — | `active` | `scope`, `reason` | Engage or disengage global or project execution kill switch |
+| `workflow_dlq_replay` | — | `id` | — | Replay an un-replayed dead-letter queue entry |
 
-## 4. Experiments & Bayesian Axioms
+### 3.2 Work board
 
-### `experiment_create`
-Creates an A/B experiment with configurable traffic weights and sequential stopping bounds.
-- **Input:**
-```json
-{"project_id":"demo","name":"Checkout Copy v2","surface":"checkout","metric":"conversion","control_weight":50,"treatment_weight":50,"min_per_arm":100}
-```
-- **Output:** `{"ok":true,"id":"exp_01"}`
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `board_task_create` | — | `title` | `project_id`, `parent_id`, `owner`, `priority`, `tags_csv`, `surface`, `why` | Create a work board task with tags, surface, and priority |
+| `board_task_list` | — | — | `project_id`, `status`, `owner`, `tag`, `query`, `limit` | Search and filter work board tasks by project, status, tag, or query |
+| `board_task_claim` | — | `id`, `owner` | `ttl_ms` | Atomically claim an open task and acquire its surface collision lock |
+| `board_task_done` | — | `id` | `owner`, `proof_sha`, `result`, `unchecked` | Complete a board task with proof SHA and release its surface lock |
+| `board_locks_list` | — | — | `project_id` | List active non-expired surface collision locks |
 
-### `experiment_bucket`
-Deterministically buckets a subject using SHA-256 52-bit hashing.
-- **Input:** `{"project_id":"demo","experiment_id":"exp_01","surface":"checkout","user_id":"subject-42"}`
-- **Output:** `{"ok":true,"arm":"treatment","roll":0.6412}`
+### 3.3 OTel telemetry
 
-### `experiment_evaluate`
-Checks Sample Ratio Mismatch (SRM) and runs Beta-Binomial / O'Brien-Fleming sequential stopping.
-- **Input:** `{"id":"exp_01"}`
-- **Output:** `{"ok":true,"status":"running","srm_detected":false,"decision":"continue"}`
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `otel_ingest_jsonl` | — | `jsonl` | `project_id` | Ingest freewill.otel.v1 or standard OTel span, metric, and error JSONL |
+| `otel_rollups` | — | `project_id` | `service` | Query p50, p95, p99, and avg span latency rollups per service |
+| `otel_errors` | — | `project_id` | `spikes_only` | List fingerprinted error groups ordered by spike alerts and recency |
 
-### `axiom_list`
-Returns ranked Bayesian axioms with external prior cap (`<= 0.55`), posterior confidence, and `playbook_2apps` promotion state.
-- **Input:** `{"project_id":"demo"}`
-- **Output:** `{"ok":true,"axioms":[{"id":"ax_01","domain":"checkout","prior":0.55,"confidence":0.84,"proven_apps":2,"status":"playbook_2apps"}]}`
+### 3.4 Experiments and axioms
 
----
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `experiment_create` | — | `name`, `surface` | `project_id`, `metric`, `alpha`, `min_per_arm`, `max_visitors`, `control_weight`, `treatment_weight` | Create a sequential A/B experiment with configurable traffic weights |
+| `experiment_bucket` | — | `experiment_id` | `project_id`, `surface`, `unit_id`, `user_id`, `control_weight`, `treatment_weight`, `salt` | Deterministically bucket a unit via SHA-256 52-bit hashing |
+| `experiment_obs` | — | `experiment_id`, `arm` | `project_id`, `assigned`, `visitors`, `conversions`, `revenue_cents` | Record arm assignments, visitors, conversions, and revenue cents |
+| `experiment_evaluate` | — | `id` | `elapsed_days`, `guardrail_breached` | Run SRM check and Beta-Binomial/O'Brien-Fleming sequential stopping |
+| `axiom_create` | — | `domain`, `statement` | `project_id`, `expected_lift_usd`, `apps_applicable`, `test_token_cost` | Create a Bayesian product axiom candidate |
+| `axiom_evidence` | — | `axiom_id`, `tier` | `evidence_id`, `app_id`, `note` | Record E1-E3, I1-I3, or DISPROOF evidence on a Bayesian axiom |
+| `axiom_list` | — | `project_id` | `domain`, `exclude_disproven` | List ranked Bayesian axioms with confidence and playbook status |
 
-## 5. Gen 3 Governors & Four-Stops Approvals
+### 3.5 Gen 3 governors and Four-Stops approvals
 
-### `gen3_report_finding`
-Ingests an operational finding and routes it through `$0` check -> `$0` heal -> small triage -> strong wake, suppressing auto-heal if `four_stops_action` is present.
-- **Input:**
-```json
-{"project_id":"demo","system_id":"billing","title":"Refund webhook retry storm","severity":1,"four_stops_action":"refund"}
-```
-- **Output:** `{"ok":true,"id":"fnd_01","tier_used":"suppressed_four_stops","approval_id":"apr_01"}`
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `gen3_report_finding` | — | `title` | `project_id`, `system_id`, `severity`, `blocks_sales`, `four_stops_action`, `heal_action`, `triaged_noise`, `detail` | Route a finding through Gen 3 ladder with Four-Stops money lock |
+| `gen3_meta_review` | — | `finding_id` | `project_id`, `q0_eliminate`, `q1_better_check`, `q2_context_score`, `q3_self_heal`, `q4_propagate` | Record Q0..Q4 Meta-Review answers for a finding |
+| `approval_decide` | **money-gated** | `id`, `decision` | `approval_token`, `decided_by` | Approve or reject a Four-Stops request (approval requires token) |
+| `approvals_list` | — | `project_id` | `only_pending` | List pending or historical Four-Stops approvals for a project |
 
-### `gen3_meta_review`
-Records Q0..Q4 Meta-Review answers for a woken finding.
-- **Input:** `{"finding_id":"fnd_01","project_id":"demo","q0_eliminate":"dedup webhook key","q1_better_check":"alert at 3 retries","q2_context_score":5,"q3_self_heal":"none (money gated)","q4_propagate":true}`
-- **Output:** `{"ok":true,"outcome_state":"meta_reviewed"}`
+### 3.6 Health probes and rollbacks
 
-### `approval_decide`
-Approves or rejects a pending Four-Stops money-gated request. Approval requires a non-empty human `approval_token`.
-- **Input:** `{"id":"apr_01","decision":"approved","approval_token":"human-review-ticket-104","decided_by":"operator"}`
-- **Output:** `{"ok":true,"id":"apr_01","status":"approved"}`
+| Tool | Gate | Required | Optional | What it does |
+|---|---|---|---|---|
+| `health_probe_register` | — | `name`, `target` | `project_id`, `kind`, `slo_latency_ms`, `fail_threshold`, `money_gated`, `rollback_cmd` | Register an HTTP or process health probe with SLO budget |
+| `health_probe_run` | — | `id` | — | Execute a health probe, update hysteresis, and trigger non-money rollback |
+| `health_incidents_list` | — | — | `project_id`, `status`, `only_open` | List open or resolved health incidents |
 
----
+## HTTP-only CRM Routes
 
-## 6. Health Probes & Rollbacks
+These CRM operations have no MCP tool yet. Call them over HTTP. Paths are relative to `/api/crm/`.
 
-### `health_probe_register`
-Registers an HTTP or process health probe with SLO latency budget and optional non-money rollback command.
-- **Input:**
-```json
-{"project_id":"demo","name":"api-ready","kind":"http","target":"http://127.0.0.1:8080/health","slo_latency_ms":250,"fail_threshold":2,"money_gated":false,"rollback_cmd":"systemctl reload api"}
-```
-- **Output:** `{"ok":true,"id":"prb_01"}`
+| Area | Routes |
+|---|---|
+| Contacts | `POST /contacts/stage`, `POST /contacts/enrich`, `GET /timeline`, `GET /consents/check` |
+| Accounts & fields | `GET /accounts/by-contact`, `GET /fields/defs`, `GET /fields` |
+| Marketing | `POST /segments`, `POST /campaigns`, `POST /campaigns/approve`, `POST /campaigns/feedback`, `POST /referrals`, `POST /referrals/redeem`, `POST /capi`, `POST /attributions` |
+| Feedback | `POST /feedback`, `POST /feedback/vote` |
 
-### `health_probe_run`
-Executes a health probe, updates failure hysteresis, opens incidents on SLO breach, and runs non-money rollback hooks (or blocks rollback if `money_gated` is true).
-- **Input:** `{"id":"prb_01"}`
-- **Output:** `{"ok":true,"id":"prb_01","status":"healthy","latency_ms":14}`
+Unlinking and unassigning are not in this list because they also work over MCP: pass `unlink: true` to `freewill.crm_account_link` or `unassign: true` to `freewill.crm_owner_assign`. The full route list is in [Architecture](ARCHITECTURE.md#crm-http-routes).
 
-### `health_incidents_list`
-Lists open or resolved health incidents and rollback audit entries.
-- **Input:** `{"project_id":"demo","status":"open"}`
-- **Output:** `{"ok":true,"incidents":[]}`
+## Not Yet Available
+
+These tools are not registered on `main`, so do not call them. Their names come from the name prefixes that the stub dispatchers check for.
+
+| Planned tools | Card |
+|---|---|
+| `freewill.crm_deal*` (sales pipeline) | in progress (cl-d2d3) |
+| `freewill.crm_ticket*` (support tickets) | in progress (cl-5d61) |
+| MCP over HTTP with scoped bearer tokens | in progress (cl-11b2) |

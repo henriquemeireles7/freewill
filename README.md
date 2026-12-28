@@ -1,53 +1,74 @@
 # freewill
 
-`v0.1.0` · `Blood 0.0.23` · `BSL 1.1 → AGPLv3` · `Zero-CDN Embedded UI`
+`v0.1.0` · `Blood 0.0.23` · `BSL 1.1 → AGPLv3` · `single binary` · `MCP + HTTP`
 
-**Headless autonomous MCP orchestrator, telemetry collector, experimentation engine, and closed-loop health governor compiled into a single Blood binary.**
+**A headless CRM that agents can use.** freewill is the single system of record for every customer, lead, client, sales conversation, support conversation, payment and feedback item across the getzeny apps. Agents and the founder read and write the same records over MCP or HTTP, so their decisions rest on real customer data.
 
-`freewill` replaces six fragmented ops tools with one zero-dependency native executable backed by pure-Blood WAL `bsqlite` storage, an embedded dark/light **Mission Control** operator dashboard, and a full stdio **Model Context Protocol (MCP)** server.
+- **The customer data and the ops data are kept apart.** Customer PII lives only in `crm.db`. The ops database `freewill.db` holds workflows, tasks, telemetry and approvals, and it stays PII-free.
+- **Decisions sit on top of the CRM.** Agents bring revenue-weighted evidence from the CRM into a decisions engine with a ranked For-You feed, experiments and Gen 3 governors.
+- **An ops engine sits underneath.** It provides durable workflows, a work board, OTel, health probes and the Four-Stops money lock. It is all one native [Blood](https://blood-lang.org) binary with embedded `bsqlite`, and needs no server, broker or CDN.
 
-## Quickstart (`v0.1.0`)
+## The Five CRM Pillars
 
-Requires Blood toolchain `0.0.23` (`blood --version`).
+| Pillar | Available now on `main` | In progress |
+|---|---|---|
+| **1. Client Records** | Contacts with normalized identities (email, phone, WhatsApp, Instagram, Stripe, Lastlink), lifecycle stages (`lead`, `trial`, `paid`, `at_risk`, `churned`, `advocate`), tags and enrichment. Companies/accounts with contact links and auto-linking by business email domain (free-mail domains are skipped). Owners, typed custom fields, a consent ledger with SHA-256 proof, automatic suppression, a per-contact timeline, and GDPR/LGPD export and forget with audit receipts. | — |
+| **2. Sales** | Idempotent Stripe and Lastlink revenue events that update contact LTV atomically. Account LTV rollups, attribution records, and the account lifecycle (`prospect` / `customer` / `churned`). | Deal pipeline: stages, next steps, win/loss and forecast ([cl-d2d3](#status-and-roadmap)) |
+| **3. Customer Support** | Two-way inbox threads (email, WhatsApp, IG DM, SMS, in-app) on the contact timeline. `freewill.support.ingest` routes an incoming ticket through Gen 3 onto the work board. Billing tickets are always Four-Stops locked. | Tickets with priority, assignee, SLA timers, macros and CSAT ([cl-5d61](#status-and-roadmap)) |
+| **4. Marketing** | Segments that respect consent and suppression. Campaigns that are **Four-Stops gated** when they go to more than one recipient or are cold outbound, with a bounce/complaint spam circuit breaker. Referrals that reject self-referral. A gated content queue. A Meta/Google CAPI outbox, which only queues events as dry runs today. | — |
+| **5. Decisions** | `freewill.crm_top_feedback` ranks feature requests by the summed LTV of the people who voted for them. Agents carry that evidence and the revenue records into `freewill.propose_decision`. | — |
+
+Every pillar is exposed as MCP tools, listed in the [MCP reference](docs/MCP-REFERENCE.md), and under `/api/crm/*`, described in [Architecture](docs/ARCHITECTURE.md#crm-http-routes).
+
+## Decisions on Top
+
+- **Decisions Engine:** `propose` → `decide` / `vote` / `skip` / `ask`. It also keeps taste rules, links each decision to a Four-Stops approval, and can create a work board task from a decision. Lineage runs from each decision to its tasks, commit receipts, OTel, experiments and financial return.
+- **For-You feed:** decisions ranked across four buckets (`FEATURES`, `QUALITY`, `SPEED_SAFETY`, `APPROVALS`), with template-quality and skip decay.
+- **Experiments:** deterministic SHA-256 bucketing, SRM checks and sequential stopping. A Bayesian axiom registry promotes an axiom to `playbook_2apps` once it is proven in two apps.
+- **Gen 3 governors:** each issue climbs a fixed ladder. First a `$0` check, then a `$0` verified self-heal (non-money issues only), then a small AI triage, and last a strong AI wake that is followed by a Q0..Q4 meta-review.
+
+## The Engine Underneath
+
+`freewill doctor` reports `"subsystems":8`. Those are the CRM, Decisions, and six engine subsystems:
+
+| Engine subsystem | What it does |
+|---|---|
+| Durable loops | Cron and webhook workflows, idempotent retries, a dead-letter queue (DLQ) with replay, pause/resume, and a global kill switch |
+| Work board | Tasks, sub-task DAGs with cycle checks, tag filters, atomic claim/done with proof SHAs, and surface collision locks |
+| OTel | Span, metric and error ingest over JSONL, p50/p95/p99 rollups, error fingerprints and spike alerts |
+| A/B experiments | 52-bit SHA-256 bucketing, SRM checks, Beta-Binomial / O'Brien-Fleming stopping |
+| Gen 3 escalation | The ladder above, plus the Four-Stops money lock |
+| Health | HTTP and process probes, failure hysteresis, SLO incidents, and non-money auto-rollback |
+
+On top of these sit a stdio **MCP server** with 57 tools and the embedded **Mission Control** UI.
+
+## Four-Stops Money Lock
+
+> [!IMPORTANT]
+> Money-gated actions carry `money_gated: true` and `auto_heal_allowed: false`. That covers payments, refunds, live prices, payouts, ad spend, bulk or cold campaign sends and content publishing. No loop, probe or Gen 3 tier can auto-heal or auto-roll-back them. They wait in `fw_approvals` until a human approves them with a token.
+
+Five MCP tools are money-gated in code: `freewill.crm_queue_campaign`, `freewill.crm_queue_content`, `freewill.decide`, `approval_decide`, and `freewill.support.ingest`. `tools/list` also flags `freewill.crm_lookup_contact` and `freewill.crm_record_revenue`, because bloodkit's text matcher sees "Stripe" in their descriptions, but neither of them waits for an approval. Approving over MCP requires the server to have `FREEWILL_APPROVAL_TOKEN` set. Before free text is written to `freewill.db` (telemetry, tasks, findings, approvals), `sanitize_text` redacts API keys, bearer tokens, JWTs, PEM blocks and email addresses.
+
+## Quickstart
+
+Requires the Blood toolchain `0.0.23` (`blood --version`).
 
 ```sh
 git clone https://github.com/henriquemeireles7/freewill.git && cd freewill
 blood check && blood test && blood build -o build/freewill
-./build/freewill doctor --json
+./build/freewill doctor          # "ok":true, "crm_sqlite_ok":true, "subsystems":8
 FREEWILL_DB=./freewill.db ./build/freewill serve --host 127.0.0.1 --port 8787
-# Or attach as a stdio MCP server:
-# FREEWILL_DB=./freewill.db ./build/freewill mcp
 ```
 
-Open `http://127.0.0.1:8787/` for the embedded Mission Control dashboard (zero external CDN requests, dark/light theme toggle, desktop and mobile responsive). Run `./build/freewill ui-assets` to inspect embedded assets.
+`crm.db` is created next to `freewill.db` unless you set `FREEWILL_CRM_DB` or `--crm-db`. To create a contact and look it up again:
 
-![freewill Mission Control Operator Dashboard](assets/mission-control-demo.svg)
+```sh
+curl -s -X POST http://127.0.0.1:8787/api/crm/contacts -H 'Content-Type: application/json' \
+  -d '{"project_id":"demo","full_name":"Ada Example","email":"ada@example.com","tags_csv":"beta"}'
+curl -s "http://127.0.0.1:8787/api/crm/contacts?project_id=demo&kind=email&value=ada@example.com"
+```
 
-*Mission Control preview (synthetic demo data): Global Kill Switch, Pending Four-Stops Approvals queue, six subsystem KPIs, and OTel p50/p95/p99 latency rollups served directly from the compiled binary.*
-
-## 6-Subsystem Capability Matrix
-
-| Subsystem | Replaces | Capabilities |
-|---|---|---|
-| **1. Durable Loops** | n8n / Temporal | SQLite-backed cron and webhook workflows, idempotent retries, dead-letter queue (DLQ) replay, pause/resume, and instant global kill switch. |
-| **2. Work Board** | Linear | Tasks, sub-task DAGs with cycle checking, multi-tag filters, atomic claim/done with proof SHAs, surface collision locks, `<50ms` query and pulse latency. |
-| **3. OTel Telemetry** | PostHog / Sentry | Span, metric, and error ingestion over HTTP JSONL (`/v1/otel/jsonl`), strict `project_id` tenant isolation, p50/p95/p99 latency rollups, error grouping, and 15-minute spike alerts. |
-| **4. Experiments & Axioms** | Statsig | Deterministic SHA-256 52-bit bucketing, Sample Ratio Mismatch (SRM) detection, Beta-Binomial / O'Brien-Fleming sequential stopping, and Bayesian Axiom registry (`<= 0.55` external prior cap, `playbook_2apps` promotion). |
-| **5. Gen 3 Governors** | CrewAI / Escalation | `$0` deterministic check -> `$0` verified self-heal (non-money only) -> small AI triage -> strong AI wake with structured context packet + Q0..Q4 Meta-Review. |
-| **6. Health & SLOs** | BetterStack | HTTP and process health probes, failure threshold hysteresis, SLO breach incidents, and non-money auto-rollback hooks with full audit ledger. |
-
-## Four-Stops Safety Guarantee
-
-> [!IMPORTANT]
-> **Engine-Enforced Four-Stops Money Lock (`money_gated: true`, `auto_heal_allowed: false`)**
->
-> - **Hard boundary on money:** Payments, refunds, live pricing, payouts, ad spend caps, and locked gate mutations **cannot** be auto-healed or auto-rolled-back by any loop, health probe, or Gen 3 tier.
-> - **Explicit human approval:** Every money-gated finding pauses in `fw_approvals` (`status = 'pending'`) until an operator submits an approval token via `POST /api/approvals/decide` or the Mission Control UI.
-> - **Automatic redaction:** Credentials, bearer tokens, PEM blocks, and email addresses are stripped before telemetry or audit logs hit SQLite.
-
-## Connect an MCP Client
-
-Wire `freewill mcp` into Claude Code, Codex, Gemini, or any stdio MCP client:
+To connect an MCP client such as Claude Code, Codex or Gemini over stdio:
 
 ```json
 {
@@ -55,52 +76,61 @@ Wire `freewill mcp` into Claude Code, Codex, Gemini, or any stdio MCP client:
     "freewill": {
       "command": "/path/to/build/freewill",
       "args": ["mcp"],
-      "env": {
-        "FREEWILL_DB": "/path/to/freewill.db"
-      }
+      "env": { "FREEWILL_DB": "/path/to/freewill.db" }
     }
   }
 }
 ```
 
-Verify the server from your terminal with a `tools/list` call:
+The [Quickstart guide](docs/QUICKSTART.md) also covers OTel ingest, workflows and experiments.
 
-```sh
-printf '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n' \
-  | FREEWILL_DB=./freewill.db ./build/freewill mcp
-```
+![freewill Mission Control](assets/mission-control-demo.svg)
 
-## Verify Live Pulse & OTel Ingest
+*Mission Control preview with synthetic demo data. It shows the kill switch, the Four-Stops approvals queue, the engine KPIs and the OTel latency rollups. CRM screens are still [in progress](#status-and-roadmap).*
 
-Once `freewill serve` is running on `127.0.0.1:8787`, verify pulse telemetry and OTel JSONL ingestion:
+## Configuration
 
-```sh
-curl -s http://127.0.0.1:8787/api/pulse
-curl -s -X POST http://127.0.0.1:8787/v1/otel/jsonl \
-  -H 'Content-Type: application/x-ndjson' \
-  --data-binary '{"kind":"span","project_id":"demo","service":"api","name":"GET /items","duration_ms":18.4,"status":"ok"}'
-curl -s "http://127.0.0.1:8787/api/otel/rollups?project_id=demo"
-```
+| Variable / flag | Purpose |
+|---|---|
+| `FREEWILL_DB` / `--db` | Path to the ops database. The default is `$HOME/.freewill/freewill.db`. |
+| `FREEWILL_CRM_DB` / `--crm-db` | Path to the CRM database. The default is `crm.db` beside `freewill.db`, or `<name>.crm.db` when the ops file has another name. |
+| `FREEWILL_API_TOKEN` | Bearer token for `/api/*`, `/v1/*`, `/webhooks/*` and every non-`GET` request. `serve` will not bind a non-loopback host unless this is set. |
+| `FREEWILL_ALLOWED_HOSTS` | Extra `Host` values that the HTTP guard accepts |
+| `FREEWILL_WEBHOOK_SECRET` | When set, `/webhooks/*` requires a valid `X-Freewill-Signature` and `X-Freewill-Timestamp` |
+| `FREEWILL_APPROVAL_TOKEN` | Server secret for approval tokens. Approvals over MCP require it. |
+
+## Status and Roadmap
+
+| Item | Status |
+|---|---|
+| Client Records (contacts, identities, consent, accounts, owners, custom fields, GDPR/LGPD) | On `main` |
+| Marketing (segments, gated campaigns, referrals, CAPI dry-run outbox, content queue) | On `main` |
+| Decisions engine, For-You feed, experiments, Gen 3, ops engine | On `main` |
+| Sales pipeline (leads, deals, stages, win/loss, forecast) | In progress (cl-d2d3) |
+| Support tickets (status, priority, assignee, SLA, macros, CSAT) | In progress (cl-5d61) |
+| Remote MCP over HTTP with scoped bearer tokens (today MCP runs over stdio only) | In progress (cl-11b2) |
+| CRM screens in Mission Control | In progress (cl-5dd4) |
+
+[docs/RIVALS.md](docs/RIVALS.md) compares freewill against 16 rivals, including HubSpot, Attio, Pipedrive and Zendesk, and lists the verified gaps behind this roadmap.
 
 ## Documentation
 
-- [Quickstart Guide](docs/QUICKSTART.md) — build, launch Mission Control, connect MCP clients, ingest OTel JSONL, and run your first loop and experiment.
-- [Architecture](docs/ARCHITECTURE.md) — single-binary Blood layout, WAL `bsqlite` schema, Gen 3 escalation ladder, and Four-Stops invariants.
-- [MCP Reference](docs/MCP-REFERENCE.md) — complete JSON-RPC 2.0 tool catalog across all 6 subsystems with request/response examples.
+- [Quickstart](docs/QUICKSTART.md): build, serve, MCP, OTel, workflows, experiments.
+- [Architecture](docs/ARCHITECTURE.md): the `crm.db` / `freewill.db` split, the pillar modules, the decision layer and the engine.
+- [MCP Reference](docs/MCP-REFERENCE.md): all 57 MCP tools, grouped CRM first, with their money gates.
+- [Rivals](docs/RIVALS.md): the competitor teardown and the CRM-first roadmap.
 
 ## The Blood Stack
-
-Compiled native [Blood](https://blood-lang.org) (`0.0.23`) tools for autonomous engineering—zero Electron, zero Node/Python runtime bloat, embedded `bsqlite`.
 
 | Project | Role | Access / License |
 |---|---|---|
 | [`clot`](https://github.com/henriquemeireles7/clot) | Sub-100 ms local CI gate, anti-cheat linter, warm worktree pool, merge queue & `clot issue` board | Public OSS · MIT |
 | [`bloodkit`](https://github.com/henriquemeireles7/bloodkit) | Shared native runtime & I/O libraries (`http`, `sqlite`, `mcp`, `proc`, `vault`, `otel_sink`, `browser`, `visual`, `resilience`) | Public OSS · MIT |
 | [`bloodbot`](https://github.com/henriquemeireles7/bloodbot) | Subscription-native AI Agent OS (Claude, Codex, Gemini, OpenCode) with Mission Control & MCP bridge | Public OSS · MIT |
-| [**`freewill`**](https://github.com/henriquemeireles7/freewill) | Headless autonomous MCP orchestrator, OTel collector, sequential A/B engine & Four-Stops governor | Public · BSL 1.1 → AGPLv3 |
+| [**`freewill`**](https://github.com/henriquemeireles7/freewill) | Headless CRM + decision brain, with durable loops, OTel, A/B and the Four-Stops governor underneath | Public · BSL 1.1 → AGPLv3 |
 | [`bloodspine`](https://github.com/henriquemeireles7/bloodspine) | Production Blood app spine (`packages/*`), live deploy pack (`ops/`), and `starter-app` scaffolder | Public OSS · *(confirm license)* |
 | [`decisions`](https://github.com/henriquemeireles7/decisions) | Standalone Blood + macOS Decision & Taste cockpit powered by headless `freewill` | Private · Commercial |
 
 ## License
 
-Dual-path Business Source License 1.1 (**BSL 1.1**) converting to **GNU AGPLv3** after 4 years. See [LICENSE](LICENSE) for details.
+Business Source License 1.1 (**BSL 1.1**), converting to **GNU AGPLv3** after 4 years. See [LICENSE](LICENSE).

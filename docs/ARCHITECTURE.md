@@ -1,66 +1,155 @@
 # Architecture
 
-`freewill` is built as a single native Blood `0.0.23` binary with embedded SQLite (`bsqlite`) and embedded Mission Control web assets. No external broker, database server, or Node/Python runtime is required.
+freewill is a headless CRM with a decision layer on top and an ops engine underneath, built as one native Blood `0.0.23` binary. It embeds SQLite (`bsqlite`, WAL mode, 5 s busy timeout) and the Mission Control web assets, so it needs no broker, database server, or Node/Python runtime.
 
-## High-Level Topology
+`freewill doctor` reports `"subsystems":8`:
 
+1. Durable loops
+2. Work board
+3. OTel
+4. Experiments and axioms
+5. Gen 3
+6. Health
+7. Decisions
+8. CRM
+
+The section headers in `src/*.blood` use the same numbering for 1–7. The CRM modules carry the `Customer Brain` and `Client Records` headers.
+
+## Topology
+
+```mermaid
+flowchart TB
+  subgraph clients[Clients]
+    MCP[MCP agent - stdio JSON-RPC]
+    HTTP[HTTP / JSON clients]
+    UI[Mission Control UI]
+    IN[Webhooks + OTel JSONL]
+  end
+  subgraph bin[freewill binary]
+    CRM["CRM pillars<br/>/api/crm/* · freewill.crm_*"]
+    DEC["Decisions layer<br/>/api/decisions/* · freewill.*decision*"]
+    ENG["Ops engine<br/>loops · board · otel · experiments · gen3 · health"]
+  end
+  CRMDB[(crm.db<br/>customer PII)]
+  OPSDB[(freewill.db<br/>PII-free ops)]
+  MCP --> CRM & DEC & ENG
+  HTTP --> CRM & DEC & ENG
+  UI --> ENG
+  IN --> ENG
+  CRM --> CRMDB
+  CRM -- "approvals: IDs + counts only" --> OPSDB
+  DEC --> OPSDB
+  ENG --> OPSDB
 ```
-                  +--------------------------------------------------+
-  Browser UI ---> | HTTP/1.1 Server (std.sys.Poll)                   |
-  OTel JSONL ---> |   /            -> Embedded Mission Control UI    |
-  Webhooks   ---> |   /api/*       -> 6 Subsystem REST Endpoints     |
-                  |   /v1/otel/*   -> Span / Metric / Error Ingest   |
-                  +------------------------+-------------------------+
-                                           |
-  MCP Agent  ---> | Stdio JSON-RPC 2.0     |   CLI (doctor/pulse/tick)
-                  +------------------------+-------------------------+
-                                           v
-                  +--------------------------------------------------+
-                  | Six Domain Engines (namespace freewill)          |
-                  |  1. loops   2. board   3. otel                   |
-                  |  4. experiments/axioms 5. gen3   6. health       |
-                  +------------------------+-------------------------+
-                                           v
-                  +--------------------------------------------------+
-                  | Pure-Blood bsqlite Store (WAL + 5000ms timeout)  |
-                  +--------------------------------------------------+
-```
 
-## Storage & Tenant Isolation
+There are three entry points: `serve` (HTTP plus the embedded UI), `mcp` (MCP over stdio) and the CLI subcommands. `serve`, `mcp` and `bench-crm` open both databases. The other CLI subcommands open `freewill.db` only. `route_crm_api` (`src/crm_api.blood`) handles `/api/crm/*` before the engine router. `route_decisions_api` (`src/decisions_api.blood`) handles `/api/decisions/*`.
 
-All state lives in a single SQLite file opened with `PRAGMA journal_mode=WAL`, a 5000ms busy timeout, and bounded exponential retry backoff (`STORE_BUSY_TRIES = 40`).
+## Two Databases: the PII Wall
 
-Every multi-tenant table keys rows by `project_id`, validated against `^[a-z0-9][a-z0-9._-]{0,63}$` so cross-tenant queries and lock keys remain strictly isolated.
-
-### Schema Overview (21 Tables)
-
-| Subsystem | Tables | Key Indexes / Mechanics |
+| | `crm.db` | `freewill.db` |
 |---|---|---|
-| **Control & Loops** | `fw_control`, `fw_workflows`, `fw_workflow_runs`, `fw_dead_letters` | Global kill switch (`scope = 'global'`), unique `idempotency_key`, exponential retry scheduling, DLQ replay flag. |
-| **Work Board** | `fw_tasks`, `fw_task_deps`, `fw_surface_locks` | Priority + status composite index for `<50ms` queries, DAG cycle validation on insert, TTL-scoped surface collision locks. |
-| **OTel Telemetry** | `fw_otel_spans`, `fw_otel_metrics`, `fw_otel_errors` | Service/time indexes for p50/p95/p99 rollups, SHA-256 error fingerprinting, 15-minute spike alert flag. |
-| **Experiments & Axioms** | `fw_experiments`, `fw_exp_observations`, `fw_axioms`, `fw_axiom_evidence` | Exact 52-bit SHA-256 bucketing, explicit-assignment SRM checks, sequential stopping state, multi-app Bayesian evidence log. |
-| **Gen 3 Governors** | `fw_gen3_findings`, `fw_gen3_ledger`, `fw_gen3_meta_reviews`, `fw_approvals` | Fingerprint deduplication, `$0` heal verification ledger, Q0..Q4 Meta-Review audit rows, human approval token gate. |
-| **Health & SLOs** | `fw_health_probes`, `fw_health_incidents`, `fw_rollbacks` | Consecutive failure hysteresis (`fail_threshold`), SLO latency budget, money-gated rollback suppression log. |
+| Holds | Customer PII and records | Ops state: workflows, tasks, telemetry, experiments, findings, approvals, decisions |
+| Path | `FREEWILL_CRM_DB` or `--crm-db`. The default is `crm.db` beside `freewill.db` (`<name>.crm.db` for other file names). | `FREEWILL_DB` or `--db`. The default is `$HOME/.freewill/freewill.db`. |
+| Opened by | `open_crm_store` (`src/crm_store.blood`) | `open_store` (`src/store.blood`) |
+| Tables | 23 | 27 |
 
-## Gen 3 Escalation Ladder
+The rules that keep `crm.db` and `freewill.db` apart:
 
-Every operational anomaly moves strictly from cheapest deterministic verification to human-supervised reasoning:
+- **Customer data stays in `crm.db`.** Names, emails, phones, handles, message bodies and payment events are written only there.
+- **CRM approvals carry only IDs and counts.** A CRM action that needs approval (a campaign send or a content publish) creates its row in `freewill.db` `fw_approvals` through `create_pending_approval`. The title holds only the campaign or content ID, the recipient count and the channel, and it passes through `sanitize_text`.
+- **Ops free text is sanitized.** Free text bound for `freewill.db` passes through `sanitize_text`, which redacts API keys, bearer tokens, JWTs, PEM blocks and email addresses. This covers task titles, telemetry, findings and approvals.
+- **Every row is scoped to a project.** Rows in both databases are keyed by `project_id`, which must match `^[a-z0-9][a-z0-9._-]{0,63}$`. Over HTTP, a CRM request can name its project in the `X-Freewill-Project` header. If the header disagrees with the `project_id` in the query or body, the request gets `403`.
+- **Forgetting a contact leaves no PII behind.** `freewill.crm_gdpr_forget` erases the contact's PII across all `crm.db` tables, then writes a SHA-256 receipt to `fw_gdpr_receipts` that contains no PII.
+- **Pulse reads only the ops database.** `freewill_pulse` and `/api/pulse` report ops counts only. They never read `crm.db`.
 
-1. **Tier 0 (`l0` — `$0` Check):** Pure deterministic probe, schema check, or telemetry fingerprint evaluation. Zero model tokens consumed.
-2. **Tier 0 Heal (`l0_heal` — `$0` Verified Self-Heal):** If a known non-money remediation exists and passes post-action verification, the finding resolves as `healed_at_zero` and logs proof in `fw_gen3_ledger`.
-3. **Tier 1 (`small_ai_triage`):** Compact classification and dedup when deterministic healing cannot resolve the anomaly.
-4. **Tier 2 (`strong_ai_wake` + Q0..Q4 Meta-Review):** Wakes a high-capability agent with a bounded, redacted `context_packet_json` and records Q0..Q4 meta-review answers (`q0_eliminate`, `q1_better_check`, `q2_context_score`, `q3_self_heal`, `q4_propagate`) so repeat incidents drop back to `$0`.
+## CRM Pillar Modules (`crm.db`)
 
-## Four-Stops Money Lock Invariants
+| Pillar | Source | Tables |
+|---|---|---|
+| **Client Records** | `crm_store.blood`, `crm_contacts.blood`, `crm_accounts.blood`, `crm_accounts_api.blood` | `fw_contacts`, `fw_identities`, `fw_consents`, `fw_suppressions`, `fw_timeline`, `fw_gdpr_receipts`, `fw_accounts`, `fw_contact_accounts`, `fw_record_owners`, `fw_custom_field_defs`, `fw_custom_field_values` |
+| **Sales** | `crm_growth.blood` (revenue, attribution), `crm_sales.blood` (stub) | `fw_revenue_events`, `fw_attributions` |
+| **Customer Support** | `crm_engage.blood` (inbox), `crm_support.blood` (stub), `mcp_dispatch.blood` / `server_api.blood` (`support.ingest`) | `fw_threads`, `fw_messages` |
+| **Marketing** | `crm_engage.blood` (segments, campaigns), `crm_growth.blood` (referrals, CAPI, content) | `fw_segments`, `fw_campaigns`, `fw_deliveries`, `fw_referrals`, `fw_capi_outbox`, `fw_content_queue` |
+| **Decision evidence** | `crm_growth.blood` (feedback) | `fw_feedback`, `fw_feedback_votes` |
 
-The **Four-Stops** boundary is non-negotiable across workflows, health rollbacks, and Gen 3 escalation:
+Notes on behaviour:
 
-- **Invariant 1:** Any workflow, probe, or finding touching billing, refunds, payouts, live prices, ad spend limits, or locked security gates carries `money_gated = 1` (or a non-empty `four_stops_action`).
-- **Invariant 2:** `auto_heal_allowed` is unconditionally `false` for money-gated items. Health rollback hooks log `status = 'blocked'` and Gen 3 records `tier_used = 'suppressed_four_stops'`.
-- **Invariant 3:** Execution resumes only after an operator records an explicit approval token in `fw_approvals` via `POST /api/approvals/decide`.
-- **Invariant 4:** `sanitize_text` redacts API keys, bearer tokens, JWTs, PEM blocks, and email addresses prior to persistence.
+- **Identities.** Identities are normalized before they are stored: emails are lowercased, phones are reduced to `+` and digits, and handles lose their leading `@`. Each identity kind (`email`, `phone`, `whatsapp`, `ig`, `stripe`, `lastlink`) is indexed, so a lookup goes straight to one contact.
+- **Consent.** Every opt-in, opt-out or revocation is stored with a proof hash. Opt-out and revoked entries feed the suppression list, and segment evaluation skips suppressed addresses.
+- **Campaigns.** `queue_campaign_send` resolves the recipients first. If there is more than one recipient, or the campaign is cold outbound, it opens a Four-Stops approval and sets the campaign to `pending_approval`. Delivery feedback counts bounces and complaints. When complaints reach the threshold, the campaign is paused as `paused_spam`.
+- **CAPI.** The CAPI outbox accepts the `meta` and `google` platforms. It only queues events as `queued_dry_run`; nothing is sent to an ad platform.
+- **Revenue.** Revenue events are idempotent on `(provider, external_event_id)` and update contact LTV in the same transaction.
+- **In progress.** The `crm_sales.blood` and `crm_support.blood` modules are wired into schema init, routing and MCP, but they are still empty stubs. The deal pipeline (cl-d2d3) and tickets (cl-5d61) land there.
 
-## Embedded Mission Control Assets
+### CRM HTTP Routes
 
-`web/index.html`, `web/styles.css`, and `web/app.js` are embedded directly into `src/web_assets_*.blood` and exposed via `get_web_asset(path)` and `list_web_asset_paths()`. Unit tests verify byte-for-byte parity between `web/` and the compiled Blood raw-string modules so the standalone binary serves an identical, offline-capable UI.
+Every route lives under `/api/crm/` and takes `project_id` from the `X-Freewill-Project` header, the query string, or the JSON body.
+
+| Area | Routes |
+|---|---|
+| Contacts | `GET`/`POST /contacts`, `POST /contacts/stage`, `POST /contacts/enrich`, `GET /timeline` |
+| Consent | `POST /consents`, `GET /consents/check` |
+| Accounts | `GET`/`POST /accounts`, `POST /accounts/link`, `POST /accounts/unlink`, `GET /accounts/by-contact` |
+| Owners & fields | `GET`/`POST /owners`, `POST /owners/unassign`, `GET`/`POST /fields/defs`, `GET`/`POST /fields` |
+| Inbox | `POST /messages` |
+| Segments & campaigns | `POST /segments`, `GET`/`POST /segments/eval`, `POST /campaigns`, `POST /campaigns/queue`, `POST /campaigns/approve`, `POST /campaigns/feedback` |
+| Revenue & attribution | `POST /revenue`, `POST /attributions`, `POST /capi` |
+| GDPR/LGPD | `GET`/`POST /gdpr/export`, `POST /gdpr/forget` |
+| Feedback, referrals, content | `POST /feedback`, `POST /feedback/vote`, `GET /feedback/top`, `POST /referrals`, `POST /referrals/redeem`, `POST /content-queue` |
+
+The sales and support stubs reserve the `/api/crm/deals` and `/api/crm/tickets` prefixes, but neither has a handler yet.
+
+## Decision Layer (`freewill.db`)
+
+| Source | Role |
+|---|---|
+| `decisions.blood` | Proposing and deciding: question gatekeeper, `CHOICE` cards with 2–3 options, unified approvals, taste rules |
+| `decisions_feed.blood` | For-You ranking: 4-bucket balance boost (`FEATURES`, `QUALITY`, `SPEED_SAFETY`, `APPROVALS`), template quality, Shadow CEO agreement, decisions log |
+| `decisions_lineage.blood` | Votes, skips, asks, settings, commit receipts, and lineage from each decision to its tasks, commits, OTel, experiments and `financial_return_cents` |
+| `decisions_api.blood` | `/api/decisions/*` (`feed`, `log`, `lineage`, `settings`, `propose`, `ask`, `commit-receipt`, `decide`, `vote`, `skip`) and the MCP tools. It also lets a local decisions app call it through CORS. |
+
+The tables are `fw_decisions`, `fw_decision_options`, `fw_decision_votes`, `fw_taste_rules`, `fw_decision_settings` and `fw_commit_receipts`.
+
+CRM evidence reaches the decision layer through the agent. The agent reads `freewill.crm_top_feedback`, account LTV and revenue events, then passes them to `freewill.propose_decision` as `context` and `expected_impact`. The code has no automatic job that turns CRM data into decisions.
+
+`freewill.decide` resolves any linked Four-Stops approval and can spawn a work board task. Over MCP it requires `FREEWILL_APPROVAL_TOKEN` to be set on the server.
+
+## Ops Engine (`freewill.db`)
+
+| Subsystem | Tables | HTTP |
+|---|---|---|
+| **Durable loops** | `fw_control`, `fw_workflows`, `fw_workflow_runs`, `fw_dead_letters` | `/api/workflows` (+ `/trigger`, `/tick`, `/pause`, `/kill-switch`, `/dlq`, `/dlq/replay`), `/webhooks/*` |
+| **Work board** | `fw_tasks`, `fw_task_deps`, `fw_surface_locks` | `/api/board/tasks`, `/claim`, `/done`, `/locks`, `/pulse` |
+| **OTel** | `fw_otel_spans`, `fw_otel_metrics`, `fw_otel_errors` | `/v1/otel/jsonl`, `/v1/traces`, `/v1/metrics`, `/v1/errors`, `/api/otel/spans`, `/rollups`, `/errors` |
+| **Experiments & axioms** | `fw_experiments`, `fw_exp_observations`, `fw_axioms`, `fw_axiom_evidence` | `/api/experiments` (+ `/bucket`, `/obs`, `/evaluate`), `/api/axioms` (+ `/evidence`) |
+| **Gen 3 & approvals** | `fw_gen3_findings`, `fw_gen3_ledger`, `fw_gen3_meta_reviews`, `fw_approvals` | `/api/gen3/findings`, `/api/gen3/meta-review`, `/api/approvals`, `/api/approvals/decide`, `/api/support/ingest` |
+| **Health** | `fw_health_probes`, `fw_health_incidents`, `fw_rollbacks` | `/api/health`, `/api/health/probes` (+ `/run`), `/api/health/incidents`, `/api/health/rollbacks` |
+
+`/api/pulse` returns the consolidated ops snapshot.
+
+### Gen 3 Escalation Ladder
+
+1. **`l0`, the `$0` check:** a deterministic probe, schema check or fingerprint match. It costs no model tokens.
+2. **`l0_heal`, the `$0` verified self-heal:** applies a known non-money fix and verifies it afterwards. A heal that passes resolves the finding as `healed_at_zero`, with proof in `fw_gen3_ledger`.
+3. **`small_ai_triage`:** a compact classification and dedup step, used when a deterministic heal cannot resolve the finding.
+4. **`strong_ai_wake`:** wakes a strong agent with a redacted `context_packet_json`. The agent then records a Q0..Q4 meta-review (`q0_eliminate`, `q1_better_check`, `q2_context_score`, `q3_self_heal`, `q4_propagate`) so that repeats of the issue drop back to `$0`.
+
+### Four-Stops Invariants
+
+1. Anything that touches billing, refunds, payouts, live prices, ad spend or locked gates carries `money_gated = 1` or a `four_stops_action`. That covers workflows, probes, findings, CRM sends and the MCP tools.
+2. For money-gated items, `auto_heal_allowed` is always `false`. Health rollbacks log `status = 'blocked'`, and Gen 3 records `tier_used = 'suppressed_four_stops'`.
+3. Execution resumes only after a human approval token is recorded in `fw_approvals`. Approvals over MCP also require `FREEWILL_APPROVAL_TOKEN` on the server. Each token digest can be used only once.
+4. `sanitize_text` redacts secrets and email addresses before ops data is stored.
+
+## HTTP Security
+
+- **Guarded paths.** The guard in `check_http_guard` covers `/api/*`, `/v1/*`, `/webhooks/*` and every non-`GET` request.
+- **Without a token.** If `FREEWILL_API_TOKEN` is not set, guarded requests are accepted only when the server is bound to loopback and the `Host` check plus the `Origin`/`Referer` check pass. `serve` refuses to bind a non-loopback host without the token.
+- **With a token.** If `FREEWILL_API_TOKEN` is set, every guarded request must send `Authorization: Bearer <token>`.
+- **Extra hosts.** `FREEWILL_ALLOWED_HOSTS` adds `Host` values that the guard accepts.
+- **Webhooks.** When `FREEWILL_WEBHOOK_SECRET` is set, every `/webhooks/*` request needs a valid HMAC in `X-Freewill-Signature` and `X-Freewill-Timestamp`.
+- **MCP.** MCP runs over stdio only. Remote MCP over HTTP with scoped bearer tokens is in progress (cl-11b2).
+
+## Embedded Mission Control
+
+`web/index.html`, `web/styles.css` and `web/app.js` are compiled into `src/web_assets_*.blood` and served by `get_web_asset(path)`. Unit tests check that the compiled copies match `web/` byte for byte. Mission Control has views for the engine (overview and pulse, loops, board, OTel, experiments, Gen 3 and health) and for approvals. CRM screens are in progress (cl-5dd4).
