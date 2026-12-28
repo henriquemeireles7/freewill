@@ -5,15 +5,23 @@ namespace freewill
 // ---------------------------------------------------------------------------
 //
 // The rollup body depends only on (project_id, service) and the span rows.
-// Watermark = newest span rowid + fw_otel_span_gen (bumped by delete/update
-// triggers, store v7). A new span moves the rowid; a deleted or edited span
-// moves gen. Both reads are O(log N). The watermark is read before the rollup
-// is computed, so a write racing the compute can only make the entry miss.
+// Watermark = newest span (rowid, id) + span row count + fw_otel_span_gen
+// (bumped by delete/update triggers, store v7). A new span moves the newest
+// row; a deleted or edited span moves gen. The count and the newest span id
+// catch what the triggers cannot see: VACUUM renumbering rowids so a later
+// insert reuses a cached rowid, a file restored or edited with the triggers
+// dropped, or a REPLACE that deletes without firing them (cl-c6dd). The
+// watermark is read before the rollup is computed, so a write racing the
+// compute can only make the entry miss.
 
 pub const OTEL_ROLLUP_CACHE_MAX: u64 = 8u64
+// Total body bytes kept; a body over a quarter of this is served, not cached.
+pub const OTEL_ROLLUP_CACHE_MAX_BYTES: u64 = 2_097_152u64
 
 pub struct OtelSpanWatermark {
     pub max_rowid: i64 = 0i64
+    pub newest_id: str = ""
+    pub rows: i64 = 0i64
     pub gen: i64 = 0i64
 }
 
@@ -27,6 +35,7 @@ pub struct OtelRollupCacheEntry {
 
 pub struct OtelRollupCache {
     pub entries: Vec<OtelRollupCacheEntry> = []
+    pub bytes: u64 = 0u64
     pub tick: u64 = 0u64
     pub hits: u64 = 0u64
     pub misses: u64 = 0u64
@@ -35,15 +44,20 @@ pub struct OtelRollupCache {
 pub fn otel_span_watermark(mut db: bsqlite.Database) -> OtelSpanWatermark needs { std.sys.Fs } fails { bsqlite.Error } {
     let g = db.query("SELECT gen FROM fw_otel_span_gen WHERE id = 1")?
     // ORDER BY rowid DESC LIMIT 1 seeks the table's last page; max(rowid) scans.
-    let r = db.query("SELECT rowid FROM fw_otel_spans ORDER BY rowid DESC LIMIT 1")?
+    let r = db.query("SELECT rowid, id FROM fw_otel_spans ORDER BY rowid DESC LIMIT 1")?
+    // O(rows): a few us at 20k spans, ~5ms at 200k (the rollup it guards costs
+    // ~8ms and ~157ms there). It is the one check the triggers cannot fake.
+    let n = db.query("SELECT COUNT(*) FROM fw_otel_spans")?
     OtelSpanWatermark {
         max_rowid: if r.rows.is_empty() { 0i64 } else { row_i64(r.rows[0u64], 0u64) },
+        newest_id: if r.rows.is_empty() { "" } else { row_str(r.rows[0u64], 1u64) },
+        rows: if n.rows.is_empty() { -1i64 } else { row_i64(n.rows[0u64], 0u64) },
         gen: if g.rows.is_empty() { -1i64 } else { row_i64(g.rows[0u64], 0u64) },
     }
 }
 
 priv fn otel_wm_eq(a: OtelSpanWatermark, b: OtelSpanWatermark) -> bool {
-    a.max_rowid == b.max_rowid && a.gen == b.gen
+    a.max_rowid == b.max_rowid && a.gen == b.gen && a.rows == b.rows && a.newest_id == b.newest_id
 }
 
 priv fn otel_cache_find(rc: OtelRollupCache, project_id: str, service: str) -> Option<u64> {
@@ -73,19 +87,26 @@ priv fn otel_cache_victim(rc: OtelRollupCache) -> u64 {
     victim
 }
 
+priv fn otel_cache_evict(mut rc: OtelRollupCache, i: u64) {
+    rc.bytes -= rc.entries[i].body.len()
+    let _gone: Option<OtelRollupCacheEntry> = try rc.entries.remove(i)
+}
+
+// Bounded by OTEL_ROLLUP_CACHE_MAX entries and OTEL_ROLLUP_CACHE_MAX_BYTES of
+// bodies: least recently used entries go first.
 pub fn otel_cache_store(mut rc: OtelRollupCache, project_id: str, service: str, wm: OtelSpanWatermark, body: str) {
     rc.tick += 1u64
-    let entry = OtelRollupCacheEntry { project_id: project_id.clone(), service: service.clone(), wm: OtelSpanWatermark { max_rowid: wm.max_rowid, gen: wm.gen }, body: body.clone(), used: rc.tick }
-    if otel_cache_find(rc, project_id, service) is .Some(i) {
-        rc.entries[i] = entry
-        return
+    if otel_cache_find(rc, project_id, service) is .Some(i) { otel_cache_evict(mut rc, i) }
+    if body.len() > OTEL_ROLLUP_CACHE_MAX_BYTES / 4u64 { return }
+    while !rc.entries.is_empty() && (rc.entries.len() >= OTEL_ROLLUP_CACHE_MAX || rc.bytes + body.len() > OTEL_ROLLUP_CACHE_MAX_BYTES) {
+        otel_cache_evict(mut rc, otel_cache_victim(rc))
     }
-    if rc.entries.len() < OTEL_ROLLUP_CACHE_MAX {
-        rc.entries.push(entry)
-        return
-    }
-    let v = otel_cache_victim(rc)
-    rc.entries[v] = entry
+    rc.bytes += body.len()
+    rc.entries.push(OtelRollupCacheEntry {
+        project_id: project_id.clone(), service: service.clone(),
+        wm: OtelSpanWatermark { max_rowid: wm.max_rowid, newest_id: wm.newest_id.clone(), rows: wm.rows, gen: wm.gen },
+        body: body.clone(), used: rc.tick,
+    })
 }
 
 // Same bytes as handle_otel_rollups; only successful bodies are kept.

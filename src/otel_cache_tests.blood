@@ -151,3 +151,64 @@ test "v6 ops store upgrades to v7 with the span watermark table and triggers, id
         assert row_i64(cnt.rows[0u64], 0u64) == 5i64
     }
 }
+
+// Out-of-app edits the gen triggers never see: a restored file or a tool that
+// dropped them, rowid reuse after deleting the newest row, and VACUUM.
+test "otel rollup cache misses on trigger-blind deletes and rowid reuse, and stays byte-exact across VACUUM" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/fw-rollup-blind-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db = open_store("${dir}/ops.db")?
+        defer bsqlite.Database.close(move db)
+        let cache = ServerCache {}
+        oct_seed(mut db, "eddy", 30i64)?
+        let b0 = oct_check(mut db, mut cache, "project_id=eddy", 1i64)
+        assert b0 != OCT_MISMATCH && cache.rollups.misses == 1u64
+        let _ = db.exec("DROP TRIGGER trg_fw_spans_gen_del")?
+        let _ = db.exec("DROP TRIGGER trg_fw_spans_gen_upd")?
+
+        // An older span deleted with no trigger: gen and newest row stay put,
+        // only the row count moves.
+        let w0 = otel_span_watermark(mut db)?
+        let _ = db.exec("DELETE FROM fw_otel_spans WHERE rowid = (SELECT rowid FROM fw_otel_spans ORDER BY rowid ASC LIMIT 1)")?
+        let w1 = otel_span_watermark(mut db)?
+        assert w1.gen == w0.gen && w1.max_rowid == w0.max_rowid && w1.rows == w0.rows - 1i64
+        let b1 = oct_check(mut db, mut cache, "project_id=eddy", 1i64)
+        assert b1 != OCT_MISMATCH && b1 != b0 && cache.rollups.misses == 2u64
+
+        // Newest span deleted with no trigger, then one insert: same rowid,
+        // same count, same gen; only the newest span id tells them apart.
+        let _ = db.exec("DELETE FROM fw_otel_spans WHERE rowid = ${w1.max_rowid}")?
+        let _ = ingest_span(mut db, "eddy", "", "", "api", "op", "error", 777.0, "{}", 9i64)?
+        let w2 = otel_span_watermark(mut db)?
+        assert w2.gen == w1.gen && w2.rows == w1.rows && w2.newest_id != w1.newest_id
+        let b2 = oct_check(mut db, mut cache, "project_id=eddy", 1i64)
+        assert b2 != OCT_MISMATCH && b2 != b1 && cache.rollups.misses == 3u64
+
+        // VACUUM may renumber rowids; whatever it does, the served body is exact.
+        let _ = db.exec("VACUUM")?
+        assert oct_check(mut db, mut cache, "project_id=eddy", 1i64) == b2
+        let _ = ingest_span(mut db, "eddy", "", "", "api", "op", "ok", 3.0, "{}", 10i64)?
+        let b3 = oct_check(mut db, mut cache, "project_id=eddy", 1i64)
+        assert b3 != OCT_MISMATCH && b3 != b2
+    }
+}
+
+test "otel rollup cache is bounded by body bytes as well as entry count" {
+    let rc = OtelRollupCache {}
+    let wm = OtelSpanWatermark { max_rowid: 1i64, newest_id: "s1", rows: 1i64, gen: 0i64 }
+    let big = "x".repeat(500_000u64)
+    for i in 0u64..8u64 { otel_cache_store(mut rc, "eddy", "s${i}", wm, big) }
+    // 500 KB bodies: four fit in 2 MiB, the oldest went first.
+    assert rc.entries.len() == 4u64 && rc.bytes == 2_000_000u64 && rc.bytes <= OTEL_ROLLUP_CACHE_MAX_BYTES
+    assert otel_cache_find(rc, "eddy", "s0") is .None && otel_cache_find(rc, "eddy", "s7") is .Some(_)
+    // Over a quarter of the budget: served by the caller, never kept, and a
+    // stale entry for that key is dropped rather than left behind.
+    otel_cache_store(mut rc, "eddy", "s7", wm, "x".repeat(OTEL_ROLLUP_CACHE_MAX_BYTES / 4u64 + 1u64))
+    assert otel_cache_find(rc, "eddy", "s7") is .None && rc.entries.len() == 3u64 && rc.bytes == 1_500_000u64
+    // Replacing a key keeps the byte count exact.
+    otel_cache_store(mut rc, "eddy", "s6", wm, "small")
+    assert rc.entries.len() == 3u64 && rc.bytes == 1_000_005u64
+    assert otel_cache_lookup(mut rc, "eddy", "s6", wm) == .Some("small")
+}

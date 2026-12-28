@@ -254,10 +254,7 @@ pub fn record_revenue_event(
             "UPDATE fw_contacts SET ltv_cents = ?1, lifecycle_stage = ?2, updated_s = ?3 WHERE project_id = ?4 AND id = ?5",
             up.view_of(),
         )?
-        if delta != 0i64 {
-            let vp: Vec<bsqlite.OwnedVal> = [sql_int(next_ltv), sql_text(c.id.clone())]
-            let _ = db.exec_params("UPDATE fw_feedback_votes SET weight_cents = ?1 WHERE contact_id = ?2", vp.view_of())?
-        }
+        // Vote weights follow via trg_crm_fb_ltv_queue + crm_feedback_flush_ltv.
         let _ = crm_append_timeline(mut db, c.project_id.clone(), c.id.clone(), "revenue", "${prov} ${status} ${amount_cents} ${cur_final}", "{\"external_event_id\":\"${ext_id}\"}", now_s)?
         .Ok(())
     } catch { e => .Err(e) }
@@ -561,11 +558,12 @@ pub fn vote_feedback(
     c.ltv_cents
 }
 
-// Reads the trigger-kept tally (crm_store.blood) in idx_crm_feedback_rank order
-// instead of aggregating every vote. The old GROUP BY f.id aggregate walked
-// idx_crm_feedback_proj (project_id, status, created_s DESC, rowid) and sorted
-// stably, so full ties break by status ASC, then rowid ASC; this matches it.
-pub const CRM_TOP_FEEDBACK_SQL: str = "SELECT id, project_id, contact_id, title, body, status, vote_count, total_ltv_cents, created_s FROM fw_feedback WHERE project_id = ?1 ORDER BY total_ltv_cents DESC, created_s DESC, status ASC, rowid ASC LIMIT ?2"
+// Reads the trigger-kept tally (crm_store.blood) in idx_crm_fb_tally_rank order
+// instead of aggregating every vote. The LIMIT runs in the subquery so the join
+// does one PK lookup per returned item; bsqlite plans the flat join as a scan
+// of fw_feedback. Ties are explicit: score DESC, newest first, then id ASC
+// (the index ends in the WITHOUT ROWID key; unlike rowid, ids survive VACUUM).
+pub const CRM_TOP_FEEDBACK_SQL: str = "SELECT f.id, f.project_id, f.contact_id, f.title, f.body, f.status, t.vote_count, t.total_ltv_cents, f.created_s FROM (SELECT feedback_id, vote_count, total_ltv_cents, created_s FROM fw_feedback_tally WHERE project_id = ?1 ORDER BY total_ltv_cents DESC, created_s DESC, feedback_id ASC LIMIT ?2) t JOIN fw_feedback f ON f.id = t.feedback_id ORDER BY t.total_ltv_cents DESC, t.created_s DESC, t.feedback_id ASC"
 
 pub fn top_feedback_by_ltv(
     mut db: bsqlite.Database,
@@ -574,11 +572,14 @@ pub fn top_feedback_by_ltv(
 ) -> Vec<CrmFeedbackRanked> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
     validate_crm_project(project_id)?
     let lim = if limit <= 0i64 { 20i64 } else if limit > 200i64 { 200i64 } else { limit }
+    // A held writer lock only delays the deferred LTV copy; rank what is stored.
+    match try crm_feedback_flush_ltv(mut db) {
+        .Ok(_) => {}
+        .Err(.Busy) => {}
+        .Err(e) => fail e
+    }
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_int(lim)]
-    let rs = db.query_params(
-        CRM_TOP_FEEDBACK_SQL,
-        p.view_of(),
-    )?
+    let rs = db.query_params(CRM_TOP_FEEDBACK_SQL, p.view_of())?
     let out: Vec<CrmFeedbackRanked> = []
     for r in rs.rows {
         out.push(CrmFeedbackRanked {
