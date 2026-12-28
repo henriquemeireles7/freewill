@@ -148,33 +148,48 @@ priv fn run_crm_attached_command(
     }
 }
 
+/// Runs a store-backed command; `.None` means no dispatcher knows `cmd`.
+pub fn dispatch_db_command(
+    mut db: bsqlite.Database, cmd: str, clean_rest: [str], crm_db_path: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Poll } {
+    if run_crm_attached_command(mut db, cmd.clone(), crm_db_path) is .Some(res) { return .Some(res) }
+    if cmd == "pulse" {
+        return .Some(try { std.json.encode(build_pulse(mut db, now_ms())?) } catch { e => std.json.encode(ErrorPayload { ok: false, error: "${e}" }) })
+    }
+    if cmd == "bench-decisions" { return .Some(run_decisions_bench(mut db)) }
+    if cmd == "bench-core" { return .Some(run_core_bench(mut db)) }
+    if dispatch_loops_health(mut db, cmd, clean_rest) is .Some(res) { return .Some(res) }
+    if dispatch_mcp_token(mut db, cmd, clean_rest) is .Some(res) { return .Some(res) }
+    if dispatch_board(mut db, cmd, clean_rest) is .Some(res) { return .Some(res) }
+    dispatch_otel_exp_gen3(mut db, cmd, clean_rest)
+}
+
 priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Poll } {
     let (db_path, crm_db_path, clean_rest) = extract_db_flags(rest)
     match move try open_store_retry(db_path) {
         .Ok(db) => {
-            let out = if run_crm_attached_command(mut db, cmd.clone(), crm_db_path) is .Some(res) {
-                res
-            } else if cmd == "pulse" {
-                try { std.json.encode(build_pulse(mut db, now_ms())?) } catch { e => std.json.encode(ErrorPayload { ok: false, error: "${e}" }) }
-            } else if cmd == "bench-decisions" {
-                run_decisions_bench(mut db)
-            } else if cmd == "bench-core" {
-                run_core_bench(mut db)
-            } else if dispatch_loops_health(mut db, cmd, clean_rest.view_of()) is .Some(res) {
-                res
-            } else if dispatch_mcp_token(mut db, cmd, clean_rest.view_of()) is .Some(res) {
-                res
-            } else if dispatch_board(mut db, cmd, clean_rest.view_of()) is .Some(res) {
-                res
-            } else if dispatch_otel_exp_gen3(mut db, cmd, clean_rest.view_of()) is .Some(res) {
-                res
-            } else {
-                std.json.encode(OkPayload { ok: true, id: "freewill", message: version_str() })
-            }
+            let out = dispatch_db_command(mut db, cmd, clean_rest.view_of(), crm_db_path) ?? cli_unknown_json(cmd)
             bsqlite.Database.close(move db)
             out
         }
         .Err(e) => std.json.encode(ErrorPayload { ok: false, error: "${e}" })
+    }
+}
+
+/// Help and unknown-command answers. They never open or create a database.
+/// Returns (output, exit code), or `.None` when `cmd` should run normally.
+pub fn cli_preflight(cmd: str, rest: [str]) -> Option<(str, u8)> {
+    let json = args_have_flag(rest, "--json")
+    if is_help_command(cmd) {
+        for a in rest {
+            if find_cli_command(a.trim()) is .Some(c) { return .Some((cli_command_help(c, json), 0u8)) }
+        }
+        return .Some((if json { "${cli_help_json()}\n" } else { cli_help_text() }, 0u8))
+    }
+    if is_storeless_command(cmd) { return .None }
+    match find_cli_command(cmd) {
+        .None => .Some(("${cli_unknown_json(cmd)}\n", 2u8))
+        .Some(c) => if args_want_help(rest) { .Some((cli_command_help(c, json), 0u8)) } else { .None }
     }
 }
 
@@ -184,7 +199,10 @@ pub fn main() -> u8 {
         let cmd = if args.len() > 0u64 { args[0u64].clone() } else { "" }
         let rest: Vec<str> = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
         let exit_code: u8 = 0u8
-        let out = if cmd == "doctor" {
+        let out = if cli_preflight(cmd, rest.view_of()) is .Some((text, code)) {
+            exit_code = code
+            text
+        } else if cmd == "doctor" {
             "${doctor_json()}\n"
         } else if cmd.is_empty() || cmd == "--version" || cmd == "version" {
             "${version_str()}\n"

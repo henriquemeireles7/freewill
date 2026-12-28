@@ -1,0 +1,86 @@
+namespace freewill
+
+// cl-e3ca: help and unknown-command answers. `cli_preflight` declares no `needs`, so the
+// compiler already guarantees it cannot open or create a database file.
+
+priv fn skip_dispatch_probe(name: str) -> bool {
+    is_storeless_command(name) || name == "serve" || name == "mcp" || name.starts_with("bench-")
+}
+
+test "cl-e3ca: every listed db command is dispatched" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let checked: u64 = 0u64
+        for c in cli_commands() {
+            if skip_dispatch_probe(c.name) { continue }
+            let empty: Vec<str> = []
+            let got = dispatch_db_command(mut db, c.name, empty.view_of(), ":memory:")
+            if got is .None { assert c.name == "listed but not dispatched" }
+            checked += 1u64
+        }
+        assert checked >= 55u64
+        let none: Vec<str> = []
+        assert dispatch_db_command(mut db, "bogus", none.view_of(), ":memory:") is .None
+    }
+}
+
+test "cl-e3ca: command names are unique and every usage starts with freewill <name>" {
+    let all = cli_commands()
+    for i in 0u64..all.len() {
+        assert all[i].usage.starts_with("freewill ${all[i].name}")
+        assert !all[i].summary.is_empty()
+        for j in (i + 1u64)..all.len() { assert all[i].name != all[j].name }
+    }
+}
+
+test "cl-e3ca: unknown commands exit 2 with a machine-readable error" {
+    let none: Vec<str> = []
+    match cli_preflight("bogus", none.view_of()) {
+        .Some((out, code)) => {
+            assert code == 2u8
+            assert json_get_bool(out, "ok", true) == false
+            assert json_get_str(out, "error_code", "") == "unknown_command"
+            assert out.contains("freewill help")
+        }
+        .None => assert false
+    }
+    let typo = cli_preflight("otel-spanz", none.view_of())
+    if typo is .Some((out, _)) { assert out.contains("otel-span") } else { assert false }
+    let flag_first: Vec<str> = ["x.db", "pulse"]
+    let ff = cli_preflight("--db", flag_first.view_of())
+    if ff is .Some((out, code)) {
+        assert code == 2u8
+        assert out.contains("put the command first")
+    } else { assert false }
+}
+
+test "cl-e3ca: help text, help json and per-command help" {
+    let none: Vec<str> = []
+    for h in ["help", "--help", "-h"] {
+        if cli_preflight(h, none.view_of()) is .Some((out, code)) {
+            assert code == 0u8
+            assert out.contains("Usage: freewill <command>")
+            assert out.contains("otel-span")
+            assert out.contains("board-claim")
+        } else { assert false }
+    }
+    let j: Vec<str> = ["--json"]
+    if cli_preflight("help", j.view_of()) is .Some((out, code)) {
+        assert code == 0u8
+        assert json_get_bool(out, "ok", false)
+        assert out.contains("\"name\":\"workflow-register\"")
+    } else { assert false }
+    let one: Vec<str> = ["otel-span"]
+    if cli_preflight("help", one.view_of()) is .Some((out, _)) { assert out.starts_with("Usage: freewill otel-span [project]") } else { assert false }
+    let flag: Vec<str> = ["--help"]
+    if cli_preflight("serve", flag.view_of()) is .Some((out, code)) {
+        assert code == 0u8
+        assert out.contains("--port")
+    } else { assert false }
+    let plain: Vec<str> = ["freewill"]
+    assert cli_preflight("pulse", none.view_of()) is .None
+    assert cli_preflight("exp-list", plain.view_of()) is .None
+    assert cli_preflight("version", none.view_of()) is .None
+    assert cli_preflight("", none.view_of()) is .None
+}

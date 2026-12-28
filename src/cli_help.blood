@@ -1,0 +1,236 @@
+namespace freewill
+
+// TEMP(clot:cl-1397): local command table and help renderer until clot.lib ships an argv/help
+// package. Every command that main.blood dispatches is listed here. The test
+// "cl-e3ca: every listed db command is dispatched" catches entries that stop dispatching.
+
+@derive(std.Json, Eq, Show)
+pub struct CliCommand {
+    pub name: str
+    pub group: str
+    pub usage: str
+    pub summary: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CliHelpPayload {
+    pub ok: bool = true
+    pub name: str = "freewill"
+    pub version: str = "0.1.0"
+    pub usage: str = "freewill <command> [args] [--db PATH] [--crm-db PATH]"
+    pub notes: Vec<str> = []
+    pub commands: Vec<CliCommand> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CliCommandHelpPayload {
+    pub ok: bool = true
+    pub command: CliCommand
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CliUnknownPayload {
+    pub ok: bool = false
+    pub error_code: str = "unknown_command"
+    pub error: str
+    pub hint: str
+    pub did_you_mean: Vec<str> = []
+}
+
+priv fn cmd(name: str, group: str, usage: str, summary: str) -> CliCommand {
+    CliCommand { name: name.clone(), group: group.clone(), usage: "freewill ${name}${usage}", summary: summary.clone() }
+}
+
+priv fn cli_commands_core() -> Vec<CliCommand> {
+    [
+        cmd("help", "core", " [command] [--json]", "Show this help, or the usage of one command."),
+        cmd("version", "core", "", "Print the version (also --version)."),
+        cmd("doctor", "core", "", "Run in-memory self-checks of both stores; prints JSON, touches no files."),
+        cmd("pulse", "core", "", "PII-free ops snapshot of loops, board, OTel and health."),
+        cmd("serve", "core", " [--host H] [--port N] [--addr H:N]", "Run the HTTP API, Mission Control and POST /mcp."),
+        cmd("mcp", "core", "", "Run the MCP server on stdio (JSON-RPC 2.0, one message per line)."),
+        cmd("mcp-token", "core", " create --label L --scopes crm:read[,crm:write,ops:read,ops:write] --projects p1[,p2] [--ttl-days N] | list | revoke <id>", "Manage scoped tokens for remote POST /mcp."),
+        cmd("ui-assets", "core", "", "Check the embedded Mission Control assets."),
+        cmd("http-eval", "core", " [raw-request]", "Route one raw HTTP request through the API without a socket."),
+        cmd("kill-switch-get", "loops", " [scope]", "Read a kill switch (default scope: global)."),
+        cmd("kill-switch-set", "loops", " [scope] [active] [reason]", "Turn a kill switch on (true) or off."),
+        cmd("workflow-register", "loops", " [project] [name] [trigger_kind] [cron_interval_ms] [webhook_path] [step_spec] [max_retries] [money_gated]", "Register a cron or webhook workflow."),
+        cmd("workflow-list", "loops", " [project]", "List workflows."),
+        cmd("workflow-pause", "loops", " <workflow_id> [paused]", "Pause (true) or resume a workflow."),
+        cmd("workflow-trigger", "loops", " <workflow_id> [idempotency_key] [payload_json]", "Start a workflow run now."),
+        cmd("webhook-trigger", "loops", " <webhook_path> [idempotency_key] [payload_json]", "Start the workflow bound to a webhook path."),
+        cmd("workflow-runs", "loops", " [workflow_id] [limit]", "List workflow runs."),
+        cmd("tick", "loops", "", "Run due cron workflows and retries once."),
+        cmd("dlq-list", "loops", " [project]", "List dead-lettered runs."),
+        cmd("dlq-replay", "loops", " <dead_letter_id>", "Replay one dead-lettered run."),
+    ]
+}
+
+priv fn cli_commands_ops() -> Vec<CliCommand> {
+    [
+        cmd("probe-register", "health", " [project] [name] [kind] [target] [slo_latency_ms] [fail_threshold] [money_gated] [rollback_cmd]", "Register a health probe."),
+        cmd("probe-list", "health", " [project]", "List health probes."),
+        cmd("probe-run", "health", " <probe_id>", "Run one health probe now."),
+        cmd("incident-list", "health", " [project] [open_only]", "List health incidents."),
+        cmd("incident-resolve", "health", " <incident_id>", "Resolve an incident."),
+        cmd("rollback-list", "health", " [project]", "List recorded rollbacks."),
+        cmd("otel-span", "otel", " [project] [trace_id] [parent_span_id] [service] [name] [status] [duration_ms] [attrs_json]", "Record one span."),
+        cmd("otel-metric", "otel", " [project] [service] [name] [value] [unit] [labels_json]", "Record one metric point."),
+        cmd("otel-error", "otel", " [project] [service] [error_type] [message]", "Record one error into its group."),
+        cmd("otel-jsonl", "otel", " <jsonl> [default_project]", "Ingest freewill.otel.v1 JSON lines."),
+        cmd("otel-spans", "otel", " [project] [limit]", "List recent spans."),
+        cmd("otel-metrics", "otel", " [project] [name] [limit]", "List recent metric points."),
+        cmd("otel-errors", "otel", " [project] [spikes_only]", "List error groups."),
+        cmd("otel-rollups", "otel", " [project] [service]", "Latency p50/p95/p99 per service."),
+        cmd("exp-create", "experiments", " [project] [name] [surface] [metric] [alpha] [min_per_arm] [max_visitors] [control_weight] [treatment_weight]", "Create an A/B experiment."),
+        cmd("exp-list", "experiments", " [project]", "List experiments."),
+        cmd("exp-bucket", "experiments", " [project] [experiment_id] [surface] [unit_id] [control_weight] [treatment_weight] [salt]", "Assign a unit to an arm."),
+        cmd("exp-flag", "experiments", " [project] [flag_key] [unit_id] [enabled] [rollout_bps] [salt]", "Evaluate a feature flag for a unit."),
+        cmd("exp-obs", "experiments", " <experiment_id> [project] [arm] [assigned] [visitors] [conversions] [revenue_cents]", "Record arm observations."),
+        cmd("exp-eval", "experiments", " <experiment_id> [elapsed_days] [guardrail_breached]", "Sequential verdict for an experiment."),
+        cmd("exp-srm", "experiments", " [control_assigned] [treatment_assigned] [expected_control_w] [expected_treatment_w]", "Sample-ratio-mismatch check."),
+        cmd("axiom-create", "axioms", " [project] [domain] [statement] [expected_lift_usd] [apps_applicable] [test_token_cost]", "Record a growth axiom."),
+        cmd("axiom-evidence", "axioms", " <axiom_id> [id] [tier] [app_id] [note]", "Attach evidence to an axiom."),
+        cmd("axiom-rank", "axioms", " [project] [domain] [exclude_disproven]", "Rank axioms by expected value."),
+    ]
+}
+
+priv fn cli_commands_gen3_board() -> Vec<CliCommand> {
+    [
+        cmd("gen3-spec", "gen3", " [system_id] [action]", "Describe a Gen3 system and its Four-Stops gates."),
+        cmd("gen3-route", "gen3", " [project] [system_id] [title] [severity] [blocks_sales] [four_stops_action] [heal_action] [triaged_noise] [raw_detail]", "Route a finding to heal, approval or noise."),
+        cmd("gen3-meta", "gen3", " <finding_id> [project] [q0_eliminate] [q1_better_check] [q2_context_score] [q3_self_heal] [q4_propagate]", "Record a meta review of a finding."),
+        cmd("gen3-findings", "gen3", " [project] [limit]", "List Gen3 findings."),
+        cmd("gen3-approvals", "gen3", " [project] [pending_only]", "List approvals."),
+        cmd("gen3-approve", "gen3", " <approval_id> [decision] [approval_token] [decided_by]", "Approve or reject (default: rejected)."),
+        cmd("gen3-heal-fail", "gen3", " [project] [system_id] [fingerprint] [detail]", "Record a failed self-heal."),
+        cmd("board-create", "board", " '<json>'", "Create a board task."),
+        cmd("board-get", "board", " '<json>'", "Get one board task."),
+        cmd("board-search", "board", " '<json>'", "Search board tasks."),
+        cmd("board-claim", "board", " '<json>'", "Claim a board task with a lease."),
+        cmd("board-complete", "board", " '<json>'", "Complete a claimed board task."),
+        cmd("board-subtasks", "board", " '<json>'", "List subtasks of a task."),
+        cmd("board-dep-add", "board", " '<json>'", "Add a dependency between tasks."),
+        cmd("board-dep-list", "board", " '<json>'", "List dependencies of a task."),
+        cmd("board-lock-acquire", "board", " '<json>'", "Acquire a named lock."),
+        cmd("board-lock-release", "board", " '<json>'", "Release a named lock."),
+        cmd("board-lock-list", "board", " '<json>'", "List held locks."),
+        cmd("board-pulse", "board", " '<json>'", "Board counts for a project."),
+        cmd("bench-core", "bench", "", "Benchmark OTel ingest, HTTP routing, MCP dispatch and the secret scan."),
+        cmd("bench-decisions", "bench", "", "Benchmark the Decisions Engine."),
+        cmd("bench-crm", "bench", "", "Benchmark the CRM store."),
+    ]
+}
+
+pub fn cli_commands() -> Vec<CliCommand> {
+    let out = cli_commands_core()
+    for c in cli_commands_ops() { out.push(c.clone()) }
+    for c in cli_commands_gen3_board() { out.push(c.clone()) }
+    out
+}
+
+pub fn find_cli_command(name: str) -> Option<CliCommand> {
+    for c in cli_commands() {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn is_help_flag(a: str) -> bool {
+    a == "--help" || a == "-h"
+}
+
+pub fn is_help_command(cmd: str) -> bool {
+    cmd == "help" || is_help_flag(cmd)
+}
+
+/// Commands that main.blood answers before any store opens.
+pub fn is_storeless_command(cmd: str) -> bool {
+    cmd.is_empty() || cmd == "--version" || cmd == "version" || cmd == "doctor" || cmd == "ui-assets" || is_help_command(cmd)
+}
+
+pub fn args_have_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a.trim() == flag { return true }
+    }
+    false
+}
+
+pub fn args_want_help(args: [str]) -> bool {
+    for a in args {
+        if is_help_flag(a.trim()) { return true }
+    }
+    false
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out = "${out} " }
+    out
+}
+
+pub fn cli_help_text() -> str {
+    let out = "freewill 0.1.0: headless CRM, Decisions Engine and ops loops on SQLite.\n\n"
+    out = "${out}Usage: freewill <command> [args] [--db PATH] [--crm-db PATH]\n"
+    out = "${out}       freewill <command> --help     usage of one command\n"
+    out = "${out}       freewill help --json          this list as JSON\n\n"
+    out = "${out}Data: --db (or FREEWILL_DB) defaults to ~/.freewill/freewill.db; --crm-db defaults next to it.\n"
+    out = "${out}Output: one JSON object on stdout. Unknown commands exit 2 and touch no files.\n"
+    let group = ""
+    for c in cli_commands() {
+        if c.group != group {
+            group = c.group.clone()
+            out = "${out}\n${group}:\n"
+        }
+        out = "${out}  ${pad_right(c.name, 20u64)}${c.summary}\n"
+    }
+    out
+}
+
+pub fn cli_help_json() -> str {
+    std.json.encode(CliHelpPayload {
+        notes: [
+            "--db PATH (or FREEWILL_DB) defaults to ~/.freewill/freewill.db; --crm-db defaults next to it",
+            "unknown commands exit 2 with error_code unknown_command and touch no files",
+        ],
+        commands: cli_commands(),
+    })
+}
+
+pub fn cli_command_help(c: CliCommand, json: bool) -> str {
+    if json { return std.json.encode(CliCommandHelpPayload { command: c.clone() }) }
+    "Usage: ${c.usage}\n\n${c.summary}\n"
+}
+
+priv fn name_group(name: str) -> str {
+    let bs: [u8] = name
+    let i: u64 = 0u64
+    while i < bs.len && bs[i] != 45u8 { i += 1u64 }
+    name[0u64..i].clone()
+}
+
+pub fn cli_suggestions(bad: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = bad.trim().lower()
+    if b.len() < 2u64 { return out }
+    let g = name_group(b)
+    for c in cli_commands() {
+        if out.len() >= 5u64 { break }
+        if c.name.contains(b) || b.contains(c.name) || name_group(c.name) == g { out.push(c.name.clone()) }
+    }
+    out
+}
+
+pub fn cli_unknown_json(bad: str) -> str {
+    let shown = if bad.len() > 64u64 { "${bad[0u64..bad.floor_char_boundary(64u64)]}..." } else { bad.clone() }
+    let hint = if bad.starts_with("-") {
+        "put the command first, e.g. freewill pulse --db PATH; run freewill help for the list"
+    } else {
+        "run freewill help for the list of commands"
+    }
+    std.json.encode(CliUnknownPayload {
+        error: "unknown command: ${shown}",
+        hint: hint,
+        did_you_mean: cli_suggestions(bad),
+    })
+}
