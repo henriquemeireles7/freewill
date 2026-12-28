@@ -229,8 +229,8 @@ pub fn list_contact_timeline(
     load_contact_timeline(mut db, project_id.trim(), contact_id.trim(), limit)?
 }
 
-// Unvalidated read for callers that already hold a loaded contact (the GDPR
-// export runs it inside its own transaction, where only bsqlite.Error fits).
+// Unvalidated read for callers that already hold a loaded contact. The UI/API
+// list keeps its 1..200 cap here.
 pub fn load_contact_timeline(
     mut db: bsqlite.Database,
     project_id: str,
@@ -238,6 +238,26 @@ pub fn load_contact_timeline(
     limit: i64,
 ) -> Vec<CrmTimelineEvent> needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
+    query_contact_timeline(mut db, project_id, contact_id, lim)?
+}
+
+// Every event, no cap: a right-of-access export must list all the rows that
+// forget_contact erases. Only the GDPR export calls this.
+pub fn load_contact_timeline_all(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+) -> Vec<CrmTimelineEvent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    // SQLite reads a negative LIMIT as no limit.
+    query_contact_timeline(mut db, project_id, contact_id, -1i64)?
+}
+
+priv fn query_contact_timeline(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    lim: i64,
+) -> Vec<CrmTimelineEvent> needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id), sql_int(lim)]
     let rs = db.query_params(
         "SELECT id, project_id, contact_id, kind, summary, meta_json, created_s FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2 ORDER BY created_s DESC, rowid DESC LIMIT ?3",

@@ -119,10 +119,10 @@ Contacts, identities, consent and suppression, companies/accounts, owners, custo
 | `freewill.crm_owner_list` | — | `project_id`, `owner_id` | `record_kind`, `limit` | List records owned by an operator/agent handle, optionally filtered by record_kind |
 | `freewill.crm_field_define` | — | `project_id`, `record_kind`, `key`, `field_type` | `label`, `options_csv`, `required` | Define a typed custom field (text\|number\|bool\|date\|enum) for a record kind; max 100 per kind |
 | `freewill.crm_field_set` | — | `project_id`, `record_kind`, `record_id`, `key` | `value` | Set (or clear with empty value) a strictly validated custom field value on a record and return its fields |
-| `freewill.crm_gdpr_export` | — | `project_id`, `contact_id` | — | Export a complete portable GDPR/LGPD JSON bundle for a contact (incl. `account_links`, `record_owners`, `custom_fields`, `deals` with stage `history`, `tickets`) with SHA-256 audit receipt |
+| `freewill.crm_gdpr_export` | — | `project_id`, `contact_id` | — | Export a complete portable GDPR/LGPD JSON bundle for a contact (incl. the full `timeline`, `account_links`, `record_owners`, `custom_fields`, `deals` with stage `history`, `tickets`, `deal_ticket_custom_fields`) with a SHA-256 audit receipt over per-section counts |
 | `freewill.crm_gdpr_forget` | — | `project_id`, `contact_id` | — | Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt |
 
-The export bundle holds the contact, consents, messages, timeline, attributions, revenue events, feedback, account links, record owners, custom fields, deals with stage history, and tickets (cl-ea1b, `1da5b00`). Two gaps are in progress (cl-6062): the timeline section is capped at 200 events, and custom fields on the contact's deals and tickets are not exported yet.
+The export bundle holds the contact, consents, messages, timeline, attributions, revenue events, feedback, account links, record owners, custom fields, deals with stage history, and tickets (cl-ea1b, `1da5b00`). cl-6062 added the full timeline (no 200-event cap) and `deal_ticket_custom_fields`, the custom field values on the contact's deals and tickets. Forget deletes those values in the same transaction. The receipt hashes a count for each section, never their values.
 
 ### 1.2 Sales
 

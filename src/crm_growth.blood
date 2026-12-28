@@ -72,6 +72,15 @@ pub struct CrmGdprExport {
     pub custom_fields: Vec<CrmFieldValue> = []
     pub deals: Vec<CrmDealExport> = []
     pub tickets: Vec<CrmTicket> = []
+    pub deal_ticket_custom_fields: Vec<CrmRecordFieldValue> = []
+}
+
+// One row count per export section; the export receipt hashes these, never
+// a raw value, so the proof stays PII-free.
+@derive(std.Json, Eq, Show)
+pub struct CrmGdprSectionCount {
+    pub section: str
+    pub count: u64 = 0u64
 }
 
 @derive(std.Json, Eq, Show)
@@ -300,6 +309,42 @@ pub fn enqueue_capi_outbox(
 // GDPR / LGPD One-Click Export & Atomic Forget (Zero Residual PII + Receipt)
 // ---------------------------------------------------------------------------
 
+// Nothing reads the proof back today; it is stored in fw_gdpr_receipts and
+// returned to the caller. Same inputs, same hash.
+pub fn gdpr_receipt_proof(project_id: str, contact_id: str, action: str, proof_input: str, now_s: i64) -> str {
+    sha256_hex("${project_id}|${contact_id}|${action}|${proof_input}|${now_s}")
+}
+
+// Fixed order; adding a section to the export means adding it here, and the
+// proof input carries a version tag so old and new receipts never collide.
+pub fn gdpr_export_section_counts(exp: CrmGdprExport) -> Vec<CrmGdprSectionCount> {
+    let hist: u64 = 0u64
+    for i in 0u64..exp.deals.len() { hist += exp.deals[i].history.len() }
+    [
+        CrmGdprSectionCount { section: "contact", count: 1u64 },
+        CrmGdprSectionCount { section: "consents", count: exp.consents.len() },
+        CrmGdprSectionCount { section: "messages", count: exp.messages.len() },
+        CrmGdprSectionCount { section: "timeline", count: exp.timeline.len() },
+        CrmGdprSectionCount { section: "attributions", count: exp.attributions.len() },
+        CrmGdprSectionCount { section: "revenue_events", count: exp.revenue_events.len() },
+        CrmGdprSectionCount { section: "feedback", count: exp.feedback.len() },
+        CrmGdprSectionCount { section: "account_links", count: exp.account_links.len() },
+        CrmGdprSectionCount { section: "record_owners", count: exp.record_owners.len() },
+        CrmGdprSectionCount { section: "custom_fields", count: exp.custom_fields.len() },
+        CrmGdprSectionCount { section: "deals", count: exp.deals.len() },
+        CrmGdprSectionCount { section: "deal_history", count: hist },
+        CrmGdprSectionCount { section: "tickets", count: exp.tickets.len() },
+        CrmGdprSectionCount { section: "deal_ticket_custom_fields", count: exp.deal_ticket_custom_fields.len() },
+    ]
+}
+
+// "v2|contact=1|consents=0|...": section names and counts only, no values.
+pub fn gdpr_counts_proof_input(counts: Vec<CrmGdprSectionCount>) -> str {
+    let out = "v2"
+    for c in counts { out = "${out}|${c.section}=${c.count}" }
+    out
+}
+
 priv fn write_gdpr_receipt(
     mut db: bsqlite.Database,
     project_id: str,
@@ -309,7 +354,7 @@ priv fn write_gdpr_receipt(
     now_s: i64,
 ) -> CrmGdprReceipt needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let id = make_id("gdp")
-    let proof = sha256_hex("${project_id}|${contact_id}|${action}|${proof_input}|${now_s}")
+    let proof = gdpr_receipt_proof(project_id.clone(), contact_id.clone(), action.clone(), proof_input, now_s)
     let p: Vec<bsqlite.OwnedVal> = [
         sql_text(id.clone()), sql_text(project_id.clone()), sql_text(contact_id.clone()),
         sql_text(action.clone()), sql_text(proof.clone()), sql_int(now_s),
@@ -391,19 +436,23 @@ pub fn export_contact(
     let res: Result<CrmGdprExport, bsqlite.Error> = try {
         let consents = load_contact_consents(mut db, c.project_id.clone(), c.id.clone())?
         let messages = load_contact_messages(mut db, c.project_id.clone(), c.id.clone())?
-        let timeline = load_contact_timeline(mut db, c.project_id.clone(), c.id.clone(), 200i64)?
+        // Every event, not the UI's 200 cap: forget erases them all.
+        let timeline = load_contact_timeline_all(mut db, c.project_id.clone(), c.id.clone())?
         let (attrs, revs, fbs) = load_contact_attrs_rev_fb(mut db, c.project_id.clone(), c.id.clone())?
         // Pillar hooks mirror forget_contact: every row forget erases is listed here.
         let recs = export_contact_accounts(mut db, c.project_id.clone(), c.id.clone())?
         let deals = export_contact_deals(mut db, c.project_id.clone(), c.id.clone())?
         let tickets = export_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?
-        let receipt = write_gdpr_receipt(mut db, c.project_id.clone(), c.id.clone(), "export", "${messages.len()}|${revs.len()}", now_s)?
-        .Ok(CrmGdprExport {
+        let exp = CrmGdprExport {
             ok: true, contact: c.clone(), consents: consents, messages: messages, timeline: timeline,
-            attributions: attrs, revenue_events: revs, feedback: fbs, receipt: receipt,
+            attributions: attrs, revenue_events: revs, feedback: fbs,
+            receipt: CrmGdprReceipt { id: "", project_id: "", contact_id: "", action: "", sha256_proof: "" },
             account_links: recs.account_links, record_owners: recs.record_owners, custom_fields: recs.custom_fields,
-            deals: deals, tickets: tickets,
-        })
+            deals: deals, tickets: tickets, deal_ticket_custom_fields: recs.deal_ticket_custom_fields,
+        }
+        let proof_input = gdpr_counts_proof_input(gdpr_export_section_counts(exp))
+        exp.receipt = write_gdpr_receipt(mut db, c.project_id.clone(), c.id.clone(), "export", proof_input, now_s)?
+        .Ok(exp)
     } catch { e => .Err(e) }
     match res {
         .Ok(exp) => { let _ = db.exec("COMMIT")?; exp }
@@ -450,6 +499,8 @@ pub fn forget_contact(
         let _ = db.exec_params("DELETE FROM fw_deliveries WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
         let _ = db.exec_params("DELETE FROM fw_referrals WHERE project_id = ?1 AND owner_contact_id = ?2", p.view_of())?
         scrub_contact_suppressions(mut db, c.clone())?
+        // Must run before forget_contact_deals: it finds the deal/ticket custom
+        // field values through the contact_id that call clears on deals.
         forget_contact_accounts(mut db, c.project_id.clone(), c.id.clone())?
         scrub_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?
         let _ = forget_contact_deals(mut db, c.project_id.clone(), c.id.clone())?

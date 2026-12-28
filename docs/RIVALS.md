@@ -23,7 +23,7 @@ prove the rival lacks the feature. `WIP` = a sibling agent was building it at `c
 | Tickets, SLA timers and policies, macros, CSAT | Landed in `ea3d8f5` (cl-5d61) |
 | Remote MCP over HTTP | Partial: `f6bd699` (cl-11b2) ships `POST /mcp` with static scoped bearer tokens. OAuth is not supported. `e966222` (cl-7c2e) maps the account, sales and support tools to `crm:read` and `crm:write`. |
 | CRM screens in Mission Control | Still open (cl-5dd4) |
-| GDPR export of account links, owners, custom fields, deals and tickets | Landed in `1da5b00` (cl-ea1b); full timeline and deal/ticket custom fields still open (cl-6062) |
+| GDPR export of account links, owners, custom fields, deals and tickets | Landed in `1da5b00` (cl-ea1b); full timeline, deal/ticket custom fields and per-section receipt in cl-6062 |
 
 Custom objects, outbound webhooks, email and calendar sync, and a help center are still not built.
 

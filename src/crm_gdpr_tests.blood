@@ -132,3 +132,216 @@ test "crm gdpr export bench: contact with 200 links, deals and tickets" {
         let _ = try std.sys.Stdio.write_out(std.bytes.of_str("BENCH crm_gdpr_export export_us=${ex_us} export_json_us=${js_us} bytes=${bytes}\n"))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Deep Seed: Custom Fields on Every Deal and Ticket, Plus n Timeline Events
+// ---------------------------------------------------------------------------
+
+priv fn gdpr_seed_deep(
+    mut crm: bsqlite.Database, proj: str, cid: str, n_events: i64, t0: i64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let _ = define_custom_field(mut crm, proj.clone(), "deal", "budget_note", "Budget note", "text", "", false, t0)?
+    let _ = define_custom_field(mut crm, proj.clone(), "ticket", "device", "Device", "text", "", false, t0)?
+    for de in export_contact_deals(mut crm, proj.clone(), cid.clone())? {
+        let _ = set_custom_field_value(mut crm, proj.clone(), "deal", de.deal.id.clone(), "budget_note", "Budget of ${de.deal.title}", t0)?
+    }
+    for t in export_contact_tickets(mut crm, proj.clone(), cid.clone())? {
+        let _ = set_custom_field_value(mut crm, proj.clone(), "ticket", t.id.clone(), "device", "Laptop of ${t.subject}", t0)?
+    }
+    for i in 0i64..n_events { let _ = crm_append_timeline(mut crm, proj.clone(), cid.clone(), "note", "Event ${i}", "", t0 + i)? }
+}
+
+priv fn gdpr_count(mut crm: bsqlite.Database, sql: str, a: str, b: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(a), sql_text(b)]
+    let rs = crm.query_params(sql, p.view_of())?
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+test "crm gdpr export lists every timeline event past the 200 ui cap" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_767_300_000i64
+        let cid = gdpr_seed(mut ops, mut crm, "eddy", "timeline.full@example.com", 1i64, t0)?
+        gdpr_seed_deep(mut crm, "eddy", cid.clone(), 250i64, t0)?
+        let other = gdpr_seed(mut ops, mut crm, "eddy", "timeline.other@example.com", 1i64, t0)?
+        gdpr_seed_deep(mut crm, "eddy", other.clone(), 3i64, t0)?
+        let total = gdpr_count(mut crm, "SELECT COUNT(*) FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2", "eddy", cid.clone())?
+        assert total >= 250i64
+
+        let exp = export_contact(mut crm, "eddy", cid.clone(), t0 + 400i64)?
+        assert exp.timeline.len() == total.to_u64()
+        let events: u64 = 0u64
+        for ev in exp.timeline {
+            assert ev.contact_id == cid && ev.project_id == "eddy"
+            if ev.summary.starts_with("Event ") { events += 1u64 }
+        }
+        assert events == 250u64
+        // Newest first, the same order the UI list uses
+        assert exp.timeline[0u64].created_s >= exp.timeline[exp.timeline.len() - 1u64].created_s
+
+        // The UI/API list keeps its cap
+        assert list_contact_timeline(mut crm, "eddy", cid.clone(), 500i64)?.len() == 200u64
+        assert load_contact_timeline(mut crm, "eddy", cid.clone(), 0i64)?.len() == 50u64
+
+        let cache = ServerCache {}
+        let req = HttpRequest { method: "GET", path: "/api/crm/gdpr/export", query: "project_id=eddy&contact_id=${cid}", body: "" }
+        let res = route_http_cached_with_crm(mut ops, mut crm, mut cache, req, now_ms())
+        assert res.status == 200u16 && res.body.contains("\"summary\":\"Event 0\"") && res.body.contains("\"summary\":\"Event 249\"")
+    }
+}
+
+test "crm gdpr deal and ticket custom fields are exported, then erased by forget with zero residue" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_767_400_000i64
+        let cid = gdpr_seed(mut ops, mut crm, "eddy", "fields.me@example.com", 2i64, t0)?
+        gdpr_seed_deep(mut crm, "eddy", cid.clone(), 0i64, t0)?
+        let by = gdpr_seed(mut ops, mut crm, "eddy", "fields.bystander@example.com", 1i64, t0)?
+        gdpr_seed_deep(mut crm, "eddy", by.clone(), 0i64, t0)?
+        let deal_id = export_contact_deals(mut crm, "eddy", cid.clone())?[0u64].deal.id.clone()
+        let tkt_id = export_contact_tickets(mut crm, "eddy", cid.clone())?[0u64].id.clone()
+        let _ = assign_record_owner(mut crm, "eddy", "deal", deal_id.clone(), "rep.ana", t0)?
+        // Another project reuses the deal and ticket ids, plus a foreign deal on this contact id
+        gdpr_plant_foreign_rows(mut crm, "stucky", cid.clone(), deal_id.clone())?
+        let fp: Vec<bsqlite.OwnedVal> = [sql_text(deal_id.clone()), sql_text(tkt_id.clone())]
+        let _ = crm.exec_params("INSERT INTO fw_custom_field_values (project_id, record_kind, record_id, key, value_text) VALUES ('stucky', 'deal', ?1, 'budget_note', 'foreign'), ('stucky', 'ticket', ?2, 'device', 'foreign'), ('stucky', 'deal', 'deal_leak', 'budget_note', 'foreign'), ('eddy', 'deal', 'deal_leak', 'budget_note', 'stray')", fp.view_of())?
+
+        let exp = export_contact(mut crm, "eddy", cid.clone(), t0 + 10i64)?
+        let fs = exp.deal_ticket_custom_fields
+        assert fs.len() == 4u64
+        assert fs[0u64].record_kind == "deal" && fs[2u64].record_kind == "ticket"
+        let ids: Vec<str> = []
+        for f in fs.clone() {
+            assert !f.value_text.contains("foreign") && !f.value_text.contains("stray") && !f.value_text.contains("bystander")
+            if f.record_kind == "deal" { assert f.key == "budget_note" && f.value_text.starts_with("Budget of Deal ") }
+            if f.record_kind == "ticket" { assert f.key == "device" && f.value_text.starts_with("Laptop of Setup question ") }
+            ids.push(f.record_id.clone())
+        }
+        let mine_deal = false
+        let mine_tkt = false
+        for id in ids.clone() { if id == deal_id { mine_deal = true } else if id == tkt_id { mine_tkt = true } }
+        assert mine_deal && mine_tkt
+        // Deal owner rows name staff only and are not part of the contact's export
+        assert exp.record_owners.len() == 1u64 && exp.record_owners[0u64].record_kind == "contact"
+
+        let cache = ServerCache {}
+        let req = HttpRequest { method: "GET", path: "/api/crm/gdpr/export", query: "project_id=eddy&contact_id=${cid}", body: "" }
+        let res = route_http_cached_with_crm(mut ops, mut crm, mut cache, req, now_ms())
+        assert res.status == 200u16 && res.body.contains("\"deal_ticket_custom_fields\":[{\"record_kind\":\"deal\"") && !res.body.contains("foreign")
+
+        let server = build_freewill_mcp_server()
+        let .Some(raw) = handle_mcp_line_with_crm(mut ops, mut crm, server, mcp_call_req(9i64, "freewill.crm_gdpr_forget", "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\"}")) else { assert false; return }
+        let (ok, _) = mcp_extract_result(raw)
+        assert ok
+
+        // Zero residue for every exported deal/ticket id in this project
+        for id in ids {
+            assert gdpr_count(mut crm, "SELECT COUNT(*) FROM fw_custom_field_values WHERE project_id = ?1 AND record_id = ?2", "eddy", id)? == 0i64
+        }
+        assert gdpr_count(mut crm, "SELECT COUNT(*) FROM fw_custom_field_values WHERE project_id = ?1 AND value_text LIKE ?2", "eddy", "%Setup question%")? == 1i64
+        // Other project's rows with the same ids, the stray row and the bystander survive
+        assert gdpr_count(mut crm, "SELECT COUNT(*) FROM fw_custom_field_values WHERE project_id = ?1 AND value_text = ?2", "stucky", "foreign")? == 3i64
+        assert gdpr_count(mut crm, "SELECT COUNT(*) FROM fw_custom_field_values WHERE project_id = ?1 AND value_text = ?2", "eddy", "stray")? == 1i64
+        assert export_contact(mut crm, "eddy", by.clone(), t0 + 20i64)?.deal_ticket_custom_fields.len() == 2u64
+        // The staff owner row of the deal stays; it holds no contact PII
+        assert gdpr_count(mut crm, "SELECT COUNT(*) FROM fw_record_owners WHERE project_id = ?1 AND record_id = ?2 AND owner_id = 'rep.ana'", "eddy", deal_id)? == 1i64
+    }
+}
+
+test "crm gdpr export receipt proof covers a count for every section" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_767_500_000i64
+        let cid = gdpr_seed(mut ops, mut crm, "eddy", "proof.me@example.com", 1i64, t0)?
+        gdpr_seed_deep(mut crm, "eddy", cid.clone(), 2i64, t0)?
+        let exp = export_contact(mut crm, "eddy", cid.clone(), t0 + 1i64)?
+        let base = gdpr_export_section_counts(exp.clone())
+        let names: Vec<str> = ["contact", "consents", "messages", "timeline", "attributions", "revenue_events", "feedback", "account_links", "record_owners", "custom_fields", "deals", "deal_history", "tickets", "deal_ticket_custom_fields"]
+        assert base.len() == names.len()
+        for i in 0u64..names.len() { assert base[i].section == names[i] }
+        assert base[11u64].count == 2u64 && base[13u64].count == 2u64 && base[3u64].count == exp.timeline.len()
+        let input = gdpr_counts_proof_input(base.clone())
+        assert input.starts_with("v2|contact=1|") && !input.contains("example.com") && !input.contains("Export Person")
+        let base_proof = gdpr_receipt_proof("eddy", cid.clone(), "export", input, t0 + 1i64)
+        assert exp.receipt.sha256_proof == base_proof
+
+        // Bumping any single section count changes the proof, and no two bumps collide
+        let seen: Vec<str> = [base_proof.clone()]
+        for i in 0u64..base.len() {
+            let bumped: Vec<CrmGdprSectionCount> = []
+            for j in 0u64..base.len() {
+                let n = if j == i { base[j].count + 1u64 } else { base[j].count }
+                bumped.push(CrmGdprSectionCount { section: base[j].section.clone(), count: n })
+            }
+            let pr = gdpr_receipt_proof("eddy", cid.clone(), "export", gdpr_counts_proof_input(bumped), t0 + 1i64)
+            for s in seen.clone() { assert pr != s }
+            seen.push(pr)
+        }
+
+        // Deterministic: same data, same second, same proof; one more row anywhere changes it
+        let again = export_contact(mut crm, "eddy", cid.clone(), t0 + 1i64)?
+        assert again.receipt.sha256_proof == base_proof && again.receipt.id != exp.receipt.id
+        let _ = crm_append_timeline(mut crm, "eddy", cid.clone(), "note", "One more", "", t0 + 2i64)?
+        let more = export_contact(mut crm, "eddy", cid.clone(), t0 + 1i64)?
+        assert more.receipt.sha256_proof != base_proof
+        let _ = set_custom_field_value(mut crm, "eddy", "deal", more.deals[0u64].deal.id.clone(), "budget_note", "", t0)?
+        let fewer = export_contact(mut crm, "eddy", cid.clone(), t0 + 1i64)?
+        assert fewer.deal_ticket_custom_fields.len() == 1u64 && fewer.receipt.sha256_proof != more.receipt.sha256_proof
+        // The stored receipt matches the returned one and carries no PII
+        assert gdpr_count(mut crm, "SELECT COUNT(*) FROM fw_gdpr_receipts WHERE id = ?1 AND sha256_proof = ?2", fewer.receipt.id.clone(), fewer.receipt.sha256_proof.clone())? == 1i64
+        assert gdpr_count(mut crm, "SELECT COUNT(*) FROM fw_gdpr_receipts WHERE sha256_proof LIKE ?1 OR sha256_proof LIKE ?2", "%example.com%", "%Export%")? == 0i64
+    }
+}
+
+priv fn gdpr_median(mut xs: Vec<f64>) -> f64 {
+    for i in 1u64..xs.len() {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            let t = xs[j]
+            xs[j] = xs[j - 1u64]
+            xs[j - 1u64] = t
+            j -= 1u64
+        }
+    }
+    xs[xs.len() / 2u64]
+}
+
+// 5 runs; each seeds a fresh contact (untimed), then times one export and one forget.
+@tag("bench")
+test "crm gdpr bench: export and forget, 250 timeline events, 200 deals and tickets with fields" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_767_200_000i64
+        let ex_runs: Vec<f64> = []
+        let fg_runs: Vec<f64> = []
+        let tl: u64 = 0u64
+        for run in 0i64..5i64 {
+            let cid = gdpr_seed(mut ops, mut crm, "bench", "bench.run${run}@example.com", 200i64, t0)?
+            gdpr_seed_deep(mut crm, "bench", cid.clone(), 250i64, t0)?
+            let a = std.sys.Clock.wall().ns
+            let exp = export_contact(mut crm, "bench", cid.clone(), t0)?
+            ex_runs.push((std.sys.Clock.wall().ns - a).to_f64() / 1000000.0)
+            tl = exp.timeline.len()
+            assert tl >= 250u64 && exp.deal_ticket_custom_fields.len() == 400u64
+            let b = std.sys.Clock.wall().ns
+            let _ = forget_contact(mut crm, "bench", cid.clone(), t0)?
+            fg_runs.push((std.sys.Clock.wall().ns - b).to_f64() / 1000000.0)
+        }
+        let ex_ms = gdpr_median(mut ex_runs)
+        let fg_ms = gdpr_median(mut fg_runs)
+        std.sys.Stdio.eprintln("BENCH crm_gdpr_deep export_ms=${round4(ex_ms)} forget_ms=${round4(fg_ms)} timeline=${tl}")
+        assert ex_ms > 0.0 && fg_ms > 0.0
+    }
+}
