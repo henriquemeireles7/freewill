@@ -1,0 +1,323 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Byte-Level Fast Scanner & Batch Value Cache for OTel JSONL Spans
+// ---------------------------------------------------------------------------
+
+pub struct OtelBatchCache {
+    pub batch_seed: str
+    pub v_empty: bsqlite.OwnedVal
+    pub v_ok: bsqlite.OwnedVal
+    pub v_empty_obj: bsqlite.OwnedVal
+    pub last_proj: str = ""
+    pub v_last_proj: bsqlite.OwnedVal = bsqlite.OwnedVal.Null
+    pub last_svc: str = ""
+    pub v_last_svc: bsqlite.OwnedVal = bsqlite.OwnedVal.Null
+    pub last_name: str = ""
+    pub v_last_name: bsqlite.OwnedVal = bsqlite.OwnedVal.Null
+}
+
+pub struct FastSpanSlices {
+    pub is_span: bool = false
+    pub proj_s: u64 = 0u64
+    pub proj_e: u64 = 0u64
+    pub trace_s: u64 = 0u64
+    pub trace_e: u64 = 0u64
+    pub parent_s: u64 = 0u64
+    pub parent_e: u64 = 0u64
+    pub svc_s: u64 = 0u64
+    pub svc_e: u64 = 0u64
+    pub name_s: u64 = 0u64
+    pub name_e: u64 = 0u64
+    pub status_s: u64 = 0u64
+    pub status_e: u64 = 0u64
+    pub attrs_s: u64 = 0u64
+    pub attrs_e: u64 = 0u64
+    pub dur_s: u64 = 0u64
+    pub dur_e: u64 = 0u64
+    pub ts_ms: i64 = 0i64
+}
+
+pub fn new_otel_batch_cache(batch_seed: str) -> OtelBatchCache {
+    OtelBatchCache {
+        batch_seed: batch_seed.clone(),
+        v_empty: sql_text(""),
+        v_ok: sql_text("ok"),
+        v_empty_obj: sql_text("{}"),
+    }
+}
+
+@inline
+priv fn skip_ws_u8(bs: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && bs[i] <= 32u8 { i += 1u64 }
+    i
+}
+
+@inline
+priv fn scan_plain_str(bs: [u8], pos: u64, end: u64) -> Option<(u64, u64, u64)> {
+    if pos >= end || bs[pos] != '"' { return .None }
+    let i = pos + 1u64
+    while i < end {
+        let b = bs[i]
+        if b == '"' { return .Some((pos + 1u64, i, i + 1u64)) }
+        if b == '\\' || b < 32u8 { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_valid_json_primitive(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len == 0u64 { return false }
+    let b0 = bs[s]
+    if b0 == 't' { return len == 4u64 && std.bytes.eq(bs[s..e], "true") }
+    if b0 == 'f' { return len == 5u64 && std.bytes.eq(bs[s..e], "false") }
+    if b0 == 'n' { return len == 4u64 && std.bytes.eq(bs[s..e], "null") }
+    if !((b0 >= '0' && b0 <= '9') || b0 == '-') { return false }
+    let i = s + 1u64
+    while i < e {
+        let c = bs[i]
+        let ok = (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn scan_num_bounds(bs: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
+    let i = pos
+    while i < end {
+        let c = bs[i]
+        if c == ',' || c == '}' || c <= 32u8 { break }
+        i += 1u64
+    }
+    if i > pos && is_valid_json_primitive(bs, pos, i) { .Some((pos, i)) } else { .None }
+}
+
+priv fn parse_i64_slice(bs: [u8], s: u64, e: u64) -> Option<i64> {
+    if s >= e || e - s > 19u64 { return .None }
+    let acc: i64 = 0i64
+    let i = s
+    while i < e {
+        let c = bs[i]
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10i64 + (c - '0').to_i64()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn apply_span_kind_or_trace(mut sp: FastSpanSlices, bs: [u8], key: [u8], vs: u64, ve: u64) -> bool {
+    let klen = key.len
+    if klen == 4u64 && (std.bytes.eq(key, "kind") || std.bytes.eq(key, "type")) {
+        if ve - vs == 4u64 && std.bytes.eq(bs[vs..ve], "span") { sp.is_span = true; return true }
+        return false
+    }
+    if klen == 8u64 && std.bytes.eq(key, "trace_id") { sp.trace_s = vs; sp.trace_e = ve }
+    true
+}
+
+priv fn apply_span_meta_str(mut sp: FastSpanSlices, key: [u8], vs: u64, ve: u64) {
+    let klen = key.len
+    match key[0u64] {
+        'p' => {
+            if klen == 10u64 && std.bytes.eq(key, "project_id") { sp.proj_s = vs; sp.proj_e = ve }
+            else if klen == 14u64 && std.bytes.eq(key, "parent_span_id") { sp.parent_s = vs; sp.parent_e = ve }
+        }
+        's' => {
+            if (klen == 7u64 && std.bytes.eq(key, "service")) || (klen == 12u64 && std.bytes.eq(key, "service_name")) {
+                sp.svc_s = vs; sp.svc_e = ve
+            } else if klen == 6u64 && std.bytes.eq(key, "status") {
+                sp.status_s = vs; sp.status_e = ve
+            }
+        }
+        'n' => if klen == 4u64 && std.bytes.eq(key, "name") { sp.name_s = vs; sp.name_e = ve }
+        'o' => if klen == 9u64 && std.bytes.eq(key, "operation") { sp.name_s = vs; sp.name_e = ve }
+        'a' => if (klen == 10u64 && std.bytes.eq(key, "attrs_json")) || (klen == 5u64 && std.bytes.eq(key, "attrs")) {
+            sp.attrs_s = vs; sp.attrs_e = ve
+        }
+        _ => ()
+    }
+}
+
+priv fn apply_span_str_field(mut sp: FastSpanSlices, bs: [u8], ks: u64, ke: u64, vs: u64, ve: u64) -> bool {
+    let key = bs[ks..ke]
+    let c0 = key[0u64]
+    if c0 == 'k' || c0 == 't' { return apply_span_kind_or_trace(mut sp, bs, key, vs, ve) }
+    apply_span_meta_str(mut sp, key, vs, ve)
+    true
+}
+
+priv fn apply_span_num_field(mut sp: FastSpanSlices, bs: [u8], ks: u64, ke: u64, vs: u64, ve: u64) -> bool {
+    let klen = ke - ks
+    let c0 = bs[ks]
+    if c0 == 'd' && klen == 11u64 && std.bytes.eq(bs[ks..ke], "duration_ms") {
+        sp.dur_s = vs; sp.dur_e = ve; return true
+    }
+    if (c0 == 't' && ((klen == 5u64 && std.bytes.eq(bs[ks..ke], "ts_ms")) || (klen == 12u64 && std.bytes.eq(bs[ks..ke], "timestamp_ms"))))
+        || (c0 == 's' && klen == 8u64 && std.bytes.eq(bs[ks..ke], "start_ms"))
+    {
+        if sp.ts_ms == 0i64 {
+            let .Some(v) = parse_i64_slice(bs, vs, ve) else { return false }
+            sp.ts_ms = v
+        }
+    }
+    true
+}
+
+priv fn scan_fast_span_kv(mut sp: FastSpanSlices, bs: [u8], i: u64, lim: u64) -> Option<u64> {
+    let .Some((ks, ke, after_k)) = scan_plain_str(bs, i, lim) else { return .None }
+    let col = skip_ws_u8(bs, after_k, lim)
+    if col >= lim || bs[col] != ':' { return .None }
+    let vs = skip_ws_u8(bs, col + 1u64, lim)
+    if vs >= lim { return .None }
+    let after_v: u64 = if bs[vs] == '"' {
+        let .Some((svs, sve, av)) = scan_plain_str(bs, vs, lim) else { return .None }
+        if !apply_span_str_field(mut sp, bs, ks, ke, svs, sve) { return .None }
+        av
+    } else {
+        if bs[vs] == '{' || bs[vs] == '[' { return .None }
+        let .Some((nvs, nve)) = scan_num_bounds(bs, vs, lim) else { return .None }
+        if !apply_span_num_field(mut sp, bs, ks, ke, nvs, nve) { return .None }
+        nve
+    }
+    let next = skip_ws_u8(bs, after_v, lim)
+    if next >= lim { return .Some(next) }
+    if bs[next] != ',' { return .None }
+    .Some(skip_ws_u8(bs, next + 1u64, lim))
+}
+
+/// Scans a flat unescaped JSON span line with zero heap allocations. Returns `.None`
+/// for non-spans, escaped strings, nested objects, or malformed lines (caller falls back).
+pub fn scan_fast_span_line(bs: [u8], s: u64, e: u64) -> Option<FastSpanSlices> {
+    if e - s < 16u64 || bs[s] != '{' || bs[e - 1u64] != '}' { return .None }
+    let sp = FastSpanSlices {}
+    let lim = e - 1u64
+    let i = skip_ws_u8(bs, s + 1u64, lim)
+    while i < lim {
+        let .Some(next) = scan_fast_span_kv(mut sp, bs, i, lim) else { return .None }
+        i = next
+    }
+    if sp.is_span && sp.name_e > sp.name_s { .Some(sp) } else { .None }
+}
+
+priv fn make_span_id_val(seed: str, seq: u64) -> bsqlite.OwnedVal {
+    let b = std.bytes.Bytes.with_capacity(seed.len() + 14u64)
+    b.push_str("spn_")
+    b.push_str(seed)
+    b.push_byte('_')
+    b.push_u64(seq + 10_000_000u64)
+    bsqlite.OwnedVal.Text(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn ensure_cached_proj(mut cache: OtelBatchCache, body: str, s: u64, e: u64, default_project_id: str) fails { OtelError } {
+    if e > s && !cache.last_proj.is_empty() && body[s..e] == cache.last_proj {
+        if default_project_id.is_empty() || default_project_id == cache.last_proj {
+            return
+        }
+    }
+    let raw_proj = if e > s { body[s..e].clone() } else { "" }
+    let proj = resolve_project_strict(raw_proj, default_project_id)?
+    cache.v_last_proj = sql_text(proj.clone())
+    cache.last_proj = proj
+}
+
+priv fn ensure_cached_svc(mut cache: OtelBatchCache, body: str, s: u64, e: u64) fails { OtelError } {
+    if e > s {
+        if !cache.last_svc.is_empty() && body[s..e] == cache.last_svc { return }
+        let clean = sanitize_text(body[s..e], 128u64)
+        if clean.is_empty() { fail OtelError { message: "span service and name are required" } }
+        cache.v_last_svc = sql_text(clean)
+        cache.last_svc = body[s..e].clone()
+        return
+    }
+    if !cache.last_svc.is_empty() && cache.last_proj == cache.last_svc { return }
+    let clean = sanitize_text(cache.last_proj, 128u64)
+    if clean.is_empty() { fail OtelError { message: "span service and name are required" } }
+    cache.v_last_svc = sql_text(clean)
+    cache.last_svc = cache.last_proj.clone()
+}
+
+priv fn ensure_cached_name(mut cache: OtelBatchCache, body: str, s: u64, e: u64) fails { OtelError } {
+    if !cache.last_name.is_empty() && body[s..e] == cache.last_name { return }
+    let clean = sanitize_text(body[s..e], 256u64)
+    if clean.is_empty() { fail OtelError { message: "span service and name are required" } }
+    cache.v_last_name = sql_text(clean)
+    cache.last_name = body[s..e].clone()
+}
+
+priv fn fast_clean_text_val(body: str, s: u64, e: u64, max_len: u64) -> bsqlite.OwnedVal {
+    let bs: [u8] = body
+    let len = e - s
+    if len > 0u64 && len <= max_len && bs[s] > 32u8 && bs[e - 1u64] > 32u8 {
+        let fast_ok = true
+        let i = s
+        while i < e {
+            let b = bs[i]
+            if b < 32u8 || b >= 127u8 { fast_ok = false; break }
+            i += 1u64
+        }
+        if fast_ok && !contains_sensitive_data(body[s..e]) {
+            let out = std.bytes.Bytes.with_capacity(len)
+            out.push_bytes(bs[s..e])
+            return bsqlite.OwnedVal.Text(std.bytes.Bytes.into_vec(move out))
+        }
+    }
+    sql_text(sanitize_text(body[s..e], max_len))
+}
+
+priv fn parse_fast_dur(body: str, s: u64, e: u64) -> f64 {
+    if s >= e { return 0.0 }
+    let v = try { std.num.parse_f64(body[s..e])? } catch { std.Malformed { .. } => 0.0 }
+    let finite = clot.lib.otel_sanitize_f64(v)
+    if finite >= 0.0 { round4(finite) } else { 0.0 }
+}
+
+pub fn exec_fast_span_slices(
+    mut db: bsqlite.Database,
+    mut st_span: bsqlite.Statement,
+    mut cache: OtelBatchCache,
+    body: str,
+    sp: FastSpanSlices,
+    default_project_id: str,
+    seq: u64,
+    now: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
+    ensure_cached_proj(mut cache, body, sp.proj_s, sp.proj_e, default_project_id)?
+    ensure_cached_svc(mut cache, body, sp.svc_s, sp.svc_e)?
+    ensure_cached_name(mut cache, body, sp.name_s, sp.name_e)?
+    let v_id = make_span_id_val(cache.batch_seed, seq)
+    let v_trace = if sp.trace_e > sp.trace_s {
+        fast_clean_text_val(body, sp.trace_s, sp.trace_e, 128u64)
+    } else {
+        sql_text("trc_spn_${cache.batch_seed}_${seq + 10_000_000u64}")
+    }
+    let dur = parse_fast_dur(body, sp.dur_s, sp.dur_e)
+    let ts = if sp.ts_ms > 0i64 { sp.ts_ms } else { now }
+
+    st_span.bind(1u32, v_id)?; st_span.bind(2u32, cache.v_last_proj)?; st_span.bind(3u32, v_trace)?
+    if sp.parent_e > sp.parent_s {
+        st_span.bind(4u32, fast_clean_text_val(body, sp.parent_s, sp.parent_e, 128u64))?
+    } else {
+        st_span.bind(4u32, cache.v_empty)?
+    }
+    st_span.bind(5u32, cache.v_last_svc)?; st_span.bind(6u32, cache.v_last_name)?
+    if sp.status_e == sp.status_s || body[sp.status_s..sp.status_e] == "ok" {
+        st_span.bind(7u32, cache.v_ok)?
+    } else {
+        st_span.bind(7u32, sql_text(ascii_lower(sanitize_text(body[sp.status_s..sp.status_e], 32u64))))?
+    }
+    st_span.bind(8u32, sql_real(dur))?
+    if sp.attrs_e == sp.attrs_s || body[sp.attrs_s..sp.attrs_e] == "{}" {
+        st_span.bind(9u32, cache.v_empty_obj)?
+    } else {
+        st_span.bind(9u32, sql_text(sanitize_text(body[sp.attrs_s..sp.attrs_e], 2048u64)))?
+    }
+    st_span.bind(10u32, sql_int(ts))?
+    let step_res = try st_span.step(mut db)
+    let reset_res = try st_span.reset(mut db)
+    if step_res is .Err(e) { fail e }
+    if reset_res is .Err(e) { fail e }
+}

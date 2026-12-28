@@ -1,7 +1,7 @@
 namespace freewill
 
 // ---------------------------------------------------------------------------
-// Time, IDs, Hex & SHA-256 Utilities
+// Time, IDs, Hex & SHA-256 Utilities (backed by clot.lib & bloodkit)
 // ---------------------------------------------------------------------------
 
 pub fn now_ms() -> i64 needs { std.sys.Clock } {
@@ -12,12 +12,10 @@ pub fn bytes_to_hex(data: [u8]) -> str {
     let digits = "0123456789abcdef"
     let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
     for b in data {
-        let hi = (b >> 4u8).to_u64()
-        let lo = (b & 0x0fu8).to_u64()
-        out.push_byte(digits.byte(hi))
-        out.push_byte(digits.byte(lo))
+        out.push_byte(digits.byte((b >> 4u8).to_u64()))
+        out.push_byte(digits.byte((b & 0x0fu8).to_u64()))
     }
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn u64_to_hex(v: u64) -> str {
@@ -35,7 +33,7 @@ pub fn u64_to_hex(v: u64) -> str {
         i -= 1u64
         out.push_byte(tmp[i])
     }
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn make_id(prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
@@ -43,9 +41,7 @@ pub fn make_id(prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
     let rnd: u64 = try {
         let bs = std.sys.Random.bytes(8u64)?
         let acc: u64 = 0u64
-        for b in bs {
-            acc = (acc << 8u64) | b.to_u64()
-        }
+        for b in bs { acc = (acc << 8u64) | b.to_u64() }
         acc
     } catch {
         std.os.Errno { .. } => ts.to_u64()
@@ -60,8 +56,7 @@ pub fn sha256_bytes(input: str) -> [u8; 32] {
 }
 
 pub fn sha256_hex(input: str) -> str {
-    let digest = sha256_bytes(input)
-    bytes_to_hex(digest)
+    clot.lib.authcrypto.hash_token_sha256(input)
 }
 
 pub fn sha256_short(input: str, hex_chars: u64) -> str {
@@ -70,39 +65,14 @@ pub fn sha256_short(input: str, hex_chars: u64) -> str {
     h[0u64..cut].clone()
 }
 
-/// Constant-time string equality for secrets, bearer tokens, and HMAC digests.
+/// Constant-time string equality backed by `clot.lib.authcrypto.ct_eq`.
 pub fn ct_eq(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    let diff: u8 = 0u8
-    for i in 0u64..a.len() {
-        diff = diff | (a.byte(i) ^ b.byte(i))
-    }
-    diff == 0u8
+    clot.lib.authcrypto.ct_eq(a, b)
 }
 
-/// Pure RFC 2104 HMAC-SHA256 returning lowercase 64-char hex digest.
+/// Pure RFC 2104 HMAC-SHA256 backed by `clot.lib.authcrypto.hmac_sha256_hex`.
 pub fn hmac_sha256_hex(secret: str, msg: str) -> str {
-    let sec_bytes = std.bytes.of_str(secret)
-    let key_raw: Vec<u8> = if sec_bytes.len() > 64u64 {
-        let h = std.crypto.sha256(sec_bytes.view_of())
-        let v: Vec<u8> = Vec.with_capacity(64u64)
-        for i in 0u64..32u64 { v.push(h[i]) }
-        v
-    } else {
-        let v: Vec<u8> = Vec.with_capacity(64u64)
-        for i in 0u64..sec_bytes.len() { v.push(sec_bytes.view_of()[i]) }
-        v
-    }
-    while key_raw.len() < 64u64 { key_raw.push(0u8) }
-    let msg_bytes = std.bytes.of_str(msg)
-    let inner = std.bytes.Bytes.with_capacity(64u64 + msg_bytes.len())
-    for i in 0u64..64u64 { inner.push_byte(key_raw[i] ^ 0x36u8) }
-    for i in 0u64..msg_bytes.len() { inner.push_byte(msg_bytes.view_of()[i]) }
-    let inner_hash = std.crypto.sha256(inner.view_of())
-    let outer = std.bytes.Bytes.with_capacity(96u64)
-    for i in 0u64..64u64 { outer.push_byte(key_raw[i] ^ 0x5cu8) }
-    for i in 0u64..32u64 { outer.push_byte(inner_hash[i]) }
-    bytes_to_hex(std.crypto.sha256(outer.view_of()))
+    clot.lib.authcrypto.hmac_sha256_hex(secret, msg)
 }
 
 /// Converts the top 52 bits of a SHA-256 digest into an exact uniform roll in [0, 1).
@@ -127,18 +97,7 @@ pub fn sha256_roll_52(input: str) -> f64 {
 // ---------------------------------------------------------------------------
 
 pub fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0u64
-    while i < s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-        i += 1u64
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    bloodkit.http.ascii_lower_str(s)
 }
 
 pub fn is_valid_project_id(id: str) -> bool {
@@ -165,100 +124,17 @@ pub fn csv_has_tag(csv: str, needle: str) -> bool {
     false
 }
 
-priv fn fold_cyrillic_d0(b1: u8) -> u8 {
-    match b1 {
-        0x90u8 | 0xb0u8 => 'a'
-        0x92u8 => 'b'
-        0x95u8 | 0xb5u8 => 'e'
-        0x9au8 | 0xbau8 => 'k'
-        0x9cu8 | 0xbcu8 => 'm'
-        0x9du8 => 'h'
-        0x9eu8 | 0xbeu8 => 'o'
-        0xa0u8 => 'p'
-        0xa1u8 => 'c'
-        0xa2u8 => 't'
-        0xa5u8 => 'x'
-        _ => 0u8
-    }
-}
-
-priv fn fold_cyrillic_d1(b1: u8) -> u8 {
-    match b1 {
-        0x80u8 => 'p'
-        0x81u8 => 'c'
-        0x83u8 => 'y'
-        0x85u8 => 'x'
-        0x95u8 => 's'
-        0x96u8 => 'i'
-        _ => 0u8
-    }
-}
-
-priv fn is_zero_width_utf8(b0: u8, b1: u8, b2: u8) -> bool {
-    (b0 == 0xe2u8 && b1 == 0x80u8 && b2 >= 0x8bu8 && b2 <= 0x8fu8)
-        || (b0 == 0xefu8 && b1 == 0xbbu8 && b2 == 0xbfu8)
-}
-
-priv fn fold_fullwidth_ascii(b0: u8, b1: u8, b2: u8) -> u8 {
-    if b0 != 0xefu8 { return 0u8 }
-    if b1 == 0xbcu8 && b2 >= 0x81u8 && b2 <= 0xbau8 {
-        let a = b2 - 0x60u8
-        return if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
-    }
-    if b1 == 0xbdu8 && b2 >= 0x81u8 && b2 <= 0x9au8 {
-        return 'a' + (b2 - 0x81u8)
-    }
-    0u8
-}
-
-priv fn normalize_utf8_step(s: str, i: u64, mut out: std.bytes.Bytes) -> u64 {
-    let b = s.byte(i)
-    let n = s.len()
-    if i + 2u64 < n {
-        let b1 = s.byte(i + 1u64)
-        let b2 = s.byte(i + 2u64)
-        if is_zero_width_utf8(b, b1, b2) { return 3u64 }
-        let fw = fold_fullwidth_ascii(b, b1, b2)
-        if fw != 0u8 { out.push_byte(fw); return 3u64 }
-    }
-    if i + 1u64 < n && (b == 0xd0u8 || b == 0xd1u8) {
-        let folded = if b == 0xd0u8 { fold_cyrillic_d0(s.byte(i + 1u64)) } else { fold_cyrillic_d1(s.byte(i + 1u64)) }
-        if folded != 0u8 { out.push_byte(folded); return 2u64 }
-    }
-    out.push_byte(b)
-    1u64
-}
-
-/// Normalizes text for security checks: strips NUL, control bytes, and UTF-8
-/// zero-width characters; folds common Cyrillic homoglyphs and fullwidth ASCII;
-/// lowercases ASCII. Prevents obfuscated Four-Stops bypasses.
+/// Normalizes text for security checks using `clot.lib.textsec.normalize_security_text`
+/// (strips NUL/control/zero-width chars, folds Cyrillic/Greek homoglyphs & fullwidth ASCII).
 pub fn normalize_security_text(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let n = s.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b = s.byte(i)
-        if b < 128u8 {
-            let skip = b == 0u8 || (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8
-            if !skip { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }) }
-            i += 1u64
-        } else {
-            i += normalize_utf8_step(s, i, mut out)
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of()).trim()
+    clot.lib.textsec.normalize_security_text(s)
 }
 
 pub fn has_security_token(norm: str, needle: str) -> bool {
     let start: u64 = 0u64
     let i: u64 = 0u64
     while i <= norm.len() {
-        let is_sep = if i == norm.len() {
-            true
-        } else {
-            let b = norm.byte(i)
-            !(b >= 'a' && b <= 'z')
-        }
+        let is_sep = if i == norm.len() { true } else { let b = norm.byte(i); !(b >= 'a' && b <= 'z') }
         if is_sep {
             if i > start && norm[start..i].clone() == needle { return true }
             start = i + 1u64
@@ -268,23 +144,24 @@ pub fn has_security_token(norm: str, needle: str) -> bool {
     false
 }
 
-/// Canonical Four-Stops money-signal detector across all subsystems.
+/// Canonical Four-Stops money-signal detector backed by `bloodkit.mcp` + `clot.lib.textsec`.
 pub fn contains_four_stops_signal(text: str) -> bool {
+    if text.trim().is_empty() { return false }
+    let mg = bloodkit.mcp.check_money_gate(bloodkit.mcp.MoneyGatePolicy {}, text, "", "", "")
+    if mg.money_gated && mg.matched_stop != "spend_or_billing:stripe" {
+        return true
+    }
     let norm = normalize_security_text(text)
-    if norm.is_empty() { return false }
     if norm.contains("payment") || norm.contains("refund") || norm.contains("payout")
         || norm.contains("billing") || norm.contains("budget") || norm.contains("pricing")
-        || norm.contains("live_price") || norm.contains("live-price") || norm.contains("price_change")
-        || norm.contains("price-change") || norm.contains("price_tier") || norm.contains("price-tier")
-        || norm.contains("locked_gate") || norm.contains("locked-gate") || norm.contains("invoice")
-        || norm.contains("chargeback") || norm.contains("subscription") || norm.contains("ad_spend")
-        || norm.contains("ad-spend") || norm.contains("ad_budget") || norm.contains("ad-budget")
-        || norm.contains("paid_plan") || norm.contains("paid-plan") || norm.contains("credit_card")
+        || norm.contains("invoice") || norm.contains("chargeback") || norm.contains("subscription")
+        || norm.contains("credit_card") || norm.contains("credit card")
     {
         return true
     }
-    has_security_token(norm, "ad") || has_security_token(norm, "ads") || has_security_token(norm, "charge")
-        || has_security_token(norm, "price") || has_security_token(norm, "spend")
+    has_security_token(norm, "ad") || has_security_token(norm, "ads")
+        || has_security_token(norm, "spend") || has_security_token(norm, "price")
+        || has_security_token(norm, "charge")
 }
 
 /// Validates that an approval token is non-trivial (>= 8 chars, no control bytes,
@@ -292,17 +169,18 @@ pub fn contains_four_stops_signal(text: str) -> bool {
 pub fn is_strong_approval_token(token: str) -> bool {
     let t = token.trim()
     if t.len() < 8u64 || t.len() > 128u64 { return false }
-    let distinct: Vec<u8> = []
+    let seen: [bool; 128] = [false; 128]
+    let distinct: u64 = 0u64
     for i in 0u64..t.len() {
         let b = t.byte(i)
-        if b <= 32u8 || b == 127u8 { return false }
-        let seen = false
-        for d in distinct {
-            if d == b { seen = true; break }
+        if b <= 32u8 || b >= 127u8 { return false }
+        let idx = b.to_u64()
+        if !seen[idx] {
+            seen[idx] = true
+            distinct += 1u64
         }
-        if !seen { distinct.push(b) }
     }
-    distinct.len() >= 4u64
+    distinct >= 4u64
 }
 
 pub fn verify_approval_secret_env(token: str) -> bool needs { std.sys.Env } {
@@ -311,26 +189,55 @@ pub fn verify_approval_secret_env(token: str) -> bool needs { std.sys.Env } {
     ct_eq(token.trim(), expected)
 }
 
-/// Detects obvious API keys, tokens, PEM blocks, and email addresses so secrets never leak.
-pub fn contains_sensitive_data(text: str) -> bool {
-    if text.len() < 5u64 { return false }
-    if text.contains("sk_live_") || text.contains("sk_test_") || text.contains("rk_live_") { return true }
-    if text.contains("whsec_") || text.contains("ghp_") || text.contains("github_pat_") { return true }
-    if text.contains("sk-ant-") || text.contains("sk-proj-") || text.contains("AIza") { return true }
-    if text.contains("xoxb-") || text.contains("xoxp-") || text.contains("glpat-") || text.contains("npm_") { return true }
-    if text.contains("AKIA") || text.contains("-----BEGIN ") || text.contains("Bearer ") { return true }
-    if text.contains("eyJ") && text.contains(".") { return true }
-    let has_at = text.contains("@")
-    let has_colon_eq = text.contains(":") || text.contains("=") || text.contains(" ")
-    if !has_at && !has_colon_eq { return false }
-    let lower = ascii_lower(text)
-    if lower.contains("bearer ") || lower.contains("authorization:") || lower.contains("password=") || lower.contains("api_key=") {
-        return true
-    }
-    if has_at && (lower.contains(".com") || lower.contains(".io") || lower.contains(".org") || lower.contains(".net")) {
-        return true
+@inline
+priv fn is_secret_dash_prefix(bs: [u8], i: u64) -> bool {
+    if i < 2u64 { return false }
+    let p1 = bs[i - 1u64]
+    let p2 = bs[i - 2u64]
+    (p2 == 's' && p1 == 'k') || p2 == 'x' || p1 == 'b' || p1 == 'p' || p1 == 't' || p1 == 'i' || p1 == '-'
+}
+
+@inline
+priv fn is_secret_space_scheme(bs: [u8], i: u64, n: u64) -> bool {
+    if i < 5u64 || i + 6u64 > n { return false }
+    let b = bs[i - 5u64]
+    let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+    lo == 'e' || lo == 'b' || lo == 't'
+}
+
+@inline
+priv fn is_secret_trigger_byte(bs: [u8], i: u64, n: u64, b: u8) -> bool {
+    if b == '@' || b == '_' || b == '=' || b == ':' || b == '.' { return true }
+    if b == '-' { return is_secret_dash_prefix(bs, i) }
+    if b == ' ' { return is_secret_space_scheme(bs, i, n) }
+    b == 'A' && i + 3u64 < n && (bs[i + 1u64] == 'K' || bs[i + 1u64] == 'S' || bs[i + 1u64] == 'I')
+}
+
+priv fn may_contain_secret_or_pii(bs: [u8]) -> bool {
+    let n = bs.len
+    if n < 5u64 { return false }
+    if n >= 30u64 { return true }
+    let digits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if is_secret_trigger_byte(bs, i, n, b) { return true }
+        if b >= '0' && b <= '9' {
+            digits += 1u64
+            if digits >= 13u64 { return true }
+        }
+        i += 1u64
     }
     false
+}
+
+/// Detects API keys, bearer tokens, PEM blocks, keyed secrets, and PII using
+/// `clot.lib.redact` + `bloodkit.vault.redact_secrets` with a zero-alloc prefilter.
+pub fn contains_sensitive_data(text: str) -> bool {
+    let bs: [u8] = text
+    if !may_contain_secret_or_pii(bs) { return false }
+    if clot.lib.redact.has_secret(text) { return true }
+    bloodkit.vault.redact_secrets(text) != text
 }
 
 priv fn is_clean_printable_ascii(text: str) -> bool {
@@ -347,15 +254,18 @@ priv fn strip_control_and_zw(text: str) -> str {
     let j: u64 = 0u64
     while j < n {
         let b = text.byte(j)
-        if j + 2u64 < n && is_zero_width_utf8(b, text.byte(j + 1u64), text.byte(j + 2u64)) {
-            j += 3u64
-            continue
+        if j + 2u64 < n {
+            let b1 = text.byte(j + 1u64)
+            let b2 = text.byte(j + 2u64)
+            let is_zw = (b == 0xe2u8 && b1 == 0x80u8 && b2 >= 0x8bu8 && b2 <= 0x8fu8)
+                || (b == 0xefu8 && b1 == 0xbbu8 && b2 == 0xbfu8)
+            if is_zw { j += 3u64; continue }
         }
         let ctrl = b == 0u8 || (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8
         if !ctrl { cleaned.push_byte(b) }
         j += 1u64
     }
-    std.text.from_utf8_lossy(cleaned.view_of()).trim()
+    std.bytes.Bytes.into_str_lossy(move cleaned).trim()
 }
 
 pub fn sanitize_text(text: str, max_len: u64) -> str {
@@ -380,9 +290,7 @@ pub fn f64_sqrt(x: f64) -> f64 {
     let i: u64 = 0u64
     while i < 32u64 {
         let next = 0.5 * (g + x / g)
-        if f64_abs(next - g) <= 1.0e-15 * std.f64.max(1.0, next) {
-            return next
-        }
+        if f64_abs(next - g) <= 1.0e-15 * std.f64.max(1.0, next) { return next }
         g = next
         i += 1u64
     }
@@ -397,24 +305,20 @@ pub fn round4(v: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// bsqlite Value & Row Converters
+// bsqlite Value & Row Converters (delegated to bloodkit.sqlite)
 // ---------------------------------------------------------------------------
 
-pub fn sql_text(s: str) -> bsqlite.OwnedVal {
-    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
-}
+@inline
+pub fn sql_text(s: str) -> bsqlite.OwnedVal { bloodkit.sqlite.sql_text(s) }
 
-pub fn sql_int(v: i64) -> bsqlite.OwnedVal {
-    bsqlite.OwnedVal.Int(v)
-}
+@inline
+pub fn sql_int(v: i64) -> bsqlite.OwnedVal { bloodkit.sqlite.sql_int(v) }
 
-pub fn sql_real(v: f64) -> bsqlite.OwnedVal {
-    bsqlite.OwnedVal.Real(v)
-}
+@inline
+pub fn sql_real(v: f64) -> bsqlite.OwnedVal { bloodkit.sqlite.sql_real(v) }
 
-pub fn sql_bool(v: bool) -> bsqlite.OwnedVal {
-    bsqlite.OwnedVal.Int(if v { 1i64 } else { 0i64 })
-}
+@inline
+pub fn sql_bool(v: bool) -> bsqlite.OwnedVal { bloodkit.sqlite.sql_bool(v) }
 
 pub fn val_to_str(v: bsqlite.OwnedVal) -> str {
     match v {
@@ -423,18 +327,6 @@ pub fn val_to_str(v: bsqlite.OwnedVal) -> str {
         .Real(f) => std.text.show(f)
         .Text(bs) => std.text.from_utf8_lossy(bs.view_of())
         .Blob(bs) => std.text.from_utf8_lossy(bs.view_of())
-    }
-}
-
-pub fn val_to_i64(v: bsqlite.OwnedVal) -> i64 {
-    match v {
-        .Int(n) => n
-        .Real(f) => f.to_i64()
-        .Text(bs) => {
-            let s = std.text.from_utf8_lossy(bs.view_of())
-            try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
-        }
-        .Null | .Blob(_) => 0i64
     }
 }
 
@@ -450,67 +342,36 @@ pub fn val_to_f64(v: bsqlite.OwnedVal) -> f64 {
     }
 }
 
-pub fn row_str(row: bsqlite.OutRow, idx: u64) -> str {
-    if idx >= row.vals.len() { return "" }
-    val_to_str(row.vals[idx])
-}
+@inline
+pub fn row_str(row: bsqlite.OutRow, idx: u64) -> str { bloodkit.sqlite.row_str(row, idx) }
 
-pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
-    if idx >= row.vals.len() { return 0i64 }
-    val_to_i64(row.vals[idx])
-}
+@inline
+pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 { bloodkit.sqlite.row_i64(row, idx) }
 
-pub fn row_f64(row: bsqlite.OutRow, idx: u64) -> f64 {
-    if idx >= row.vals.len() { return 0.0 }
-    val_to_f64(row.vals[idx])
-}
+@inline
+pub fn row_f64(row: bsqlite.OutRow, idx: u64) -> f64 { bloodkit.sqlite.row_f64(row, idx) }
 
-pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool {
-    row_i64(row, idx) != 0i64
-}
+@inline
+pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool { bloodkit.sqlite.row_bool(row, idx) }
 
 // ---------------------------------------------------------------------------
 // JSON Cursor Field Helpers
 // ---------------------------------------------------------------------------
 
 pub fn json_get_str(json: str, key: str, fallback: str) -> str {
-    try {
-        let c = std.json.Cursor.new(json)
-        let f = c.field(key)?
-        f.as_str()?
-    } catch {
-        std.json.Bad { .. } => fallback.clone()
-    }
+    try { std.json.Cursor.new(json).field(key)?.as_str()? } catch { std.json.Bad { .. } => fallback.clone() }
 }
 
 pub fn json_get_i64(json: str, key: str, fallback: i64) -> i64 {
-    try {
-        let c = std.json.Cursor.new(json)
-        let f = c.field(key)?
-        f.as_i64()?
-    } catch {
-        std.json.Bad { .. } => fallback
-    }
+    try { std.json.Cursor.new(json).field(key)?.as_i64()? } catch { std.json.Bad { .. } => fallback }
 }
 
 pub fn json_get_f64(json: str, key: str, fallback: f64) -> f64 {
-    try {
-        let c = std.json.Cursor.new(json)
-        let f = c.field(key)?
-        f.as_f64()?
-    } catch {
-        std.json.Bad { .. } => fallback
-    }
+    try { std.json.Cursor.new(json).field(key)?.as_f64()? } catch { std.json.Bad { .. } => fallback }
 }
 
 pub fn json_get_bool(json: str, key: str, fallback: bool) -> bool {
-    try {
-        let c = std.json.Cursor.new(json)
-        let f = c.field(key)?
-        f.as_bool()?
-    } catch {
-        std.json.Bad { .. } => fallback
-    }
+    try { std.json.Cursor.new(json).field(key)?.as_bool()? } catch { std.json.Bad { .. } => fallback }
 }
 
 pub fn default_db_path() -> str needs { std.sys.Env } {

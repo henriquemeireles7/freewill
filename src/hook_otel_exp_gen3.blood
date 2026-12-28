@@ -304,6 +304,76 @@ priv fn dispatch_gen3(
     .None
 }
 
+@derive(std.Json, Eq, Show)
+pub struct CoreBenchResult {
+    pub ok: bool = true
+    pub otel_spans: i64 = 0i64
+    pub otel_ms: f64 = 0.0
+    pub otel_spans_per_sec: i64 = 0i64
+    pub http_iters: i64 = 0i64
+    pub http_avg_us: f64 = 0.0
+    pub http_rps: i64 = 0i64
+    pub mcp_iters: i64 = 0i64
+    pub mcp_avg_us: f64 = 0.0
+}
+
+pub fn run_core_bench(
+    mut db: bsqlite.Database,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let ts = now_ms()
+    // 1. OTel 10k span JSONL ingest
+    let buf = std.bytes.Bytes.with_capacity(1_400_000u64)
+    for i in 0i64..10_000i64 {
+        buf.push_str("{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"project_id\":\"bench\",\"trace_id\":\"trc-")
+        buf.push_u64(i.to_u64())
+        buf.push_str("\",\"service\":\"api\",\"name\":\"GET /items\",\"status\":\"ok\",\"duration_ms\":12.5,\"attrs_json\":\"{}\",\"ts_ms\":1700000000000}\n")
+    }
+    let payload = std.bytes.Bytes.into_str_lossy(move buf)
+    let t0 = std.sys.Clock.wall().ns
+    let ingested = try { ingest_otel_jsonl(mut db, payload, "bench", ts)?.spans } catch { _ => 0i64 }
+    let otel_ns = std.num.max(1i64, std.sys.Clock.wall().ns - t0)
+    let otel_ms = round4(otel_ns.to_f64() / 1_000_000.0)
+    let otel_sps = ((ingested.to_f64() * 1_000_000_000.0) / otel_ns.to_f64()).to_i64()
+
+    // 2. HTTP parse + route (5000 iterations)
+    let raw_req = "GET /api/health?project_id=bench HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nConnection: keep-alive\r\n\r\n"
+    let cache = ServerCache {}
+    let http_iters: i64 = 5_000i64
+    let t1 = std.sys.Clock.wall().ns
+    for i in 0i64..http_iters {
+        if parse_http_request(raw_req) is .Some(req) {
+            let _ = route_http_cached(mut db, mut cache, req, ts + i)
+        }
+    }
+    let http_ns = std.num.max(1i64, std.sys.Clock.wall().ns - t1)
+    let http_us = round4(http_ns.to_f64() / (http_iters.to_f64() * 1000.0))
+    let http_rps = ((http_iters.to_f64() * 1_000_000_000.0) / http_ns.to_f64()).to_i64()
+
+    // 3. MCP JSON-RPC 2.0 dispatch (2000 iterations with cached server + 1 one-shot)
+    let _oneshot = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+    let server = build_freewill_mcp_server()
+    let mcp_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+    let mcp_iters: i64 = 2_000i64
+    let t2 = std.sys.Clock.wall().ns
+    for _ in 0i64..mcp_iters {
+        let _ = handle_mcp_line_with_server(mut db, server, mcp_line)
+    }
+    let mcp_ns = std.num.max(1i64, std.sys.Clock.wall().ns - t2)
+    let mcp_us = round4(mcp_ns.to_f64() / (mcp_iters.to_f64() * 1000.0))
+
+    std.json.encode(CoreBenchResult {
+        ok: ingested == 10_000i64,
+        otel_spans: ingested,
+        otel_ms: otel_ms,
+        otel_spans_per_sec: otel_sps,
+        http_iters: http_iters,
+        http_avg_us: http_us,
+        http_rps: http_rps,
+        mcp_iters: mcp_iters,
+        mcp_avg_us: mcp_us,
+    })
+}
+
 pub fn dispatch_otel_exp_gen3(
     mut db: bsqlite.Database,
     cmd: str,

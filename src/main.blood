@@ -5,7 +5,7 @@ pub fn version_str() -> str {
 }
 
 priv fn self_check_sqlite() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    match move try open_store_retry(":memory:") {
+    match move try open_store(":memory:") {
         .Ok(db) => {
             let ok = try {
                 let id = make_id("chk")
@@ -83,6 +83,8 @@ priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys
                 try { std.json.encode(build_pulse(mut db, now_ms())?) } catch { e => std.json.encode(ErrorPayload { ok: false, error: "${e}" }) }
             } else if cmd == "bench-decisions" {
                 run_decisions_bench(mut db)
+            } else if cmd == "bench-core" {
+                run_core_bench(mut db)
             } else if dispatch_loops_health(mut db, cmd, clean_rest.view_of()) is .Some(res) {
                 res
             } else if dispatch_board(mut db, cmd, clean_rest.view_of()) is .Some(res) {

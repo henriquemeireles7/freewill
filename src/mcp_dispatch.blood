@@ -532,3 +532,12 @@ pub fn dispatch_mcp_tool(
     if dispatch_mcp_decisions(mut db, tool_name, args, ts) is .Some(r) { return r }
     (false, "unknown tool: ${tool_name}")
 }
+
+pub fn dispatch_mcp_tool_resp(
+    mut db: bsqlite.Database,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+) -> bloodkit.mcp.McpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    let (ok, text) = dispatch_mcp_tool(mut db, tool_name, args)
+    if ok { bloodkit.mcp.mcp_ok(text) } else { bloodkit.mcp.mcp_tool_err(text) }
+}

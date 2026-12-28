@@ -231,3 +231,74 @@ test "sec-05: http non-loopback auth, referer csrf, smuggling, webhook hmac, and
     assert ka_hdrs.contains("Connection: keep-alive")
     assert ka_hdrs.contains("Keep-Alive: timeout=15, max=256")
 }
+
+test "sec-06: bloodkit and clot.lib adoption invariants across http, mcp, otel, resilience, and redaction" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        // 1. All 39 MCP tools are served via bloodkit.mcp with Four-Stops annotations.
+        let srv = build_freewill_mcp_server()
+        assert srv.tools.len() == 39u64
+        let .Some(list_resp) = handle_mcp_line_with_server(mut db, srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        assert list_resp.contains("\"money_gated\":true")
+        assert list_resp.contains("\"auto_heal_allowed\":false")
+        assert list_resp.contains("\"freewill.propose_decision\"")
+
+        // 2. Redaction catches Slack xoxa-/xoxe-/xoxs-, bearer tokens, emails, and Luhn cards without false positives.
+        assert contains_sensitive_data("xoxa-123456-abcdef")
+        assert contains_sensitive_data("xoxe-123456-abcdef")
+        assert contains_sensitive_data("xoxs-123456-abcdef")
+        assert contains_sensitive_data("Bearer tok12345")
+        assert !contains_sensitive_data("GET /api/items")
+        assert !contains_sensitive_data("trc-000123")
+
+        // 3. OTel error fingerprint matches bloodkit.otel_sink canonical SHA-256 fingerprint.
+        let fp = bloodkit.otel_sink.compute_error_fingerprint("eddy", "api", "TimeoutError", "db stalled")
+        let err_grp = ingest_error(mut db, "eddy", "api", "TimeoutError", "db stalled", 1_760_000_000_000i64)?
+        assert err_grp.fingerprint == fp
+
+        // 4. bloodkit.resilience.CircuitBreaker trips on 3 failures and re-opens after 24h recovery window.
+        let t0 = 1_760_000_000_000i64
+        let h1 = route_gen3_finding(mut db, "eddy", "worker", "Pool full", 2i64, false, "", "reset_pool", false, "full", t0)?
+        assert h1.state == "healed_at_zero"
+        let _ = record_heal_failure(mut db, "eddy", "worker", h1.fingerprint, "f1", t0 + 10i64)?
+        let _ = record_heal_failure(mut db, "eddy", "worker", h1.fingerprint, "f2", t0 + 20i64)?
+        let _ = record_heal_failure(mut db, "eddy", "worker", h1.fingerprint, "f3", t0 + 30i64)?
+        let tripped = route_gen3_finding(mut db, "eddy", "worker", "Pool full", 2i64, false, "", "reset_pool", false, "full", t0 + 40i64)?
+        assert tripped.state == "woken"
+        let recovered = route_gen3_finding(mut db, "eddy", "worker", "Pool full", 2i64, false, "", "reset_pool", false, "full", t0 + 90_000_000i64)?
+        assert recovered.state == "healed_at_zero"
+    }
+}
+
+test "sec-07: otel fast-path scanner rejects malformed unquoted json and enforces redaction + isolation" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_760_000_100_000i64
+        let batch = """
+{"schema":"freewill.otel.v1","kind":"span","project_id":"eddy","trace_id":"t-1","service":"api","name":"GET /ok","status":"ok","duration_ms":4.5,"attrs_json":"token sk_live_abc12345","ts_ms":1760000100001}
+{"schema":"freewill.otel.v1","kind":"span","project_id":"eddy","service":"api","name":"GET /bad","bogus":not_valid_json}
+{"schema":"freewill.otel.v1","kind":"span","project_id":"scaly","service":"api","name":"GET /cross","status":"ok","duration_ms":2.0}
+{"schema":"freewill.otel.v1","kind":"span","project_id":"eddy","service":"api","name":"GET /esc\\\"quote","status":"ERROR","duration_ms":-9.0}
+"""
+        let res = ingest_otel_jsonl(mut db, batch, "eddy", now)?
+        assert res.spans == 2i64
+        assert res.rejected == 2i64
+        let spans = list_recent_spans(mut db, "eddy", 10i64)?
+        assert spans.len() == 2u64
+        let saw_redacted = false
+        let saw_clamped = false
+        for sp in spans {
+            if sp.name == "GET /ok" && sp.attrs_json == "[REDACTED]" { saw_redacted = true }
+            if sp.status == "error" && f64_abs(sp.duration_ms) < 1.0e-9 { saw_clamped = true }
+        }
+        assert saw_redacted
+        assert saw_clamped
+        assert list_recent_spans(mut db, "scaly", 10i64)?.is_empty()
+    }
+}

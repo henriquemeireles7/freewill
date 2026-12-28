@@ -112,7 +112,7 @@ priv fn compute_bucket_mix_from_counts(settings: DecisionSettingsRecord, f: i64,
 }
 
 priv fn load_feed_meta(mut db: bsqlite.Database) -> FeedMeta needs { std.sys.Fs } fails { DecisionError } {
-    let sql = "SELECT id, target_features, target_quality, target_speed_safety, target_approvals, autonomy_json, updated_at, EXISTS(SELECT 1 FROM fw_approvals WHERE status = 'pending'), EXISTS(SELECT 1 FROM fw_decisions WHERE status = 'open' AND approval_id != ''), EXISTS(SELECT 1 FROM fw_decision_votes WHERE template_id != '') FROM fw_decision_settings WHERE id = 'default' LIMIT 1"
+    let sql = "SELECT id, target_features, target_quality, target_speed_safety, target_approvals, autonomy_json, updated_at, EXISTS(SELECT 1 FROM fw_approvals a WHERE a.status = 'pending' AND NOT EXISTS (SELECT 1 FROM fw_decisions d WHERE d.approval_id = a.id)), EXISTS(SELECT 1 FROM fw_decisions d JOIN fw_approvals a ON a.id = d.approval_id WHERE d.status = 'open' AND d.approval_id != '' AND a.status != 'pending'), EXISTS(SELECT 1 FROM fw_decision_votes WHERE template_id != '') FROM fw_decision_settings WHERE id = 'default' LIMIT 1"
     let rs = dec_db_query0(mut db, sql)?
     if rs.rows.is_empty() { return FeedMeta { settings: DecisionSettingsRecord {} } }
     let r = rs.rows[0u64]
@@ -130,13 +130,22 @@ priv fn cmp_shadow_asc(a: ShadowBucketStat, b: ShadowBucketStat) -> std.Ordering
     if a.bucket < b.bucket { .Less } else if a.bucket > b.bucket { .Greater } else { .Equal }
 }
 
+priv fn parse_autonomy_thresholds(settings: DecisionSettingsRecord) -> (i64, f64) {
+    if settings.autonomy_json == "{}" || settings.autonomy_json.is_empty() {
+        return (DEFAULT_AUTONOMY_MIN_DECIDED, DEFAULT_AUTONOMY_MIN_AGREEMENT)
+    }
+    let min_decided = json_get_i64(settings.autonomy_json, "min_decided", DEFAULT_AUTONOMY_MIN_DECIDED)
+    let min_agr = json_get_f64(settings.autonomy_json, "min_agreement_pct", DEFAULT_AUTONOMY_MIN_AGREEMENT)
+    (
+        if min_decided > 0i64 { min_decided } else { DEFAULT_AUTONOMY_MIN_DECIDED },
+        if std.f64.is_finite(min_agr) && min_agr > 0.0 { min_agr } else { DEFAULT_AUTONOMY_MIN_AGREEMENT },
+    )
+}
+
 pub fn load_mix_and_shadow_stats(
     mut db: bsqlite.Database, settings: DecisionSettingsRecord,
 ) -> (Vec<BucketMixStat>, Vec<ShadowBucketStat>) needs { std.sys.Fs } fails { DecisionError } {
-    let min_decided = json_get_i64(settings.autonomy_json, "min_decided", DEFAULT_AUTONOMY_MIN_DECIDED)
-    let min_agr = json_get_f64(settings.autonomy_json, "min_agreement_pct", DEFAULT_AUTONOMY_MIN_AGREEMENT)
-    let use_min_dec = if min_decided > 0i64 { min_decided } else { DEFAULT_AUTONOMY_MIN_DECIDED }
-    let use_min_agr = if std.f64.is_finite(min_agr) && min_agr > 0.0 { min_agr } else { DEFAULT_AUTONOMY_MIN_AGREEMENT }
+    let (use_min_dec, use_min_agr) = parse_autonomy_thresholds(settings)
     let rs = dec_db_query0(
         mut db,
         "SELECT app_id, bucket, shadow_agreed, CASE bucket WHEN 'FEATURES' THEN 0 WHEN 'QUALITY' THEN 1 WHEN 'SPEED_SAFETY' THEN 2 WHEN 'APPROVALS' THEN 3 ELSE 4 END FROM fw_decisions WHERE status IN ('decided', 'auto_decided') ORDER BY decided_at DESC",

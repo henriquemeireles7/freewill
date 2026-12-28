@@ -2,19 +2,20 @@ namespace freewill
 
 // ---------------------------------------------------------------------------
 // HTTP/1.1 Transport, Parser, Security Headers, CSRF Guard & Poll Loop
+// Backed by bloodkit.http + clot.lib.netguard
 // ---------------------------------------------------------------------------
 
-const MAX_HTTP_HEADER_BYTES: u64 = 65_536u64
-const MAX_HTTP_BODY_BYTES: u64 = 8_388_608u64
-const HTTP_READ_TIMEOUT_MS: i64 = 5_000i64
-const IDLE_CONN_MAX_MS: i64 = 15_000i64
-const IDLE_CONN_CAP: u64 = 64u64
+const MAX_HTTP_HEADER_BYTES: u64 = bloodkit.http.DEFAULT_MAX_HEADER_BYTES
+const MAX_HTTP_BODY_BYTES: u64 = bloodkit.http.DEFAULT_MAX_BODY_BYTES
+const HTTP_READ_TIMEOUT_MS: i64 = bloodkit.http.DEFAULT_READ_TIMEOUT_MS
+const IDLE_CONN_MAX_MS: i64 = bloodkit.http.DEFAULT_IDLE_TIMEOUT_MS
+const IDLE_CONN_CAP: u64 = bloodkit.http.DEFAULT_IDLE_CONN_CAP
 const KEEP_ALIVE_MAX_REQS: u32 = 256u32
 const ACCEPT_BURST_CAP: u32 = 16u32
 const LISTEN_TOKEN: u64 = 0u64
 const LOOP_TICK_INTERVAL_MS: i64 = 30_000i64
 
-const SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'\r\n"
+const SEC_HEADERS: str = bloodkit.http.DEFAULT_SEC_HEADERS
 
 pub struct HttpRequest {
     pub method: str
@@ -56,31 +57,14 @@ pub struct ServerCache {
     pub last_tick_ms: i64 = 0i64
 }
 
-priv struct HeaderMeta {
+priv struct HeadScan {
     clen: u64 = 0u64
     has_cl: bool = false
-    auth: str = ""
     host: str = ""
-    origin: str = ""
-    referer: str = ""
-    fetch_site: str = ""
-    idem: str = ""
-    ctype: str = ""
-    wh_sig: str = ""
-    wh_ts: str = ""
-    proj: str = ""
-    conn_hdr: str = ""
+    has_host: bool = false
+    auth: str = ""
     bad: bool = false
     too_large: bool = false
-}
-
-priv struct HeaderSeen {
-    cl: bool = false
-    host: bool = false
-    auth: bool = false
-    orig: bool = false
-    referer: bool = false
-    fs: bool = false
 }
 
 priv struct IdleConn { raw: i32, since_ms: i64, reqs: u32 = 0u32 }
@@ -94,12 +78,7 @@ pub fn http_json(status: u16, status_text: str, body: str) -> HttpResponse {
 }
 
 pub fn http_error(status: u16, msg: str) -> HttpResponse {
-    let text = match status {
-        400u16 => "Bad Request", 401u16 => "Unauthorized", 403u16 => "Forbidden", 404u16 => "Not Found",
-        405u16 => "Method Not Allowed", 408u16 => "Request Timeout", 409u16 => "Conflict", 413u16 => "Payload Too Large",
-        _ => "Internal Server Error",
-    }
-    http_json(status, text, std.json.encode(ErrorPayload { ok: false, error: msg.clone() }))
+    http_json(status, bloodkit.http.status_reason(status), std.json.encode(ErrorPayload { ok: false, error: msg.clone() }))
 }
 
 pub fn http_static(content_type: str, body: str, cache: str) -> HttpResponse {
@@ -134,59 +113,15 @@ priv fn send_http_response(conn: std.os.Fd, res: HttpResponse, keep_alive: bool)
 }
 
 // ---------------------------------------------------------------------------
-// IPv4, URL & Query Parameter Parsing
+// IPv4, URL & Query Parameter Parsing (delegated to bloodkit.http)
 // ---------------------------------------------------------------------------
 
 pub fn parse_ipv4(host: str) -> std.sys.Ipv4Addr {
-    let h = host.trim()
-    if h.is_empty() || h == "localhost" || h == "127.0.0.1" { return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 } }
-    if h == "0.0.0.0" { return std.sys.Ipv4Addr { addr: 0u32 } }
-    let parts = h.split(".")
-    if parts.len() != 4u64 { return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 } }
-    let acc: u32 = 0u32
-    for p in parts {
-        let oct = try { std.num.parse_u64(p.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 } }
-        if oct > 255u64 { return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 } }
-        acc = (acc << 8u32) | oct.to_u32()
-    }
-    std.sys.Ipv4Addr { addr: acc }
-}
-
-priv fn hex_nibble(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(10u8 + (b - 'a')) }
-    if b >= 'A' && b <= 'F' { return .Some(10u8 + (b - 'A')) }
-    .None
-}
-
-pub fn url_decode(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0u64
-    let n = s.len()
-    while i < n {
-        let b = s.byte(i)
-        if b == '+' { out.push_byte(' '); i += 1u64 }
-        else if b == '%' && i + 2u64 < n {
-            let decoded = false
-            if hex_nibble(s.byte(i + 1u64)) is .Some(hi) {
-                if hex_nibble(s.byte(i + 2u64)) is .Some(lo) { out.push_byte((hi << 4u8) | lo); i += 3u64; decoded = true }
-            }
-            if !decoded { out.push_byte('%'); i += 1u64 }
-        } else { out.push_byte(b); i += 1u64 }
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    bloodkit.http.parse_bind_ipv4(host)
 }
 
 pub fn query_param(query: str, key: str) -> str {
-    if query.is_empty() || key.is_empty() { return "" }
-    for pair in query.split("&") {
-        if pair.is_empty() { continue }
-        let eq_opt: Option<u64> = try { .Some(pair.find("=")?) } catch { NotFound { .. } => .None }
-        if eq_opt is .Some(eq) {
-            if url_decode(pair[0u64..eq].clone()) == key { return url_decode(pair[(eq + 1u64)..pair.len()].clone()) }
-        } else if url_decode(pair) == key { return "1" }
-    }
-    ""
+    bloodkit.http.query_param(query, key)
 }
 
 pub fn query_bool(query: str, key: str, fallback: bool) -> bool {
@@ -204,164 +139,104 @@ pub fn query_i64(query: str, key: str, fallback: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP/1.1 Header & Request Parsing
+// HTTP/1.1 Header & Request Parsing (delegated to bloodkit.http)
 // ---------------------------------------------------------------------------
 
-priv fn parse_cl_header(mut m: HeaderMeta, mut seen: HeaderSeen, raw_cl: str) {
-    if seen.cl { m.bad = true }
-    seen.cl = true
-    m.has_cl = true
-    let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(raw_cl)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
-    match parsed_opt {
-        .Some(n) => if n > MAX_HTTP_BODY_BYTES { m.too_large = true } else { m.clen = n }
-        .None => { m.bad = true }
+priv fn extract_custom_headers(headers: [bloodkit.http.HttpHeader]) -> (str, str, str, str) {
+    let idem = ""
+    let wh_sig = ""
+    let wh_ts = ""
+    let proj = ""
+    for h in headers {
+        let nb: [u8] = h.name
+        if nb.is_empty() { continue }
+        let c0 = nb[0u64]
+        if c0 == 'i' && nb.len == 15u64 && h.name == "idempotency-key" {
+            idem = h.value.clone()
+        } else if c0 == 'x' {
+            if nb.len == 17u64 && h.name == "x-idempotency-key" && idem.is_empty() { idem = h.value.clone() }
+            else if nb.len == 20u64 && h.name == "x-freewill-signature" { wh_sig = h.value.clone() }
+            else if nb.len == 19u64 && h.name == "x-hub-signature-256" && wh_sig.is_empty() { wh_sig = h.value.clone() }
+            else if nb.len == 20u64 && h.name == "x-freewill-timestamp" { wh_ts = h.value.clone() }
+            else if nb.len == 18u64 && h.name == "x-freewill-project" { proj = h.value.clone() }
+        }
     }
+    (idem, wh_sig, wh_ts, proj)
 }
 
-priv fn parse_header_line(mut m: HeaderMeta, mut seen: HeaderSeen, line: str) {
-    let lower = ascii_lower(line)
-    if lower.starts_with("transfer-encoding:") { m.bad = true; return }
-    if lower.starts_with("content-length:") { parse_cl_header(mut m, mut seen, line[15u64..line.len()].trim()); return }
-    if lower.starts_with("authorization:") { if seen.auth { m.bad = true }; seen.auth = true; m.auth = line[14u64..line.len()].trim(); return }
-    if lower.starts_with("host:") { if seen.host { m.bad = true }; seen.host = true; m.host = lower[5u64..lower.len()].trim(); return }
-    if lower.starts_with("origin:") { if seen.orig { m.bad = true }; seen.orig = true; m.origin = lower[7u64..lower.len()].trim(); return }
-    if lower.starts_with("referer:") { if seen.referer { m.bad = true }; seen.referer = true; m.referer = lower[8u64..lower.len()].trim(); return }
-    if lower.starts_with("sec-fetch-site:") { if seen.fs { m.bad = true }; seen.fs = true; m.fetch_site = lower[15u64..lower.len()].trim(); return }
-    if lower.starts_with("idempotency-key:") { m.idem = line[16u64..line.len()].trim(); return }
-    if lower.starts_with("x-idempotency-key:") { m.idem = line[18u64..line.len()].trim(); return }
-    if lower.starts_with("x-freewill-signature:") { m.wh_sig = line[21u64..line.len()].trim(); return }
-    if lower.starts_with("x-hub-signature-256:") { m.wh_sig = line[20u64..line.len()].trim(); return }
-    if lower.starts_with("x-freewill-timestamp:") { m.wh_ts = line[21u64..line.len()].trim(); return }
-    if lower.starts_with("x-freewill-project:") { m.proj = line[19u64..line.len()].trim(); return }
-    if lower.starts_with("connection:") { m.conn_hdr = lower[11u64..lower.len()].trim(); return }
-    if lower.starts_with("content-type:") { m.ctype = lower[13u64..lower.len()].trim() }
-}
-
-priv fn has_nul_byte(s: str) -> bool {
-    for i in 0u64..s.len() {
-        if s.byte(i) == 0u8 { return true }
-    }
-    false
-}
-
-priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
-    let m = HeaderMeta {}
-    if has_nul_byte(hdr_block) {
-        m.bad = true
-        return m
-    }
-    let seen = HeaderSeen {}
-    let lines = hdr_block.lines()
-    for i in 1u64..lines.len() {
-        let line = lines[i].trim()
-        if !line.is_empty() { parse_header_line(mut m, mut seen, line) }
-    }
-    m
-}
-
-priv fn build_http_request(hdr_block: str, move meta: HeaderMeta, body: str) -> Option<HttpRequest> {
-    let lines = hdr_block.lines()
-    if lines.is_empty() { return .None }
-    let parts = lines[0u64].trim().split(" ")
-    if parts.len() < 2u64 { return .None }
-    let method = parts[0u64].trim()
-    let target = parts[1u64].trim()
-    if method.is_empty() || !target.starts_with("/") { return .None }
-    let ver = if parts.len() >= 3u64 { parts[2u64].trim() } else { "HTTP/1.1" }
-    let is_h11 = ver == "HTTP/1.1"
-    let keep_alive = if meta.conn_hdr.contains("close") { false } else if meta.conn_hdr.contains("keep-alive") { true } else { is_h11 }
-    let q_opt: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
-    let raw_path = if q_opt is .Some(qi) { target[0u64..qi].clone() } else { target.clone() }
-    let query = if q_opt is .Some(qi) { target[(qi + 1u64)..target.len()].clone() } else { "" }
-    let dec_path = url_decode(raw_path)
-    if !dec_path.starts_with("/") || dec_path.contains("..") || has_nul_byte(dec_path) { return .None }
+priv fn from_bloodkit_request(bk: bloodkit.http.HttpRequest) -> Option<HttpRequest> {
+    if !bloodkit.http.is_safe_request_path(bk.path) { return .None }
+    let (idem, wh_sig, wh_ts, proj) = extract_custom_headers(bk.headers.view_of())
+    let ctype = if bk.content_type.is_empty() { "" } else { ascii_lower(bk.content_type) }
     .Some(HttpRequest {
-        method: method, path: dec_path, query: query,
-        auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin,
-        referer_header: meta.referer, fetch_site: meta.fetch_site, idempotency_key: meta.idem,
-        content_type: meta.ctype, webhook_sig: meta.wh_sig, webhook_ts: meta.wh_ts,
-        project_header: meta.proj, keep_alive: keep_alive, body: body.clone(),
+        method: bk.method.clone(), path: bk.path.clone(), query: bk.query.clone(),
+        auth_header: bk.auth_header.clone(), host_header: bk.host.clone(), origin_header: bk.origin.clone(),
+        referer_header: bk.referer.clone(), fetch_site: bk.fetch_site.clone(), idempotency_key: idem,
+        content_type: ctype, webhook_sig: wh_sig, webhook_ts: wh_ts,
+        project_header: proj, keep_alive: bk.keep_alive, body: bk.body.clone(),
     })
 }
 
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     if raw.is_empty() { return .None }
-    let sep_pos: u64 = try { raw.find("\r\n\r\n")? } catch { NotFound { .. } => return .None }
-    let hdr_block = raw[0u64..sep_pos].clone()
-    let meta = parse_headers_meta(hdr_block)
-    if meta.bad || meta.too_large { return .None }
-    let body_start = sep_pos + 4u64
-    let body = if meta.has_cl && meta.clen == 0u64 {
-        ""
-    } else if body_start < raw.len() {
-        let rem = raw.len() - body_start
-        let take = if meta.has_cl && rem > meta.clen { meta.clen } else { rem }
-        raw[body_start..raw.floor_char_boundary(body_start + take)].clone()
-    } else { "" }
-    build_http_request(hdr_block, move meta, body)
+    match bloodkit.http.parse_request_with_limits(raw, MAX_HTTP_HEADER_BYTES, MAX_HTTP_BODY_BYTES) {
+        .Ok(bk) => from_bloodkit_request(bk)
+        .Err(.Smuggling) => {
+            // Preserve Content-Length: 0 trailing-body drop semantics while still rejecting TE / dup CL / bad headers.
+            let sep_pos: u64 = try { raw.find("\r\n\r\n")? } catch { std.NotFound { .. } => return .None }
+            let head_only = raw[0u64..(sep_pos + 4u64)].clone()
+            match bloodkit.http.parse_request_with_limits(head_only, MAX_HTTP_HEADER_BYTES, MAX_HTTP_BODY_BYTES) {
+                .Ok(bk) => if bk.content_length == 0u64 { from_bloodkit_request(bk) } else { .None }
+                .Err(_) => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_cl_value(mut s: HeadScan, raw_cl: str) {
+    if s.has_cl { s.bad = true; return }
+    s.has_cl = true
+    let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(raw_cl)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    match parsed_opt {
+        .Some(n) => if n > MAX_HTTP_BODY_BYTES { s.too_large = true } else { s.clen = n }
+        .None => { s.bad = true }
+    }
+}
+
+priv fn scan_head_cl(hdr_block: str) -> HeadScan {
+    let s = HeadScan {}
+    let bs: [u8] = hdr_block
+    for b in bs { if b == 0u8 { s.bad = true; return s } }
+    let lines = hdr_block.lines()
+    for i in 1u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let lo = ascii_lower(line)
+        if lo.starts_with("transfer-encoding:") { s.bad = true; return s }
+        if lo.starts_with("content-length:") { parse_cl_value(mut s, line[15u64..line.len()].trim()) }
+        else if lo.starts_with("host:") {
+            if s.has_host { s.bad = true; return s }
+            s.has_host = true
+            s.host = lo[5u64..lo.len()].trim()
+        } else if lo.starts_with("authorization:") {
+            s.auth = line[14u64..line.len()].trim()
+        }
+    }
+    s
 }
 
 // ---------------------------------------------------------------------------
 // Host / Origin / Referer / Sec-Fetch-Site CSRF, Auth & Webhook HMAC Guard
 // ---------------------------------------------------------------------------
 
-priv fn bearer_matches(auth_header: str, expected: str) -> bool {
-    if expected.is_empty() { return false }
-    let trimmed = auth_header.trim()
-    if trimmed.len() < 7u64 { return false }
-    if ascii_lower(trimmed[0u64..7u64].clone()) != "bearer " { return false }
-    ct_eq(trimmed[7u64..trimmed.len()].trim(), expected)
-}
-
 priv fn is_loopback_bind(bind_host: str) -> bool {
-    let b = ascii_lower(bind_host.trim())
-    b.is_empty() || b == "127.0.0.1" || b == "localhost" || b == "[::1]"
-}
-
-priv fn allowed_host_names(bind_host: str, extra_csv: str) -> Vec<str> {
-    let names: Vec<str> = ["127.0.0.1", "localhost", "[::1]"]
     let b = bind_host.trim()
-    if !b.is_empty() && b != "0.0.0.0" { names.push(ascii_lower(b)) }
-    for e in extra_csv.split(",") {
-        let t = e.trim()
-        if !t.is_empty() { names.push(ascii_lower(t)) }
-    }
-    names
+    b.is_empty() || clot.lib.netguard.is_loopback_host(b)
 }
 
 pub fn api_host_allowed(host_header: str, port: u16, bind_host: str, extra_csv: str) -> bool {
-    let h = ascii_lower(host_header.trim())
-    if h.is_empty() { return false }
-    if h == "127.0.0.1" || h == "localhost" || h == "[::1]" { return true }
-    let ps = std.text.show(port)
-    if h == "127.0.0.1:${ps}" || h == "localhost:${ps}" || h == "[::1]:${ps}" { return true }
-    if extra_csv.is_empty() && is_loopback_bind(bind_host) { return false }
-    for n in allowed_host_names(bind_host, extra_csv) {
-        if h == n || h == "${n}:${ps}" { return true }
-    }
-    false
-}
-
-priv fn api_origin_allowed(origin: str, port: u16, bind_host: str, extra_csv: str) -> bool {
-    let orig = ascii_lower(origin.trim())
-    if !orig.starts_with("http://") { return false }
-    let authority = orig[7u64..orig.len()].trim()
-    if authority.is_empty() || authority.contains("/") || authority.contains("@") { return false }
-    for n in allowed_host_names(bind_host, extra_csv) {
-        if authority == "${n}:${port}" { return true }
-        if port == 80u16 && authority == n { return true }
-    }
-    false
-}
-
-priv fn api_referer_allowed(referer: str, port: u16, bind_host: str, extra_csv: str) -> bool {
-    let r = ascii_lower(referer.trim())
-    if r.is_empty() { return true }
-    if !r.starts_with("http://") { return false }
-    let rest = r[7u64..r.len()].clone()
-    let slash_idx = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
-    let origin_only = "http://${rest[0u64..slash_idx].clone()}"
-    api_origin_allowed(origin_only, port, bind_host, extra_csv)
+    bloodkit.http.is_allowed_host(host_header, port, bind_host, extra_csv)
 }
 
 /// Verifies HMAC-SHA256 webhook signature (constant-time) with +-5m replay window.
@@ -408,20 +283,44 @@ pub fn is_local_decisions_origin(origin: str) -> bool {
     false
 }
 
+priv fn to_bk_security_req(req: HttpRequest) -> bloodkit.http.HttpRequest {
+    bloodkit.http.HttpRequest {
+        method: req.method.clone(),
+        path: req.path.clone(),
+        query: req.query.clone(),
+        host: req.host_header.clone(),
+        origin: req.origin_header.clone(),
+        referer: req.referer_header.clone(),
+        fetch_site: req.fetch_site.clone(),
+        auth_header: req.auth_header.clone(),
+    }
+}
+
+priv fn to_bk_server_cfg(cfg: HttpServerConfig) -> bloodkit.http.ServerConfig {
+    bloodkit.http.ServerConfig {
+        bind_host: cfg.bind_host.clone(),
+        port: cfg.port,
+        api_token: cfg.api_token.clone(),
+        extra_hosts: cfg.extra_hosts.clone(),
+    }
+}
+
+priv fn has_valid_bearer(auth_header: str, expected: str) -> bool {
+    if expected.is_empty() { return false }
+    let trimmed = auth_header.trim()
+    if trimmed.len() < 7u64 { return false }
+    if ascii_lower(trimmed[0u64..7u64].clone()) != "bearer " { return false }
+    ct_eq(trimmed[7u64..trimmed.len()].trim(), expected)
+}
+
 pub fn api_request_trusted(req: HttpRequest, cfg: HttpServerConfig) -> bool {
-    if !cfg.api_token.is_empty() && bearer_matches(req.auth_header, cfg.api_token) { return true }
+    if !cfg.api_token.is_empty() && has_valid_bearer(req.auth_header, cfg.api_token) { return true }
     if !cfg.api_token.is_empty() && !is_loopback_bind(cfg.bind_host) { return false }
     if !api_host_allowed(req.host_header, cfg.port, cfg.bind_host, cfg.extra_hosts) { return false }
     if req.path.starts_with("/api/decisions") && !req.origin_header.is_empty() && is_local_decisions_origin(req.origin_header) {
         return true
     }
-    let fs = ascii_lower(req.fetch_site.trim())
-    if fs == "cross-site" || fs == "same-site" { return false }
-    if !req.referer_header.is_empty() && !api_referer_allowed(req.referer_header, cfg.port, cfg.bind_host, cfg.extra_hosts) {
-        return false
-    }
-    if req.origin_header.is_empty() { return true }
-    api_origin_allowed(req.origin_header, cfg.port, cfg.bind_host, cfg.extra_hosts)
+    bloodkit.http.is_trusted_origin_or_referer(to_bk_security_req(req), to_bk_server_cfg(cfg))
 }
 
 pub fn check_http_guard(req: HttpRequest, cfg: HttpServerConfig) -> Option<HttpResponse> {
@@ -471,28 +370,26 @@ priv fn recv_upto_deadline(
     }
 }
 
-priv fn validate_http_head(hdr_block: str, cfg: HttpServerConfig) -> Result<HeaderMeta, HttpResponse> {
-    let meta = parse_headers_meta(hdr_block)
-    if meta.too_large { return .Err(http_error(413u16, "Request body exceeds 8 MB limit")) }
-    if meta.bad { return .Err(http_error(400u16, "Malformed or unsupported HTTP headers")) }
-    if build_http_request(hdr_block, meta.clone(), "") is .Some(pre_req) {
-        if check_http_guard(pre_req, cfg) is .Some(denied) { return .Err(denied) }
+priv fn validate_http_head(hdr_block: str, cfg: HttpServerConfig) -> Result<HeadScan, HttpResponse> {
+    let scan = scan_head_cl(hdr_block)
+    if scan.too_large { return .Err(http_error(413u16, "Request body exceeds 8 MB limit")) }
+    if scan.bad { return .Err(http_error(400u16, "Malformed or unsupported HTTP headers")) }
+    let bearer_ok = !cfg.api_token.is_empty() && has_valid_bearer(scan.auth, cfg.api_token)
+    if !bearer_ok && !api_host_allowed(scan.host, cfg.port, cfg.bind_host, cfg.extra_hosts) {
+        return .Err(http_error(403u16, "Forbidden: untrusted Host header"))
     }
-    .Ok(meta)
-}
-
-priv fn extract_http_body(buf: std.bytes.Bytes, hdr_end: u64, has_cl: bool, clen: u64) -> str {
-    if has_cl && clen == 0u64 { return "" }
-    if hdr_end >= buf.len() { return "" }
-    let rem = buf.len() - hdr_end
-    let take = if has_cl && rem > clen { clen } else { rem }
-    std.text.from_utf8_lossy(buf.view_of()[hdr_end..(hdr_end + take)])
+    if scan.clen == 0u64 {
+        if parse_http_request("${hdr_block}\r\n\r\n") is .Some(pre_req) {
+            if check_http_guard(pre_req, cfg) is .Some(denied) { return .Err(denied) }
+        }
+    }
+    .Ok(scan)
 }
 
 priv enum ReadStep { NeedMore, Eof, Ready, Err(HttpResponse) }
 
 priv fn step_http_headers(
-    buf: std.bytes.Bytes, cfg: HttpServerConfig, mut hdr_end: u64, mut hdr_block: str, mut meta: HeaderMeta, mut have_headers: bool,
+    buf: std.bytes.Bytes, cfg: HttpServerConfig, mut hdr_end: u64, mut hdr_block: str, mut scan: HeadScan, mut have_headers: bool,
 ) -> ReadStep {
     if !have_headers {
         if find_crlf_crlf(buf.view_of()) is .Some(pos) {
@@ -500,14 +397,14 @@ priv fn step_http_headers(
             hdr_end = pos + 4u64
             hdr_block = std.text.from_utf8_lossy(buf.view_of()[0u64..pos])
             match validate_http_head(hdr_block, cfg) {
-                .Ok(m) => { meta = m }
+                .Ok(m) => { scan = m }
                 .Err(e) => return .Err(e)
             }
         } else if buf.len() >= MAX_HTTP_HEADER_BYTES {
             return .Err(http_error(400u16, "HTTP headers too large"))
         }
     }
-    if have_headers && buf.len() >= hdr_end + meta.clen { return .Ready }
+    if have_headers && buf.len() >= hdr_end + scan.clen { return .Ready }
     .NeedMore
 }
 
@@ -517,7 +414,7 @@ priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Op
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let hdr_end: u64 = 0u64
     let hdr_block = ""
-    let meta = HeaderMeta {}
+    let scan = HeadScan {}
     let have_headers = false
     let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
     loop {
@@ -526,7 +423,7 @@ priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Op
         let n = recv_upto_deadline(fd, mut buf, if space > 32_768u64 { 32_768u64 } else { space }, deadline)
         if n < 0i64 { return .Err(http_error(408u16, "Request read timed out")) }
         if n == 0i64 { break }
-        match step_http_headers(buf, cfg, mut hdr_end, mut hdr_block, mut meta, mut have_headers) {
+        match step_http_headers(buf, cfg, mut hdr_end, mut hdr_block, mut scan, mut have_headers) {
             .Ready => break
             .Err(e) => return .Err(e)
             .NeedMore | .Eof => {}
@@ -534,10 +431,14 @@ priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Op
     }
     if buf.is_empty() { return .Ok(.None) }
     if !have_headers { return .Err(http_error(400u16, "Malformed HTTP request")) }
-    if meta.has_cl && buf.len() < hdr_end + meta.clen { return .Err(http_error(400u16, "Incomplete HTTP request body")) }
-    let body = extract_http_body(buf, hdr_end, meta.has_cl, meta.clen)
-    match move build_http_request(hdr_block, move meta, body) {
-        .Some(req) => .Ok(.Some(req))
+    if scan.has_cl && buf.len() < hdr_end + scan.clen { return .Err(http_error(400u16, "Incomplete HTTP request body")) }
+    let end_idx = if scan.has_cl && buf.len() > hdr_end + scan.clen { hdr_end + scan.clen } else { buf.len() }
+    let raw = std.text.from_utf8_lossy(buf.view_of()[0u64..end_idx])
+    match move parse_http_request(raw) {
+        .Some(req) => {
+            if check_http_guard(req, cfg) is .Some(denied) { return .Err(denied) }
+            .Ok(.Some(req))
+        }
         .None => .Err(http_error(400u16, "Malformed HTTP request"))
     }
 }
@@ -724,7 +625,7 @@ pub fn run_http_server(
     mut db: bsqlite.Database, host: str, port: u16,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let h_trim = host.trim()
-    let is_loopback = h_trim.is_empty() || h_trim == "127.0.0.1" || h_trim == "localhost"
+    let is_loopback = is_loopback_bind(h_trim)
     let api_tok = (std.sys.Env.var("FREEWILL_API_TOKEN") ?? "").trim()
     if !is_loopback && api_tok.is_empty() {
         return std.json.encode(ErrorPayload { ok: false, error: "refusing to bind non-loopback host '${h_trim}' without FREEWILL_API_TOKEN" })

@@ -108,7 +108,8 @@ priv fn normalize_span_fields(
     }
     let clean_parent = if parent_span_id.is_empty() { "" } else { sanitize_text(parent_span_id, 128u64) }
     let clean_status = if status == "ok" || status.trim().is_empty() { "ok" } else { ascii_lower(sanitize_text(status, 32u64)) }
-    let safe_dur = if std.f64.is_finite(duration_ms) && duration_ms >= 0.0 { round4(duration_ms) } else { 0.0 }
+    let finite_dur = clot.lib.otel_sanitize_f64(duration_ms)
+    let safe_dur = if finite_dur >= 0.0 { round4(finite_dur) } else { 0.0 }
     let clean_attrs = if attrs_json.is_empty() || attrs_json == "{}" { "{}" } else { sanitize_text(attrs_json, 2048u64) }
     (clean_svc, clean_name, clean_parent, clean_status, safe_dur, clean_attrs)
 }
@@ -230,7 +231,7 @@ pub fn ingest_error(
     if clean_svc.is_empty() || clean_type.is_empty() {
         fail OtelError { message: "error service and error_type are required" }
     }
-    let fp = "err_${sha256_short("${project_id}|${clean_svc}|${clean_type}|${clean_msg}", 16u64)}"
+    let fp = bloodkit.otel_sink.compute_error_fingerprint(project_id, clean_svc, clean_type, clean_msg)
     let q_params: Vec<bsqlite.OwnedVal> = [sql_text(fp.clone()), sql_text(project_id.clone())]
     let existing = db.query_params(
         "SELECT count, recent_15m, first_seen_ms, last_seen_ms FROM fw_otel_errors WHERE fingerprint = ?1 AND project_id = ?2",
@@ -313,7 +314,7 @@ priv fn otel_cur_f64(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
     try { c.field(key)?.as_f64()? } catch { std.json.Bad { .. } => fallback }
 }
 
-priv fn resolve_project_strict(raw_project_id: str, default_project_id: str) -> str fails { OtelError } {
+pub fn resolve_project_strict(raw_project_id: str, default_project_id: str) -> str fails { OtelError } {
     let raw_proj = raw_project_id.trim()
     let def_proj = default_project_id.trim()
     if !def_proj.is_empty() && !raw_proj.is_empty() && raw_proj != def_proj {
@@ -369,6 +370,9 @@ priv fn ingest_jsonl_line(
     default_project_id: str,
     now: i64,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
+    if (try std.json.Value.parse(line)) is .Err(_) {
+        fail OtelError { message: "invalid otel json line" }
+    }
     let c = std.json.Cursor.new(line)
     let proj = resolve_jsonl_project_cur(c, default_project_id)?
     let kind = ascii_lower(resolve_jsonl_str2_cur(c, "kind", "type", "").trim())
@@ -405,13 +409,17 @@ priv fn bind_and_exec_span(
     mut st: bsqlite.Statement, mut db: bsqlite.Database, id: str, project_id: str,
     trace_id: str, parent_span_id: str, service: str, name: str, status: str,
     duration_ms: f64, attrs_json: str, ts_ms: i64,
+    v_empty: bsqlite.OwnedVal, v_ok: bsqlite.OwnedVal, v_empty_obj: bsqlite.OwnedVal,
 ) needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
     let (clean_svc, clean_name, clean_parent, clean_status, safe_dur, clean_attrs) =
         normalize_span_fields(project_id, parent_span_id, service, name, status, duration_ms, attrs_json)?
     let clean_trace = if trace_id.trim().is_empty() { "trc_${id}" } else { sanitize_text(trace_id, 128u64) }
     st.bind(1u32, sql_text(id))?; st.bind(2u32, sql_text(project_id))?; st.bind(3u32, sql_text(clean_trace))?
-    st.bind(4u32, sql_text(clean_parent))?; st.bind(5u32, sql_text(clean_svc))?; st.bind(6u32, sql_text(clean_name))?
-    st.bind(7u32, sql_text(clean_status))?; st.bind(8u32, sql_real(safe_dur))?; st.bind(9u32, sql_text(clean_attrs))?
+    st.bind(4u32, if clean_parent.is_empty() { v_empty } else { sql_text(clean_parent) })?
+    st.bind(5u32, sql_text(clean_svc))?; st.bind(6u32, sql_text(clean_name))?
+    st.bind(7u32, if clean_status == "ok" { v_ok } else { sql_text(clean_status) })?
+    st.bind(8u32, sql_real(safe_dur))?
+    st.bind(9u32, if clean_attrs == "{}" { v_empty_obj } else { sql_text(clean_attrs) })?
     st.bind(10u32, sql_int(ts_ms))?
     let step_res = try st.step(mut db)
     let reset_res = try st.reset(mut db)
@@ -449,6 +457,9 @@ priv fn ingest_jsonl_fast_row(
     batch_seed: str,
     seq: u64,
     now: i64,
+    v_empty: bsqlite.OwnedVal,
+    v_ok: bsqlite.OwnedVal,
+    v_empty_obj: bsqlite.OwnedVal,
 ) -> str needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
     let proj = resolve_project_strict(row.project_id, default_project_id)?
     let kind = ascii_lower(pick_str2(row.kind, row.r#type, "").trim())
@@ -458,7 +469,7 @@ priv fn ingest_jsonl_fast_row(
         let name = pick_str2(row.name, row.operation, "")
         let attrs = pick_str2(row.attrs_json, row.attrs, "{}")
         let id = "spn_${batch_seed}_${seq + 10_000_000u64}"
-        bind_and_exec_span(mut st_span, mut db, id, proj, row.trace_id, row.parent_span_id, svc, name, row.status, row.duration_ms, attrs, ts_ms)?
+        bind_and_exec_span(mut st_span, mut db, id, proj, row.trace_id, row.parent_span_id, svc, name, row.status, row.duration_ms, attrs, ts_ms, v_empty, v_ok, v_empty_obj)?
         return "span"
     }
     if kind == "metric" {
@@ -478,22 +489,17 @@ priv fn ingest_jsonl_fast_row(
 priv fn ingest_jsonl_line_prepared(
     mut db: bsqlite.Database, mut st_span: bsqlite.Statement, mut st_metric: bsqlite.Statement,
     line: str, default_project_id: str, batch_seed: str, seq: u64, now: i64,
+    v_empty: bsqlite.OwnedVal, v_ok: bsqlite.OwnedVal, v_empty_obj: bsqlite.OwnedVal,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
     let decoded = try std.json.decode<OtelJsonlFast>(line)
     match decoded {
-        .Ok(fast_row) => ingest_jsonl_fast_row(mut db, mut st_span, mut st_metric, fast_row, default_project_id, batch_seed, seq, now)?
+        .Ok(fast_row) => ingest_jsonl_fast_row(mut db, mut st_span, mut st_metric, fast_row, default_project_id, batch_seed, seq, now, v_empty, v_ok, v_empty_obj)?
         .Err(_) => ingest_jsonl_line(mut db, line, default_project_id, now)?
     }
 }
 
 priv fn close_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
-    let cur = move st
-    loop {
-        match bsqlite.Statement.finish(move cur, mut db) {
-            .Closed | .Failed(_) => break
-            .WrongOwner(still_live) => { cur = move still_live }
-        }
-    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
 }
 
 priv fn ingest_otel_jsonl_body(
@@ -511,19 +517,33 @@ priv fn ingest_otel_jsonl_body(
             fail e
         }
     }
-    let batch_seed = make_id("b")
+    let cache = new_otel_batch_cache(make_id("b"))
     let seq: u64 = 0u64
     let spans: i64 = 0i64
     let metrics: i64 = 0i64
     let errors: i64 = 0i64
     let rejected: i64 = 0i64
+    let bs: [u8] = jsonl_body
+    let n = bs.len
     let loop_res: Result<(), bsqlite.Error> = try {
-        for raw_line in jsonl_body.split("\n") {
-            let line = raw_line.trim()
-            if line.is_empty() { continue }
+        let pos: u64 = 0u64
+        while pos < n {
+            let nl = std.bytes.find_byte(bs, pos, n, '\n')
+            let s = pos
+            let e = nl
+            while s < e && bs[s] <= 32u8 { s += 1u64 }
+            while e > s && bs[e - 1u64] <= 32u8 { e -= 1u64 }
+            pos = if nl < n { nl + 1u64 } else { n }
+            if s >= e { continue }
             seq += 1u64
             let kind: str = try {
-                ingest_jsonl_line_prepared(mut db, mut st_span, mut st_metric, line, default_project_id, batch_seed, seq, now)?
+                if scan_fast_span_line(bs, s, e) is .Some(fast_sp) {
+                    exec_fast_span_slices(mut db, mut st_span, mut cache, jsonl_body, fast_sp, default_project_id, seq, now)?
+                    "span"
+                } else {
+                    let line = jsonl_body[s..e]
+                    ingest_jsonl_line_prepared(mut db, mut st_span, mut st_metric, line, default_project_id, cache.batch_seed, seq, now, cache.v_empty, cache.v_ok, cache.v_empty_obj)?
+                }
             } catch {
                 OtelError { .. } => "rejected"
                 _ => ?

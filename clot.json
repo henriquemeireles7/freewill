@@ -23,6 +23,12 @@
   "rules": [],
   "steps": [
     {
+      "id": "layer-wall",
+      "cmd": "sh scripts/check-layer-wall.sh",
+      "inputs": ["src/", "package.blood", "package.lock", "scripts/check-layer-wall.sh"],
+      "timeout_s": 60
+    },
+    {
       "id": "blood-check",
       "cmd": "blood check",
       "inputs": ["src/", "package.blood", "package.lock"],
@@ -34,7 +40,7 @@
       "after": ["blood-check"],
       "inputs": ["src/", "package.blood", "package.lock"],
       "timeout_s": 600,
-      "min_tests": 2
+      "min_tests": 60
     },
     {
       "id": "bandage",
@@ -58,8 +64,8 @@
   "queue_policies": [
     {
       "branch": "main",
-      "required": ["blood-check", "blood-test", "bandage", "clot-check", "build"],
-      "min_tests": 2
+      "required": ["layer-wall", "blood-check", "blood-test", "bandage", "clot-check", "build"],
+      "min_tests": 60
     }
   ],
   "land_remote": "origin",

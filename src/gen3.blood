@@ -182,18 +182,23 @@ priv fn append_ledger(
     id
 }
 
-priv fn count_recent_heal_failures(
+priv fn is_heal_circuit_open(
     mut db: bsqlite.Database,
     project_id: str,
     fingerprint: str,
-    since_ms: i64,
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let since_ms = now - HEAL_CIRCUIT_WINDOW_MS
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(fingerprint.clone()), sql_int(since_ms)]
     let rs = db.query_params(
-        "SELECT COUNT(*) FROM fw_gen3_ledger WHERE project_id = ?1 AND fingerprint = ?2 AND kind = 'l0_heal' AND succeeded = 0 AND ts_ms >= ?3",
+        "SELECT ts_ms FROM fw_gen3_ledger WHERE project_id = ?1 AND fingerprint = ?2 AND kind = 'l0_heal' AND succeeded = 0 AND ts_ms >= ?3 ORDER BY ts_ms ASC",
         p.view_of(),
     )?
-    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+    let cb = bloodkit.resilience.CircuitBreaker.new(HEAL_MAX_FAILURES_24H.to_u32(), HEAL_CIRCUIT_WINDOW_MS, 1u32)
+    for row in rs.rows {
+        cb.record_failure(row_i64(row, 0u64))
+    }
+    !cb.allow_request(now)
 }
 
 priv fn has_recent_wake_cooldown(
@@ -350,7 +355,7 @@ pub fn route_gen3_finding(
         }
     }
 
-    if !clean_heal.is_empty() && count_recent_heal_failures(mut db, project_id, fp, now - HEAL_CIRCUIT_WINDOW_MS)? < HEAL_MAX_FAILURES_24H {
+    if !clean_heal.is_empty() && !is_heal_circuit_open(mut db, project_id, fp, now)? {
         insert_finding_row(mut db, finding_id, project_id, clean_sys, fp, clean_title, severity, blocks_sales, "", clean_heal, "healed_at_zero", "l0_heal", "{}", now)?
         let _ = append_ledger(mut db, project_id, clean_sys, fp, "l0_heal", true, clean_heal, now)?
         return Gen3RouteDecision {

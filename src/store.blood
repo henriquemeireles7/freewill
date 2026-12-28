@@ -1,22 +1,13 @@
 namespace freewill
 
 // ---------------------------------------------------------------------------
-// Pure-Blood bsqlite Store (WAL mode, 5s busy timeout, strict project_id)
+// Pure-Blood bsqlite Store backed by bloodkit.sqlite (WAL, 5s busy timeout)
 // ---------------------------------------------------------------------------
 
-pub const STORE_BUSY_TRIES: i64 = 40i64
+pub const STORE_BUSY_TRIES: i64 = bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES
 
 pub fn store_busy_backoff(attempt: i64) needs { std.sys.Clock } {
-    let ms = if attempt < 6i64 { 1i64 << attempt } else { 50i64 }
-    std.time.sleep(std.time.millis(ms))
-}
-
-priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let cur = db.query("PRAGMA journal_mode")?
-    if cur.rows.is_empty() || ascii_lower(row_str(cur.rows[0u64], 0u64)) != "wal" {
-        let _ = db.exec("PRAGMA journal_mode=WAL")?
-    }
-    let _ = db.exec("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000")?
+    std.time.sleep(std.time.millis(bloodkit.sqlite.busy_backoff_ms(attempt)))
 }
 
 priv fn ensure_tasks_decision_id_column(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -436,39 +427,19 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     ensure_tasks_decision_id_column(mut db)?
 }
 
-priv fn open_rw_keyed(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
-    let key_res = try std.crypto.SipKey.random()
-    match key_res {
-        .Ok(k) => bsqlite.Database.open_rw_with_key(db_path, k)?
-        .Err(_) => bsqlite.Database.open_rw(db_path)?
-    }
-}
-
 pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
-    if db_path == ":memory:" {
-        let db = bsqlite.Database.open_memory_rw()?
-        let res = try init_schema(mut db)
-        if res is .Err(e) {
-            bsqlite.Database.close(move db)
+    let db = if db_path == ":memory:" {
+        bloodkit.sqlite.open_memory_db()?
+    } else {
+        let opened = bloodkit.sqlite.open_wal_db(db_path)?
+        let cache_res = try opened.exec("PRAGMA cache_size=-8000")
+        if cache_res is .Err(e) {
+            bsqlite.Database.close(move opened)
             fail e
         }
-        return db
+        move opened
     }
-    let _dir_ok: bool = try {
-        let dir = std.path.parent(db_path)?
-        if !dir.is_empty() && dir != "." {
-            std.sys.Fs.make_dir_all(dir)?
-        }
-        true
-    } catch {
-        std.NotFound { .. } | std.sys.IoError { .. } => false
-    }
-    let db = open_rw_keyed(db_path)?
-    db.set_busy_timeout(std.time.millis(5000i64))
-    let res = try enable_wal(mut db)
-    if res is .Ok(_) {
-        res = try init_schema(mut db)
-    }
+    let res = try init_schema(mut db)
     if res is .Err(e) {
         bsqlite.Database.close(move db)
         fail e
@@ -477,16 +448,33 @@ pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.
 }
 
 pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let stats = bloodkit.sqlite.BusyStats {}
+    let db = bloodkit.sqlite.open_wal_db_retry(db_path, STORE_BUSY_TRIES, mut stats)?
+    if db_path != ":memory:" {
+        let cache_res = try db.exec("PRAGMA cache_size=-8000")
+        if cache_res is .Err(e) {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
     let attempt: i64 = 0i64
     while attempt < STORE_BUSY_TRIES {
-        match move try open_store(db_path) {
-            .Ok(db) => { return move db }
+        match try init_schema(mut db) {
+            .Ok(_) => return move db
             .Err(.Busy) => store_busy_backoff(attempt)
-            .Err(e) => { fail e }
+            .Err(e) => {
+                bsqlite.Database.close(move db)
+                fail e
+            }
         }
         attempt += 1i64
     }
-    open_store(db_path)?
+    let final_res = try init_schema(mut db)
+    if final_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
 }
 
 pub fn build_pulse(mut db: bsqlite.Database, ts_ms: i64) -> PulseSummary needs { std.sys.Fs } fails { bsqlite.Error } {
