@@ -26,9 +26,14 @@ priv fn ensure_tasks_decision_id_column(mut db: bsqlite.Database) needs { std.sy
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('fw_workflows','fw_tasks','fw_otel_spans','fw_experiments','fw_gen3_findings','fw_health_probes','fw_rollbacks','fw_decisions','fw_decision_options','fw_decision_votes','fw_taste_rules','fw_decision_settings','fw_commit_receipts')) OR (type = 'index' AND name IN ('idx_fw_spans_rollup','idx_fw_tasks_proj_prio'))")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 15i64 {
+    let uv = db.query("PRAGMA user_version")?
+    if !uv.rows.is_empty() && row_i64(uv.rows[0u64], 0u64) >= 2i64 {
+        return
+    }
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('fw_workflows','fw_tasks','fw_otel_spans','fw_experiments','fw_gen3_findings','fw_health_probes','fw_rollbacks','fw_decisions','fw_decision_options','fw_decision_votes','fw_taste_rules','fw_decision_settings','fw_commit_receipts')) OR (type = 'index' AND name IN ('idx_fw_spans_rollup','idx_fw_tasks_proj_prio','idx_fw_ledger_proj_fp','idx_fw_approvals_tok','idx_fw_dec_status_decided'))")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 18i64 {
         ensure_tasks_decision_id_column(mut db)?
+        let _ = db.exec("PRAGMA user_version = 2")?
         return
     }
     let ddl = """
@@ -252,6 +257,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             ts_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_fw_ledger_fp ON fw_gen3_ledger(fingerprint, kind, ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_ledger_proj_fp ON fw_gen3_ledger(project_id, fingerprint, kind, ts_ms DESC);
 
         CREATE TABLE IF NOT EXISTS fw_gen3_meta_reviews (
             id TEXT PRIMARY KEY,
@@ -281,6 +287,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             decided_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_fw_approvals_status ON fw_approvals(status, project_id, created_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_approvals_tok ON fw_approvals(approval_token);
 
         CREATE TABLE IF NOT EXISTS fw_health_probes (
             id TEXT PRIMARY KEY,
@@ -421,10 +428,12 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
         CREATE INDEX IF NOT EXISTS idx_fw_receipts_task ON fw_commit_receipts(task_id);
         CREATE INDEX IF NOT EXISTS idx_fw_spans_proj_ts ON fw_otel_spans(project_id, ts_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_fw_exp_proj_ts ON fw_experiments(project_id, created_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_status_decided ON fw_decisions(status, decided_at DESC, app_id, bucket, shadow_agreed);
         COMMIT;
     """
     let _ = db.exec(ddl)?
     ensure_tasks_decision_id_column(mut db)?
+    let _ = db.exec("PRAGMA user_version = 2")?
 }
 
 pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {

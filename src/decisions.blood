@@ -571,8 +571,13 @@ priv fn resolve_linked_approval(
     }
     let apr_dec = if is_approve { "approved" } else { "rejected" }
     if dec.approval_id.trim().is_empty() {
-        if is_approve && (!is_strong_approval_token(approval_token) || !verify_approval_secret_env(approval_token)) {
-            fail dec_err("four_stops_approval_failed", "approving a Four-Stops APPROVAL decision requires a strong approval_token (min 8 chars, >= 4 distinct chars)", "Provide a valid approval_token or choose Reject")
+        if is_approve {
+            let _digest = try {
+                consume_standalone_approval_token(mut db, dec.project_id, dec.id, "standalone_approval", dec.title, approval_token, decided_by, now)?
+            } catch {
+                Gen3Error { message } => fail dec_err("four_stops_approval_failed", message, "Provide a fresh strong approval_token (min 8 non-trivial chars) or choose Reject")
+                e => fail dec_err("db_error", bsqlite.error_text(e), "Retry approval resolution")
+            }
         }
         return apr_dec
     }
@@ -649,7 +654,7 @@ priv fn decide_decision_inner(
     if dec.status != "open" {
         fail dec_err("already_decided", "decision ${dec.id} is already ${dec.status}", "Only open decisions can be decided")
     }
-    if auto_decide && is_money_locked_decision(dec.format, dec.bucket, dec.approval_id) {
+    if auto_decide && (is_money_locked_decision(dec.format, dec.bucket, dec.approval_id) || contains_four_stops_signal(dec.title) || contains_four_stops_signal(dec.context)) {
         fail dec_err("four_stops_human_required", "Four-Stops / APPROVALS decisions can never be auto-decided", "Have a human founder explicitly decide with a valid approval_token")
     }
     let chosen_idx = find_chosen_option(options.view_of(), chosen_option_id)

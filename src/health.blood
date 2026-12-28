@@ -134,8 +134,22 @@ priv fn has_shell_metachar(s: str) -> bool {
     s.contains("..")
 }
 
+priv fn is_safe_service_ident(tok: str) -> bool {
+    if tok.is_empty() || tok.len() > 128u64 { return false }
+    let first = tok.byte(0u64)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    for i in 1u64..tok.len() {
+        let b = tok.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-' || b == '@' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
 /// Strict allowlist for local health probes and non-money auto-rollback commands.
-/// Prevents arbitrary OS command execution (sh, bash, python, curl, rm, etc.).
+/// Prevents arbitrary OS command execution and option/flag injection (e.g. systemctl -H/--host/--root).
 pub fn is_safe_process_command(cmdline: str) -> bool {
     let trimmed = cmdline.trim()
     if trimmed.is_empty() || trimmed.len() > 256u64 || has_shell_metachar(trimmed) {
@@ -145,17 +159,26 @@ pub fn is_safe_process_command(cmdline: str) -> bool {
     if tokens.is_empty() || tokens.len() > 8u64 { return false }
     let bin = tokens[0u64].clone()
     if bin.contains("/") { return false }
-    if bin == "echo" || bin == "true" || bin == "false" || bin == "pgrep" {
+    if bin == "echo" || bin == "true" || bin == "false" {
         return true
     }
+    if bin == "pgrep" {
+        return tokens.len() == 2u64 && is_safe_service_ident(tokens[1u64])
+    }
     if bin == "freewill" {
-        return tokens.len() >= 2u64 && (tokens[1u64] == "doctor" || tokens[1u64] == "pulse" || tokens[1u64] == "version")
+        let sub_ok = tokens.len() >= 2u64 && (tokens[1u64] == "doctor" || tokens[1u64] == "pulse" || tokens[1u64] == "version")
+        return sub_ok && (tokens.len() == 2u64 || (tokens.len() == 3u64 && tokens[2u64] == "--json"))
     }
     if bin == "systemctl" {
-        return tokens.len() >= 2u64 && (tokens[1u64] == "is-active" || tokens[1u64] == "status" || tokens[1u64] == "restart")
+        return tokens.len() == 3u64
+            && (tokens[1u64] == "is-active" || tokens[1u64] == "status" || tokens[1u64] == "restart")
+            && is_safe_service_ident(tokens[2u64])
     }
     if bin == "launchctl" {
-        return tokens.len() >= 2u64 && (tokens[1u64] == "list" || tokens[1u64] == "kickstart")
+        if tokens.len() == 2u64 && tokens[1u64] == "list" { return true }
+        return tokens.len() == 3u64
+            && (tokens[1u64] == "list" || tokens[1u64] == "kickstart")
+            && is_safe_service_ident(tokens[2u64])
     }
     false
 }

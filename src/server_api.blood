@@ -117,17 +117,51 @@ priv fn to_http_axiom(a: AxiomRecord) -> HttpAxiomItem {
     }
 }
 
-priv fn to_http_experiment(mut db: bsqlite.Database, e: ExperimentRecord) -> HttpExperimentItem needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(e.id.clone())]
+priv struct ExpArmSplit {
+    pub experiment_id: str
+    pub control_assigned: i64 = 0i64
+    pub treatment_assigned: i64 = 0i64
+}
+
+priv fn load_project_arm_splits(mut db: bsqlite.Database, project_id: str) -> Vec<ExpArmSplit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone())]
     let rs = db.query_params(
-        "SELECT arm, COALESCE(SUM(assigned), 0) FROM fw_exp_observations WHERE experiment_id = ?1 GROUP BY arm",
+        "SELECT experiment_id, arm, COALESCE(SUM(assigned), 0) FROM fw_exp_observations WHERE project_id = ?1 GROUP BY experiment_id, arm",
         p.view_of(),
     )?
+    let splits: Vec<ExpArmSplit> = []
+    for row in rs.rows {
+        let eid = row_str(row, 0u64)
+        let arm = ascii_lower(row_str(row, 1u64).trim())
+        let cnt = row_i64(row, 2u64)
+        let found = false
+        for i in 0u64..splits.len() {
+            if splits[i].experiment_id == eid {
+                if arm == "control" { splits[i].control_assigned = cnt } else if arm == "treatment" { splits[i].treatment_assigned = cnt }
+                found = true
+                break
+            }
+        }
+        if !found {
+            splits.push(ExpArmSplit {
+                experiment_id: eid,
+                control_assigned: if arm == "control" { cnt } else { 0i64 },
+                treatment_assigned: if arm == "treatment" { cnt } else { 0i64 },
+            })
+        }
+    }
+    splits
+}
+
+priv fn to_http_experiment_with_splits(e: ExperimentRecord, splits: [ExpArmSplit]) -> HttpExperimentItem {
     let c_asg: i64 = 0i64
     let t_asg: i64 = 0i64
-    for row in rs.rows {
-        let arm = ascii_lower(row_str(row, 0u64).trim())
-        if arm == "control" { c_asg = row_i64(row, 1u64) } else if arm == "treatment" { t_asg = row_i64(row, 1u64) }
+    for sp in splits {
+        if sp.experiment_id == e.id {
+            c_asg = sp.control_assigned
+            t_asg = sp.treatment_assigned
+            break
+        }
     }
     let srm = evaluate_srm(c_asg, t_asg, e.control_weight, e.treatment_weight)
     let bad = srm.status == "mismatch" || e.status == "halted_srm"
@@ -318,28 +352,12 @@ pub fn handle_bucket_request(body: str) -> HttpResponse {
     }))
 }
 
-priv fn api_scoped_project(req: HttpRequest) -> str {
-    let hdr = req.project_header.trim()
-    if !hdr.is_empty() { return hdr }
-    json_get_str(req.body, "project_id", "").trim()
-}
-
-priv fn api_check_tenant(expected: str, actual: Option<str>) -> Option<HttpResponse> {
-    if expected.is_empty() { return .None }
-    if actual is .Some(owner_proj) {
-        if owner_proj != expected {
-            return .Some(http_error(403u16, "Forbidden: cross-project access denied"))
-        }
-    }
-    .None
-}
-
 priv fn handle_eval_experiment(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
     let exp_id = json_get_str(req.body, "id", json_get_str(req.body, "experiment_id", ""))
-    let want_proj = api_scoped_project(req)
+    let want_proj = req_scoped_project(req)
     if !want_proj.is_empty() {
         let actual = try { experiment_project_id(mut db, exp_id)? } catch { _ => .None }
-        if api_check_tenant(want_proj, actual) is .Some(denied) { return denied }
+        if check_tenant_match(want_proj, actual) is .Some(denied) { return denied }
     }
     let days = json_get_i64(req.body, "elapsed_days", 7i64)
     let breached = json_get_bool(req.body, "guardrail_breached", false)
@@ -362,7 +380,10 @@ priv fn route_experiments(
         let res = try {
             let projs = resolve_target_projects(mut db, "fw_experiments", query_param(req.query, "project_id"))?
             let exps: Vec<HttpExperimentItem> = []
-            for pid in projs { for e in list_experiments(mut db, pid)? { exps.push(to_http_experiment(mut db, e)?) } }
+            for pid in projs {
+                let splits = load_project_arm_splits(mut db, pid.clone())?
+                for e in list_experiments(mut db, pid)? { exps.push(to_http_experiment_with_splits(e, splits.view_of())) }
+            }
             http_json(200u16, "OK", std.json.encode(ExperimentsListPayload { ok: true, experiments: exps }))
         } catch { ExperimentError { message } => http_error(400u16, message), e => http_error(500u16, "${e}") }
         return .Some(res)
@@ -401,10 +422,10 @@ priv fn handle_axiom_evidence(
     mut db: bsqlite.Database, req: HttpRequest, now: i64,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let ax_id = json_get_str(req.body, "axiom_id", json_get_str(req.body, "id", ""))
-    let want_proj = api_scoped_project(req)
+    let want_proj = req_scoped_project(req)
     if !want_proj.is_empty() {
         let actual = try { axiom_project_id(mut db, ax_id)? } catch { _ => .None }
-        if api_check_tenant(want_proj, actual) is .Some(denied) { return denied }
+        if check_tenant_match(want_proj, actual) is .Some(denied) { return denied }
     }
     let raw_ev_id = json_get_str(req.body, "evidence_id", "").trim()
     let ev_id = if raw_ev_id.is_empty() { make_id("ev") } else { raw_ev_id }
@@ -508,10 +529,10 @@ priv fn route_approvals(
     }
     if req.method == "POST" && req.path == "/api/approvals/decide" {
         let id = json_get_str(req.body, "id", json_get_str(req.body, "approval_id", ""))
-        let want_proj = api_scoped_project(req)
+        let want_proj = req_scoped_project(req)
         if !want_proj.is_empty() {
             let actual = try { approval_project_id(mut db, id)? } catch { _ => .None }
-            if api_check_tenant(want_proj, actual) is .Some(denied) { return .Some(denied) }
+            if check_tenant_match(want_proj, actual) is .Some(denied) { return .Some(denied) }
         }
         let decision = json_get_str(req.body, "decision", "")
         let token = json_get_str(req.body, "approval_token", "")

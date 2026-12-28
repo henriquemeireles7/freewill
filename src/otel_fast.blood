@@ -321,3 +321,32 @@ pub fn exec_fast_span_slices(
     if step_res is .Err(e) { fail e }
     if reset_res is .Err(e) { fail e }
 }
+
+pub const SQL_UPSERT_ERROR: str = "INSERT INTO fw_otel_errors (fingerprint, project_id, service, error_type, message, count, recent_15m, spike_alert, first_seen_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, 1, 1, 0, ?6, ?6) ON CONFLICT(fingerprint) DO UPDATE SET count = fw_otel_errors.count + 1, recent_15m = CASE WHEN excluded.last_seen_ms - fw_otel_errors.last_seen_ms > 900000 THEN 1 ELSE fw_otel_errors.recent_15m + 1 END, spike_alert = CASE WHEN (CASE WHEN excluded.last_seen_ms - fw_otel_errors.last_seen_ms > 900000 THEN 1 ELSE fw_otel_errors.recent_15m + 1 END) >= 5 THEN 1 ELSE 0 END, last_seen_ms = CASE WHEN excluded.last_seen_ms > fw_otel_errors.last_seen_ms THEN excluded.last_seen_ms ELSE fw_otel_errors.last_seen_ms END"
+
+pub fn normalize_error_fields(
+    project_id: str, service: str, error_type: str, message: str,
+) -> (str, str, str, str) fails { OtelError } {
+    if !is_valid_project_id(project_id) { fail OtelError { message: "invalid project_id" } }
+    let clean_svc = sanitize_text(service, 128u64)
+    let clean_type = sanitize_text(error_type, 128u64)
+    let clean_msg = sanitize_text(message, 512u64)
+    if clean_svc.is_empty() || clean_type.is_empty() {
+        fail OtelError { message: "error service and error_type are required" }
+    }
+    let fp = bloodkit.otel_sink.compute_error_fingerprint(project_id, clean_svc, clean_type, clean_msg)
+    (fp, clean_svc, clean_type, clean_msg)
+}
+
+pub fn bind_and_exec_error(
+    mut st: bsqlite.Statement, mut db: bsqlite.Database, project_id: str,
+    service: str, error_type: str, message: str, ts_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
+    let (fp, clean_svc, clean_type, clean_msg) = normalize_error_fields(project_id, service, error_type, message)?
+    st.bind(1u32, sql_text(fp))?; st.bind(2u32, sql_text(project_id))?; st.bind(3u32, sql_text(clean_svc))?
+    st.bind(4u32, sql_text(clean_type))?; st.bind(5u32, sql_text(clean_msg))?; st.bind(6u32, sql_int(ts_ms))?
+    let step_res = try st.step(mut db)
+    let reset_res = try st.reset(mut db)
+    if step_res is .Err(e) { fail e }
+    if reset_res is .Err(e) { fail e }
+}

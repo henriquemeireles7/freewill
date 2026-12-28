@@ -313,6 +313,7 @@ pub fn route_gen3_finding(
         || is_money_gated_system(clean_sys)
         || contains_four_stops_signal(heal_action)
         || contains_four_stops_signal(title)
+        || contains_four_stops_signal(raw_detail)
 
     if money_gated {
         let action_kind = if clean_action.is_empty() { "money_gated_system" } else { clean_action.clone() }
@@ -482,6 +483,26 @@ pub fn record_meta_review(
     }
 }
 
+priv fn verify_and_hash_fresh_approval_token(
+    mut db: bsqlite.Database,
+    approval_token: str,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error, Gen3Error } {
+    let tok_trim = approval_token.trim()
+    if tok_trim.len() < MIN_APPROVAL_TOKEN_LEN || !is_strong_approval_token(tok_trim) {
+        fail Gen3Error { message: "approved decision requires strong approval_token (min 8 non-trivial chars)" }
+    }
+    if !verify_approval_secret_env(tok_trim) {
+        fail Gen3Error { message: "approval_token verification failed" }
+    }
+    let tok_digest = "sha256:${sha256_short(tok_trim, 32u64)}"
+    let rep_p: Vec<bsqlite.OwnedVal> = [sql_text(tok_digest.clone())]
+    let rep = db.query_params("SELECT COUNT(*) FROM fw_approvals WHERE approval_token = ?1", rep_p.view_of())?
+    if !rep.rows.is_empty() && row_i64(rep.rows[0u64], 0u64) > 0i64 {
+        fail Gen3Error { message: "approval_token replay rejected" }
+    }
+    tok_digest
+}
+
 pub fn decide_approval(
     mut db: bsqlite.Database,
     approval_id: str,
@@ -498,21 +519,10 @@ pub fn decide_approval(
     if clean_who.is_empty() {
         fail Gen3Error { message: "decided_by is required" }
     }
-    let tok_trim = approval_token.trim()
-    let tok_digest = ""
-    if dec == "approved" {
-        if tok_trim.len() < MIN_APPROVAL_TOKEN_LEN || !is_strong_approval_token(tok_trim) {
-            fail Gen3Error { message: "approved decision requires strong approval_token (min 8 non-trivial chars)" }
-        }
-        if !verify_approval_secret_env(tok_trim) {
-            fail Gen3Error { message: "approval_token verification failed" }
-        }
-        tok_digest = "sha256:${sha256_short(tok_trim, 32u64)}"
-        let rep_p: Vec<bsqlite.OwnedVal> = [sql_text(tok_digest.clone())]
-        let rep = db.query_params("SELECT COUNT(*) FROM fw_approvals WHERE approval_token = ?1", rep_p.view_of())?
-        if !rep.rows.is_empty() && row_i64(rep.rows[0u64], 0u64) > 0i64 {
-            fail Gen3Error { message: "approval_token replay rejected" }
-        }
+    let tok_digest = if dec == "approved" {
+        verify_and_hash_fresh_approval_token(mut db, approval_token)?
+    } else {
+        ""
     }
     let q_p: Vec<bsqlite.OwnedVal> = [sql_text(approval_id.clone())]
     let rs = db.query_params(
@@ -557,6 +567,34 @@ pub fn decide_approval(
         created_ms: created_ms,
         decided_ms: now,
     }
+}
+
+/// Validates, checks single-use replay against fw_approvals, and records a hashed
+/// standalone approval token for money-gated workflows or standalone APPROVAL decisions.
+pub fn consume_standalone_approval_token(
+    mut db: bsqlite.Database,
+    project_id: str,
+    ref_id: str,
+    action_kind: str,
+    title: str,
+    approval_token: str,
+    decided_by: str,
+    now: i64,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Gen3Error } {
+    let tok_digest = verify_and_hash_fresh_approval_token(mut db, approval_token)?
+    let clean_who = sanitize_text(if decided_by.trim().is_empty() { "founder" } else { decided_by.clone() }, 128u64)
+    let id = make_id("apr")
+    let ins: Vec<bsqlite.OwnedVal> = [
+        sql_text(id), sql_text(project_id.clone()), sql_text(sanitize_text(ref_id, 128u64)),
+        sql_text(sanitize_text(action_kind, 64u64)), sql_text(sanitize_text(title, 200u64)),
+        sql_text("consumed standalone approval token"), sql_text("approved"),
+        sql_text(tok_digest.clone()), sql_text(clean_who), sql_int(now), sql_int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_approvals (id, project_id, finding_id, action_kind, title, detail, status, approval_token, decided_by, created_ms, decided_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        ins.view_of(),
+    )?
+    tok_digest
 }
 
 pub fn approval_project_id(mut db: bsqlite.Database, approval_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {

@@ -4,32 +4,6 @@ namespace freewill
 // Dispatch Hook for Subsystems 3 (OTel), 4 (Experiments/Axioms), 5 (Gen 3)
 // ---------------------------------------------------------------------------
 
-priv fn oeg_arg_str(args: [str], idx: u64, fallback: str) -> str {
-    if idx < args.len() { args[idx].clone() } else { fallback.clone() }
-}
-
-priv fn oeg_arg_i64(args: [str], idx: u64, fallback: i64) -> i64 {
-    if idx >= args.len() { return fallback }
-    try { std.num.parse_i64(args[idx])? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
-}
-
-priv fn oeg_arg_f64(args: [str], idx: u64, fallback: f64) -> f64 {
-    if idx >= args.len() { return fallback }
-    try { std.num.parse_f64(args[idx])? } catch { std.Malformed { .. } => fallback }
-}
-
-priv fn oeg_arg_bool(args: [str], idx: u64, fallback: bool) -> bool {
-    if idx >= args.len() { return fallback }
-    let v = ascii_lower(args[idx].trim())
-    if v == "true" || v == "1" || v == "yes" { return true }
-    if v == "false" || v == "0" || v == "no" { return false }
-    fallback
-}
-
-priv fn oeg_err_json(msg: str) -> str {
-    std.json.encode(ErrorPayload { ok: false, error: msg.clone() })
-}
-
 priv fn dispatch_otel(
     mut db: bsqlite.Database,
     cmd: str,
@@ -38,77 +12,77 @@ priv fn dispatch_otel(
     let ts = now_ms()
     if cmd == "otel-span" {
         let out = try {
-            let s: OtelSpan = ingest_span(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, ""), oeg_arg_str(args, 2u64, ""), oeg_arg_str(args, 3u64, "api"), oeg_arg_str(args, 4u64, "op"), oeg_arg_str(args, 5u64, "ok"), oeg_arg_f64(args, 6u64, 1.0), oeg_arg_str(args, 7u64, "{}"), ts)?
+            let s: OtelSpan = ingest_span(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, ""), cli_arg_str(args, 2u64, ""), cli_arg_str(args, 3u64, "api"), cli_arg_str(args, 4u64, "op"), cli_arg_str(args, 5u64, "ok"), cli_arg_f64(args, 6u64, 1.0), cli_arg_str(args, 7u64, "{}"), ts)?
             std.json.encode(s)
         } catch {
-            OtelError { message } => oeg_err_json(message)
-            _ => oeg_err_json("otel database error")
+            OtelError { message } => cli_err_json(message)
+            _ => cli_err_json("otel database error")
         }
         return .Some(out)
     }
     if cmd == "otel-metric" {
         let out = try {
-            let m: OtelMetric = ingest_metric(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, "api"), oeg_arg_str(args, 2u64, "latency"), oeg_arg_f64(args, 3u64, 0.0), oeg_arg_str(args, 4u64, "ms"), oeg_arg_str(args, 5u64, "{}"), ts)?
+            let m: OtelMetric = ingest_metric(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, "api"), cli_arg_str(args, 2u64, "latency"), cli_arg_f64(args, 3u64, 0.0), cli_arg_str(args, 4u64, "ms"), cli_arg_str(args, 5u64, "{}"), ts)?
             std.json.encode(m)
         } catch {
-            OtelError { message } => oeg_err_json(message)
-            _ => oeg_err_json("otel database error")
+            OtelError { message } => cli_err_json(message)
+            _ => cli_err_json("otel database error")
         }
         return .Some(out)
     }
     if cmd == "otel-error" {
         let out = try {
-            let g: OtelErrorGroup = ingest_error(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, "api"), oeg_arg_str(args, 2u64, "Error"), oeg_arg_str(args, 3u64, "failure"), ts)?
+            let g: OtelErrorGroup = ingest_error(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, "api"), cli_arg_str(args, 2u64, "Error"), cli_arg_str(args, 3u64, "failure"), ts)?
             std.json.encode(g)
         } catch {
-            OtelError { message } => oeg_err_json(message)
-            _ => oeg_err_json("otel database error")
+            OtelError { message } => cli_err_json(message)
+            _ => cli_err_json("otel database error")
         }
         return .Some(out)
     }
     if cmd == "otel-jsonl" {
         let out = try {
-            let r: OtelIngestResult = ingest_otel_jsonl(mut db, oeg_arg_str(args, 0u64, ""), oeg_arg_str(args, 1u64, "freewill"), ts)?
+            let r: OtelIngestResult = ingest_otel_jsonl(mut db, cli_arg_str(args, 0u64, ""), cli_arg_str(args, 1u64, "freewill"), ts)?
             std.json.encode(r)
         } catch {
-            e => oeg_err_json("${e}")
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "otel-rollups" {
         let out = try {
-            let rows: Vec<LatencyRollup> = query_latency_rollups(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, ""))?
+            let rows: Vec<LatencyRollup> = query_latency_rollups(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, ""))?
             std.json.encode(rows)
         } catch {
-            OtelError { message } => oeg_err_json(message)
-            _ => oeg_err_json("otel database error")
+            OtelError { message } => cli_err_json(message)
+            _ => cli_err_json("otel database error")
         }
         return .Some(out)
     }
     if cmd == "otel-errors" {
         let out = try {
-            std.json.encode(list_error_groups(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_bool(args, 1u64, false))?)
+            std.json.encode(list_error_groups(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_bool(args, 1u64, false))?)
         } catch {
-            OtelError { message } => oeg_err_json(message)
-            _ => oeg_err_json("otel database error")
+            OtelError { message } => cli_err_json(message)
+            _ => cli_err_json("otel database error")
         }
         return .Some(out)
     }
     if cmd == "otel-spans" {
         let out = try {
-            std.json.encode(list_recent_spans(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_i64(args, 1u64, 50i64))?)
+            std.json.encode(list_recent_spans(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_i64(args, 1u64, 50i64))?)
         } catch {
-            OtelError { message } => oeg_err_json(message)
-            _ => oeg_err_json("otel database error")
+            OtelError { message } => cli_err_json(message)
+            _ => cli_err_json("otel database error")
         }
         return .Some(out)
     }
     if cmd == "otel-metrics" {
         let out = try {
-            std.json.encode(list_recent_metrics(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, ""), oeg_arg_i64(args, 2u64, 50i64))?)
+            std.json.encode(list_recent_metrics(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, ""), cli_arg_i64(args, 2u64, 50i64))?)
         } catch {
-            OtelError { message } => oeg_err_json(message)
-            _ => oeg_err_json("otel database error")
+            OtelError { message } => cli_err_json(message)
+            _ => cli_err_json("otel database error")
         }
         return .Some(out)
     }
@@ -123,62 +97,62 @@ priv fn dispatch_experiments_core(
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if cmd == "exp-bucket" {
         let out = try {
-            let b: BucketResult = bucket_unit(oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, "exp1"), oeg_arg_str(args, 2u64, "home"), oeg_arg_str(args, 3u64, "u1"), oeg_arg_i64(args, 4u64, 50i64), oeg_arg_i64(args, 5u64, 50i64), oeg_arg_str(args, 6u64, "v1"))?
+            let b: BucketResult = bucket_unit(cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, "exp1"), cli_arg_str(args, 2u64, "home"), cli_arg_str(args, 3u64, "u1"), cli_arg_i64(args, 4u64, 50i64), cli_arg_i64(args, 5u64, 50i64), cli_arg_str(args, 6u64, "v1"))?
             std.json.encode(b)
         } catch {
-            ExperimentError { message } => oeg_err_json(message)
+            ExperimentError { message } => cli_err_json(message)
         }
         return .Some(out)
     }
     if cmd == "exp-flag" {
         let out = try {
-            let f: FeatureFlagEval = eval_feature_flag(oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, "flag1"), oeg_arg_str(args, 2u64, "u1"), oeg_arg_bool(args, 3u64, true), oeg_arg_i64(args, 4u64, 5000i64), oeg_arg_str(args, 5u64, "v1"))?
+            let f: FeatureFlagEval = eval_feature_flag(cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, "flag1"), cli_arg_str(args, 2u64, "u1"), cli_arg_bool(args, 3u64, true), cli_arg_i64(args, 4u64, 5000i64), cli_arg_str(args, 5u64, "v1"))?
             std.json.encode(f)
         } catch {
-            ExperimentError { message } => oeg_err_json(message)
+            ExperimentError { message } => cli_err_json(message)
         }
         return .Some(out)
     }
     if cmd == "exp-srm" {
-        let s: SrmCheckResult = evaluate_srm(oeg_arg_i64(args, 0u64, 0i64), oeg_arg_i64(args, 1u64, 0i64), oeg_arg_i64(args, 2u64, 50i64), oeg_arg_i64(args, 3u64, 50i64))
+        let s: SrmCheckResult = evaluate_srm(cli_arg_i64(args, 0u64, 0i64), cli_arg_i64(args, 1u64, 0i64), cli_arg_i64(args, 2u64, 50i64), cli_arg_i64(args, 3u64, 50i64))
         return .Some(std.json.encode(s))
     }
     if cmd == "exp-create" {
         let out = try {
-            let e: ExperimentRecord = create_experiment(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, "exp"), oeg_arg_str(args, 2u64, "home"), oeg_arg_str(args, 3u64, "conversion"), oeg_arg_f64(args, 4u64, 0.05), oeg_arg_i64(args, 5u64, 100i64), oeg_arg_i64(args, 6u64, 5000i64), oeg_arg_i64(args, 7u64, 50i64), oeg_arg_i64(args, 8u64, 50i64), ts)?
+            let e: ExperimentRecord = create_experiment(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, "exp"), cli_arg_str(args, 2u64, "home"), cli_arg_str(args, 3u64, "conversion"), cli_arg_f64(args, 4u64, 0.05), cli_arg_i64(args, 5u64, 100i64), cli_arg_i64(args, 6u64, 5000i64), cli_arg_i64(args, 7u64, 50i64), cli_arg_i64(args, 8u64, 50i64), ts)?
             std.json.encode(e)
         } catch {
-            ExperimentError { message } => oeg_err_json(message)
-            _ => oeg_err_json("experiment database error")
+            ExperimentError { message } => cli_err_json(message)
+            _ => cli_err_json("experiment database error")
         }
         return .Some(out)
     }
     if cmd == "exp-list" {
         let out = try {
-            std.json.encode(list_experiments(mut db, oeg_arg_str(args, 0u64, "freewill"))?)
+            std.json.encode(list_experiments(mut db, cli_arg_str(args, 0u64, "freewill"))?)
         } catch {
-            ExperimentError { message } => oeg_err_json(message)
-            _ => oeg_err_json("experiment database error")
+            ExperimentError { message } => cli_err_json(message)
+            _ => cli_err_json("experiment database error")
         }
         return .Some(out)
     }
     if cmd == "exp-obs" {
         let out = try {
-            let id = record_experiment_obs(mut db, oeg_arg_str(args, 0u64, ""), oeg_arg_str(args, 1u64, "freewill"), oeg_arg_str(args, 2u64, "control"), oeg_arg_i64(args, 3u64, 0i64), oeg_arg_i64(args, 4u64, 0i64), oeg_arg_i64(args, 5u64, 0i64), oeg_arg_i64(args, 6u64, 0i64), ts)?
+            let id = record_experiment_obs(mut db, cli_arg_str(args, 0u64, ""), cli_arg_str(args, 1u64, "freewill"), cli_arg_str(args, 2u64, "control"), cli_arg_i64(args, 3u64, 0i64), cli_arg_i64(args, 4u64, 0i64), cli_arg_i64(args, 5u64, 0i64), cli_arg_i64(args, 6u64, 0i64), ts)?
             std.json.encode(OkPayload { ok: true, id: id, message: "recorded" })
         } catch {
-            ExperimentError { message } => oeg_err_json(message)
-            _ => oeg_err_json("experiment database error")
+            ExperimentError { message } => cli_err_json(message)
+            _ => cli_err_json("experiment database error")
         }
         return .Some(out)
     }
     if cmd == "exp-eval" {
         let out = try {
-            let v: SequentialVerdict = evaluate_experiment(mut db, oeg_arg_str(args, 0u64, ""), oeg_arg_i64(args, 1u64, 7i64), oeg_arg_bool(args, 2u64, false))?
+            let v: SequentialVerdict = evaluate_experiment(mut db, cli_arg_str(args, 0u64, ""), cli_arg_i64(args, 1u64, 7i64), cli_arg_bool(args, 2u64, false))?
             std.json.encode(v)
         } catch {
-            ExperimentError { message } => oeg_err_json(message)
-            _ => oeg_err_json("experiment database error")
+            ExperimentError { message } => cli_err_json(message)
+            _ => cli_err_json("experiment database error")
         }
         return .Some(out)
     }
@@ -193,39 +167,39 @@ priv fn dispatch_axioms(
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if cmd == "axiom-create" {
         let out = try {
-            let a: AxiomRecord = create_axiom(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, "funnel"), oeg_arg_str(args, 2u64, "statement"), oeg_arg_f64(args, 3u64, 100.0), oeg_arg_i64(args, 4u64, 1i64), oeg_arg_i64(args, 5u64, 150_000i64), ts)?
+            let a: AxiomRecord = create_axiom(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, "funnel"), cli_arg_str(args, 2u64, "statement"), cli_arg_f64(args, 3u64, 100.0), cli_arg_i64(args, 4u64, 1i64), cli_arg_i64(args, 5u64, 150_000i64), ts)?
             std.json.encode(a)
         } catch {
-            ExperimentError { message } => oeg_err_json(message)
-            _ => oeg_err_json("axiom database error")
+            ExperimentError { message } => cli_err_json(message)
+            _ => cli_err_json("axiom database error")
         }
         return .Some(out)
     }
     if cmd == "axiom-evidence" {
         let out = try {
             let ev_stub = AxiomEvidenceRecord {
-                id: oeg_arg_str(args, 1u64, ""),
-                axiom_id: oeg_arg_str(args, 0u64, ""),
-                tier: oeg_arg_str(args, 2u64, "E1"),
-                app_id: oeg_arg_str(args, 3u64, ""),
-                note: oeg_arg_str(args, 4u64, ""),
+                id: cli_arg_str(args, 1u64, ""),
+                axiom_id: cli_arg_str(args, 0u64, ""),
+                tier: cli_arg_str(args, 2u64, "E1"),
+                app_id: cli_arg_str(args, 3u64, ""),
+                note: cli_arg_str(args, 4u64, ""),
                 ts_ms: ts,
             }
             let a = record_axiom_evidence(mut db, ev_stub.axiom_id, ev_stub.id, ev_stub.tier, ev_stub.app_id, ev_stub.note, ev_stub.ts_ms)?
             std.json.encode(a)
         } catch {
-            ExperimentError { message } => oeg_err_json(message)
-            _ => oeg_err_json("axiom database error")
+            ExperimentError { message } => cli_err_json(message)
+            _ => cli_err_json("axiom database error")
         }
         return .Some(out)
     }
     if cmd == "axiom-rank" {
         let out = try {
             let _floors = (MAX_EXTERNAL_PRIOR, PLAYBOOK_CONFIDENCE_FLOOR)
-            std.json.encode(rank_axioms(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, ""), oeg_arg_bool(args, 2u64, true), ts)?)
+            std.json.encode(rank_axioms(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, ""), cli_arg_bool(args, 2u64, true), ts)?)
         } catch {
-            ExperimentError { message } => oeg_err_json(message)
-            _ => oeg_err_json("axiom database error")
+            ExperimentError { message } => cli_err_json(message)
+            _ => cli_err_json("axiom database error")
         }
         return .Some(out)
     }
@@ -239,65 +213,65 @@ priv fn dispatch_gen3(
     ts: i64,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if cmd == "gen3-spec" {
-        let spec: Gen3SystemSpec = describe_gen3_system(oeg_arg_str(args, 0u64, "core"))
-        let _flags = (is_four_stops_action(oeg_arg_str(args, 1u64, "")), is_money_gated_system(spec.system_id))
+        let spec: Gen3SystemSpec = describe_gen3_system(cli_arg_str(args, 0u64, "core"))
+        let _flags = (is_four_stops_action(cli_arg_str(args, 1u64, "")), is_money_gated_system(spec.system_id))
         return .Some(std.json.encode(spec))
     }
     if cmd == "gen3-route" {
         let out = try {
-            let d: Gen3RouteDecision = route_gen3_finding(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, "core"), oeg_arg_str(args, 2u64, "finding"), oeg_arg_i64(args, 3u64, 2i64), oeg_arg_bool(args, 4u64, false), oeg_arg_str(args, 5u64, ""), oeg_arg_str(args, 6u64, ""), oeg_arg_bool(args, 7u64, false), oeg_arg_str(args, 8u64, ""), ts)?
+            let d: Gen3RouteDecision = route_gen3_finding(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, "core"), cli_arg_str(args, 2u64, "finding"), cli_arg_i64(args, 3u64, 2i64), cli_arg_bool(args, 4u64, false), cli_arg_str(args, 5u64, ""), cli_arg_str(args, 6u64, ""), cli_arg_bool(args, 7u64, false), cli_arg_str(args, 8u64, ""), ts)?
             std.json.encode(d)
         } catch {
-            Gen3Error { message } => oeg_err_json(message)
-            _ => oeg_err_json("gen3 database error")
+            Gen3Error { message } => cli_err_json(message)
+            _ => cli_err_json("gen3 database error")
         }
         return .Some(out)
     }
     if cmd == "gen3-meta" {
         let out = try {
-            let m: MetaReviewRecord = record_meta_review(mut db, oeg_arg_str(args, 0u64, ""), oeg_arg_str(args, 1u64, "freewill"), oeg_arg_str(args, 2u64, ""), oeg_arg_str(args, 3u64, ""), oeg_arg_i64(args, 4u64, 4i64), oeg_arg_str(args, 5u64, ""), oeg_arg_bool(args, 6u64, false), ts)?
+            let m: MetaReviewRecord = record_meta_review(mut db, cli_arg_str(args, 0u64, ""), cli_arg_str(args, 1u64, "freewill"), cli_arg_str(args, 2u64, ""), cli_arg_str(args, 3u64, ""), cli_arg_i64(args, 4u64, 4i64), cli_arg_str(args, 5u64, ""), cli_arg_bool(args, 6u64, false), ts)?
             std.json.encode(m)
         } catch {
-            Gen3Error { message } => oeg_err_json(message)
-            _ => oeg_err_json("gen3 database error")
+            Gen3Error { message } => cli_err_json(message)
+            _ => cli_err_json("gen3 database error")
         }
         return .Some(out)
     }
     if cmd == "gen3-approve" {
         let out = try {
-            let a: ApprovalRecord = decide_approval(mut db, oeg_arg_str(args, 0u64, ""), oeg_arg_str(args, 1u64, "rejected"), oeg_arg_str(args, 2u64, ""), oeg_arg_str(args, 3u64, ""), ts)?
+            let a: ApprovalRecord = decide_approval(mut db, cli_arg_str(args, 0u64, ""), cli_arg_str(args, 1u64, "rejected"), cli_arg_str(args, 2u64, ""), cli_arg_str(args, 3u64, ""), ts)?
             std.json.encode(a)
         } catch {
-            Gen3Error { message } => oeg_err_json(message)
-            _ => oeg_err_json("gen3 database error")
+            Gen3Error { message } => cli_err_json(message)
+            _ => cli_err_json("gen3 database error")
         }
         return .Some(out)
     }
     if cmd == "gen3-findings" {
         let out = try {
-            std.json.encode(list_gen3_findings(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_i64(args, 1u64, 50i64))?)
+            std.json.encode(list_gen3_findings(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_i64(args, 1u64, 50i64))?)
         } catch {
-            Gen3Error { message } => oeg_err_json(message)
-            _ => oeg_err_json("gen3 database error")
+            Gen3Error { message } => cli_err_json(message)
+            _ => cli_err_json("gen3 database error")
         }
         return .Some(out)
     }
     if cmd == "gen3-approvals" {
         let out = try {
-            std.json.encode(list_approvals(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_bool(args, 1u64, true))?)
+            std.json.encode(list_approvals(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_bool(args, 1u64, true))?)
         } catch {
-            Gen3Error { message } => oeg_err_json(message)
-            _ => oeg_err_json("gen3 database error")
+            Gen3Error { message } => cli_err_json(message)
+            _ => cli_err_json("gen3 database error")
         }
         return .Some(out)
     }
     if cmd == "gen3-heal-fail" {
         let out = try {
-            let id = record_heal_failure(mut db, oeg_arg_str(args, 0u64, "freewill"), oeg_arg_str(args, 1u64, "core"), oeg_arg_str(args, 2u64, ""), oeg_arg_str(args, 3u64, "failed"), ts)?
+            let id = record_heal_failure(mut db, cli_arg_str(args, 0u64, "freewill"), cli_arg_str(args, 1u64, "core"), cli_arg_str(args, 2u64, ""), cli_arg_str(args, 3u64, "failed"), ts)?
             std.json.encode(OkPayload { ok: true, id: id, message: "logged" })
         } catch {
-            Gen3Error { message } => oeg_err_json(message)
-            _ => oeg_err_json("gen3 database error")
+            Gen3Error { message } => cli_err_json(message)
+            _ => cli_err_json("gen3 database error")
         }
         return .Some(out)
     }

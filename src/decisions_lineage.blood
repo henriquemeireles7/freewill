@@ -198,6 +198,11 @@ pub fn record_commit_receipt(
     let clean_sha = sanitize_text(sha, 128u64)
     if clean_sha.is_empty() { fail dec_err("missing_sha", "commit sha is required", "Pass the landed clot commit SHA") }
     if !is_valid_project_id(project_id) { fail dec_err("invalid_project_id", "invalid project_id '${project_id}'", "Pass a valid lowercase project_id") }
+    let existing_sha_p: Vec<bsqlite.OwnedVal> = [sql_text(clean_sha.clone())]
+    let existing_sha = dec_db_query(mut db, "SELECT project_id FROM fw_commit_receipts WHERE sha = ?1 LIMIT 1", existing_sha_p.view_of())?
+    if !existing_sha.rows.is_empty() && row_str(existing_sha.rows[0u64], 0u64) != project_id {
+        fail dec_err("cross_tenant_receipt", "commit sha '${clean_sha}' belongs to a different project", "Record receipts only for commits owned by '${project_id}'")
+    }
     let clean_task = sanitize_text(task_id, 128u64)
     let clean_dec = sanitize_text(decision_id, 128u64)
     if !clean_task.is_empty() {

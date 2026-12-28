@@ -166,26 +166,59 @@ priv fn handle_http_settings(mut db: bsqlite.Database, req: HttpRequest, now: i6
     } catch { e => dec_http_err(req, e) }
 }
 
+priv fn decision_project_id(mut db: bsqlite.Database, decision_id: str) -> Option<str> needs { std.sys.Fs } {
+    let did = decision_id.trim()
+    if did.is_empty() { return .None }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(did)]
+    match try db.query_params("SELECT project_id FROM fw_decisions WHERE id = ?1 LIMIT 1", p.view_of()) {
+        .Ok(rs) => if rs.rows.is_empty() { .None } else { .Some(row_str(rs.rows[0u64], 0u64)) }
+        .Err(_) => .None
+    }
+}
+
+priv fn check_dec_header_target(mut db: bsqlite.Database, req: HttpRequest, decision_id: str) -> Option<HttpResponse> needs { std.sys.Fs } {
+    let hdr = req.project_header.trim()
+    if hdr.is_empty() { return .None }
+    match check_tenant_match(hdr, decision_project_id(mut db, decision_id)) {
+        .Some(denied) => .Some(dec_with_cors(req, denied))
+        .None => .None
+    }
+}
+
+priv fn check_dec_header_body(req: HttpRequest, body_proj: str) -> Option<HttpResponse> {
+    let hdr = req.project_header.trim()
+    if hdr.is_empty() || body_proj.trim().is_empty() || hdr == body_proj.trim() { return .None }
+    .Some(dec_with_cors(req, http_error(403u16, "Forbidden: cross-project access denied")))
+}
+
+priv fn resolve_dec_app_scope(req: HttpRequest) -> Result<str, HttpResponse> {
+    let hdr = req.project_header.trim()
+    let app_q = query_param2(req.query, "app", "project_id")
+    if !hdr.is_empty() && !app_q.trim().is_empty() && app_q.trim() != hdr {
+        return .Err(dec_with_cors(req, http_error(403u16, "Forbidden: cross-project access denied")))
+    }
+    .Ok(if !hdr.is_empty() { hdr } else { app_q })
+}
+
 priv fn route_decisions_reads(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if req.path == "/api/decisions/feed" && req.method == "GET" {
+        let eff_app = match resolve_dec_app_scope(req) { .Ok(v) => v, .Err(d) => return .Some(d) }
         return .Some(try {
-            let f = get_decisions_feed(
-                mut db, query_param2(req.query, "app", "project_id"), query_param(req.query, "bucket"),
-                query_i64(req.query, "limit", 10i64), query_bool(req.query, "include_suppressed", false), now,
-            )?
+            let f = get_decisions_feed(mut db, eff_app, query_param(req.query, "bucket"), query_i64(req.query, "limit", 10i64), query_bool(req.query, "include_suppressed", false), now)?
             dec_ok(req, std.json.encode(f))
         } catch { e => dec_http_err(req, e) })
     }
     if req.path == "/api/decisions/log" && req.method == "GET" {
+        let eff_app = match resolve_dec_app_scope(req) { .Ok(v) => v, .Err(d) => return .Some(d) }
         return .Some(try {
-            let lg = list_decisions_log(mut db, query_param(req.query, "status"), query_param2(req.query, "app", "project_id"), query_i64(req.query, "limit", 50i64))?
+            let lg = list_decisions_log(mut db, query_param(req.query, "status"), eff_app, query_i64(req.query, "limit", 50i64))?
             dec_ok(req, std.json.encode(lg))
         } catch { e => dec_http_err(req, e) })
     }
     if req.path == "/api/decisions/lineage" && req.method == "GET" {
-        return .Some(try {
-            dec_ok(req, std.json.encode(get_decision_lineage(mut db, query_param2(req.query, "id", "decision_id"))?))
-        } catch { e => dec_http_err(req, e) })
+        let did = query_param2(req.query, "id", "decision_id")
+        if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
+        return .Some(try { dec_ok(req, std.json.encode(get_decision_lineage(mut db, did)?)) } catch { e => dec_http_err(req, e) })
     }
     if req.path == "/api/decisions/settings" && (req.method == "GET" || req.method == "POST") {
         return .Some(handle_http_settings(mut db, req, now))
@@ -193,18 +226,38 @@ priv fn route_decisions_reads(mut db: bsqlite.Database, req: HttpRequest, now: i
     .None
 }
 
+priv fn route_decisions_writes_create(mut db: bsqlite.Database, req: HttpRequest, c: Option<std.json.Cursor>, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.path == "/api/decisions/propose" {
+        if check_dec_header_body(req, d_str(c, "project_id", "")) is .Some(denied) { return .Some(denied) }
+        return .Some(try { dec_ok(req, exec_propose(mut db, c, now)?) } catch { e => dec_http_err(req, e) })
+    }
+    if req.path == "/api/decisions/ask" {
+        if check_dec_header_body(req, d_str(c, "project_id", "")) is .Some(denied) { return .Some(denied) }
+        return .Some(try { dec_ok(req, exec_ask(mut db, c, now)?) } catch { e => dec_http_err(req, e) })
+    }
+    if req.path == "/api/decisions/commit-receipt" {
+        if check_dec_header_body(req, d_str(c, "project_id", "")) is .Some(denied) { return .Some(denied) }
+        return .Some(try { dec_ok(req, std.json.encode(CommitReceiptPayload { ok: true, receipt: exec_receipt(mut db, c, now)? })) } catch { e => dec_http_err(req, e) })
+    }
+    .None
+}
+
 priv fn route_decisions_writes(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if req.method != "POST" { return .None }
     let c = body_cursor(req.body)
-    if req.path == "/api/decisions/propose" { return .Some(try { dec_ok(req, exec_propose(mut db, c, now)?) } catch { e => dec_http_err(req, e) }) }
-    if req.path == "/api/decisions/decide" { return .Some(try { dec_ok(req, exec_decide(mut db, c, now)?) } catch { e => dec_http_err(req, e) }) }
-    if req.path == "/api/decisions/vote" { return .Some(try { dec_ok(req, exec_vote(mut db, c, now)?) } catch { e => dec_http_err(req, e) }) }
-    if req.path == "/api/decisions/skip" {
-        return .Some(try { dec_ok(req, std.json.encode(DecisionRecordPayload { ok: true, decision: skip_decision(mut db, d_str2(c, "decision_id", "id", ""), now)? })) } catch { e => dec_http_err(req, e) })
+    if route_decisions_writes_create(mut db, req, c, now) is .Some(res) { return .Some(res) }
+    let did = d_str2(c, "decision_id", "id", "")
+    if req.path == "/api/decisions/decide" {
+        if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
+        return .Some(try { dec_ok(req, exec_decide(mut db, c, now)?) } catch { e => dec_http_err(req, e) })
     }
-    if req.path == "/api/decisions/ask" { return .Some(try { dec_ok(req, exec_ask(mut db, c, now)?) } catch { e => dec_http_err(req, e) }) }
-    if req.path == "/api/decisions/commit-receipt" {
-        return .Some(try { dec_ok(req, std.json.encode(CommitReceiptPayload { ok: true, receipt: exec_receipt(mut db, c, now)? })) } catch { e => dec_http_err(req, e) })
+    if req.path == "/api/decisions/vote" {
+        if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
+        return .Some(try { dec_ok(req, exec_vote(mut db, c, now)?) } catch { e => dec_http_err(req, e) })
+    }
+    if req.path == "/api/decisions/skip" {
+        if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
+        return .Some(try { dec_ok(req, std.json.encode(DecisionRecordPayload { ok: true, decision: skip_decision(mut db, did, now)? })) } catch { e => dec_http_err(req, e) })
     }
     .None
 }

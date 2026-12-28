@@ -381,3 +381,33 @@ pub fn default_db_path() -> str needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     "${home}/.freewill/freewill.db"
 }
+
+// ---------------------------------------------------------------------------
+// Shared CLI Positional Arg & Error Helpers
+// ---------------------------------------------------------------------------
+
+pub fn cli_arg_str(args: [str], idx: u64, fallback: str) -> str {
+    if idx < args.len() { args[idx].clone() } else { fallback.clone() }
+}
+
+pub fn cli_arg_i64(args: [str], idx: u64, fallback: i64) -> i64 {
+    if idx >= args.len() { return fallback }
+    try { std.num.parse_i64(args[idx])? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+pub fn cli_arg_f64(args: [str], idx: u64, fallback: f64) -> f64 {
+    if idx >= args.len() { return fallback }
+    try { std.num.parse_f64(args[idx])? } catch { std.Malformed { .. } => fallback }
+}
+
+pub fn cli_arg_bool(args: [str], idx: u64, fallback: bool) -> bool {
+    if idx >= args.len() { return fallback }
+    let v = ascii_lower(args[idx].trim())
+    if v == "true" || v == "1" || v == "yes" { return true }
+    if v == "false" || v == "0" || v == "no" { return false }
+    fallback
+}
+
+pub fn cli_err_json(msg: str) -> str {
+    std.json.encode(ErrorPayload { ok: false, error: msg.clone() })
+}

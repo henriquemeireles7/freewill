@@ -85,29 +85,28 @@ pub fn http_static(content_type: str, body: str, cache: str) -> HttpResponse {
     HttpResponse { status: 200u16, status_text: "OK", content_type: content_type.clone(), body: body.clone(), cache: if cache.is_empty() { "no-cache" } else { cache.clone() } }
 }
 
-pub fn http_wire_headers(res: HttpResponse) -> str {
+priv fn encode_wire_headers(res: HttpResponse, keep_alive: bool) -> str {
     let cache = if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }
     let cors = if res.cors_origin.is_empty() {
         ""
     } else {
         "Access-Control-Allow-Origin: ${res.cors_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Idempotency-Key\r\nVary: Origin\r\n"
     }
-    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}${cors}Cache-Control: ${cache}\r\nConnection: close\r\n\r\n"
+    let conn = if keep_alive { "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=256" } else { "Connection: close" }
+    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}${cors}Cache-Control: ${cache}\r\n${conn}\r\n\r\n"
+}
+
+pub fn http_wire_headers(res: HttpResponse) -> str {
+    encode_wire_headers(res, false)
 }
 
 pub fn http_wire_headers_conn(res: HttpResponse, keep_alive: bool) -> str {
-    if !keep_alive { return http_wire_headers(res) }
-    let cache = if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }
-    let cors = if res.cors_origin.is_empty() {
-        ""
-    } else {
-        "Access-Control-Allow-Origin: ${res.cors_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Idempotency-Key\r\nVary: Origin\r\n"
-    }
-    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}${cors}Cache-Control: ${cache}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=15, max=256\r\n\r\n"
+    encode_wire_headers(res, keep_alive)
 }
 
 priv fn send_http_response(conn: std.os.Fd, res: HttpResponse, keep_alive: bool) needs { std.sys.Net } fails { std.sys.IoError } {
-    let hdr = std.bytes.of_str(http_wire_headers_conn(res, keep_alive))
+    let hdr_str = if keep_alive { http_wire_headers_conn(res, true) } else { http_wire_headers(res) }
+    let hdr = std.bytes.of_str(hdr_str)
     let body = std.bytes.of_str(res.body)
     let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), body.view_of())?
 }
@@ -212,6 +211,9 @@ priv fn scan_head_cl(hdr_block: str) -> HeadScan {
     for i in 1u64..lines.len() {
         let line = lines[i].trim()
         if line.is_empty() { continue }
+        let c0 = line.byte(0u64)
+        let lo0 = if c0 >= 'A' && c0 <= 'Z' { c0 + 32u8 } else { c0 }
+        if lo0 != 't' && lo0 != 'c' && lo0 != 'h' && lo0 != 'a' { continue }
         let lo = ascii_lower(line)
         if lo.starts_with("transfer-encoding:") { s.bad = true; return s }
         if lo.starts_with("content-length:") { parse_cl_value(mut s, line[15u64..line.len()].trim()) }
@@ -359,8 +361,10 @@ priv fn recv_upto_deadline(
             .Err(std.sys.IoError { kind, .. }) => {
                 if kind is .WouldBlock {
                     if now_ms() >= deadline_ms { return -1i64 }
-                    let wait_ns: u64 = if spins < 2u64 { 50_000u64 } else if spins < 6u64 { 200_000u64 } else { 2_000_000u64 }
-                    std.time.sleep(std.time.nanos(wait_ns))
+                    if spins >= 64u64 {
+                        let wait_ns: u64 = if spins < 80u64 { 25_000u64 } else if spins < 96u64 { 150_000u64 } else { 1_000_000u64 }
+                        std.time.sleep(std.time.nanos(wait_ns))
+                    }
                     spins += 1u64
                     continue
                 }
@@ -378,15 +382,10 @@ priv fn validate_http_head(hdr_block: str, cfg: HttpServerConfig) -> Result<Head
     if !bearer_ok && !api_host_allowed(scan.host, cfg.port, cfg.bind_host, cfg.extra_hosts) {
         return .Err(http_error(403u16, "Forbidden: untrusted Host header"))
     }
-    if scan.clen == 0u64 {
-        if parse_http_request("${hdr_block}\r\n\r\n") is .Some(pre_req) {
-            if check_http_guard(pre_req, cfg) is .Some(denied) { return .Err(denied) }
-        }
-    }
     .Ok(scan)
 }
 
-priv enum ReadStep { NeedMore, Eof, Ready, Err(HttpResponse) }
+priv enum ReadStep { NeedMore, Ready, Err(HttpResponse) }
 
 priv fn step_http_headers(
     buf: std.bytes.Bytes, cfg: HttpServerConfig, mut hdr_end: u64, mut hdr_block: str, mut scan: HeadScan, mut have_headers: bool,
@@ -426,7 +425,7 @@ priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Op
         match step_http_headers(buf, cfg, mut hdr_end, mut hdr_block, mut scan, mut have_headers) {
             .Ready => break
             .Err(e) => return .Err(e)
-            .NeedMore | .Eof => {}
+            .NeedMore => {}
         }
     }
     if buf.is_empty() { return .Ok(.None) }

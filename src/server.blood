@@ -144,13 +144,13 @@ priv fn handle_register_workflow(
     }
 }
 
-priv fn req_scoped_project(req: HttpRequest) -> str {
+pub fn req_scoped_project(req: HttpRequest) -> str {
     let hdr = req.project_header.trim()
     if !hdr.is_empty() { return hdr }
     json_get_str(req.body, "project_id", "").trim()
 }
 
-priv fn check_tenant_match(expected: str, actual: Option<str>) -> Option<HttpResponse> {
+pub fn check_tenant_match(expected: str, actual: Option<str>) -> Option<HttpResponse> {
     if expected.is_empty() { return .None }
     if actual is .Some(owner_proj) {
         if owner_proj != expected {
@@ -293,7 +293,11 @@ priv fn route_workflows_b(
         return .Some(res)
     }
     if req.method == "POST" && req.path == "/api/workflows/kill-switch" {
-        let scope = json_get_str(req.body, "scope", "global")
+        let scope = json_get_str(req.body, "scope", "global").trim()
+        let hdr_proj = req.project_header.trim()
+        if !hdr_proj.is_empty() && scope != hdr_proj {
+            return .Some(http_error(403u16, "Forbidden: cross-project access denied"))
+        }
         let active = json_get_bool(req.body, "active", false)
         let reason = json_get_str(req.body, "reason", "")
         let res = try {

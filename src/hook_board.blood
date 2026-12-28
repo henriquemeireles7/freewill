@@ -4,13 +4,7 @@ namespace freewill
 // CLI Hook for Subsystem 2: Unified Work Board
 // ---------------------------------------------------------------------------
 
-priv fn board_arg(args: [str], idx: u64, fallback: str) -> str {
-    if idx < args.len() { args[idx].clone() } else { fallback.clone() }
-}
-
-priv fn board_err_json(e: BoardError) -> str {
-    std.json.encode(ErrorPayload { ok: false, error: e.message.clone() })
-}
+priv fn board_err_json(e: BoardError) -> str { cli_err_json(e.message) }
 
 priv fn run_board_create(
     mut db: bsqlite.Database,
@@ -194,7 +188,7 @@ pub fn dispatch_board(
     cmd: str,
     args: [str],
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let payload = board_arg(args, 0u64, "{}")
+    let payload = cli_arg_str(args, 0u64, "{}")
     if cmd == "board-create" { return .Some(run_board_create(mut db, payload)) }
     if cmd == "board-claim" { return .Some(run_board_claim(mut db, payload)) }
     if cmd == "board-complete" { return .Some(run_board_complete(mut db, payload)) }

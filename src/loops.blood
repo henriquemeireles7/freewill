@@ -349,16 +349,25 @@ pub fn trigger_workflow(
     let .Some(wf) = get_workflow_by_id(mut db, workflow_id)? else { fail LoopError { message: "workflow not found" } }
     if is_kill_switch_active(mut db, wf.project_id)? { fail LoopError { message: "kill switch active" } }
     if wf.paused { fail LoopError { message: "workflow is paused" } }
-    if wf.money_gated {
-        let token = json_get_str(payload_json, "approval_token", "").trim()
-        if !is_strong_approval_token(token) || !verify_approval_secret_env(token) {
-            fail LoopError { message: "money_gated workflow requires verified approval_token (min 8 non-trivial chars)" }
-        }
-    }
     let clean_key = sanitize_text(idempotency_key, 128u64)
     let idem_key = if clean_key.is_empty() { make_id("idem") } else { clean_key }
     if get_run_by_idem_key(mut db, idem_key.clone())? is .Some(existing) { return existing }
-    let clean_payload = if payload_json.trim().is_empty() { "{}" } else { sanitize_text(payload_json, 4096u64) }
+    if wf.money_gated {
+        let token = json_get_str(payload_json, "approval_token", "").trim()
+        let _digest = try {
+            consume_standalone_approval_token(mut db, wf.project_id, wf.id, "money_workflow", wf.name, token, "operator", now)?
+        } catch {
+            Gen3Error { message } => fail LoopError { message: "money_gated workflow: ${message}" }
+            e => fail e
+        }
+    }
+    let clean_payload = if wf.money_gated {
+        "{\"approval_token\":\"[REDACTED]\"}"
+    } else if payload_json.trim().is_empty() {
+        "{}"
+    } else {
+        sanitize_text(payload_json, 4096u64)
+    }
     persist_new_run(mut db, wf, idem_key, clean_payload, now, false)?
 }
 
@@ -482,6 +491,11 @@ pub fn replay_dead_letter(
     if rs.rows.is_empty() { fail LoopError { message: "dead letter not found" } }
     let dlq = dlq_from_row(rs.rows[0u64])
     if dlq.replayed { fail LoopError { message: "dead letter already replayed" } }
+    if get_workflow_by_id(mut db, dlq.workflow_id)? is .Some(wf) {
+        if wf.money_gated {
+            fail LoopError { message: "money_gated dead letter cannot auto-replay; trigger with a fresh approval_token" }
+        }
+    }
     let replay_key = "replay:${dlq.id}:${make_id("rp")}"
     let run = trigger_workflow(mut db, dlq.workflow_id, replay_key, dlq.payload_json, now)?
     let upd: Vec<bsqlite.OwnedVal> = [sql_text(dlq.id)]

@@ -302,3 +302,156 @@ test "sec-07: otel fast-path scanner rejects malformed unquoted json and enforce
         assert list_recent_spans(mut db, "scaly", 10i64)?.is_empty()
     }
 }
+
+test "sec-08: process probe allowlist blocks systemctl/launchctl/pgrep/freewill flag injection" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let flag_attacks: Vec<str> = [
+            "systemctl status -H root@attacker.example",
+            "systemctl status --host=attacker.example",
+            "systemctl restart --root=/tmp/evil sshd",
+            "launchctl kickstart -k system/com.apple.evil",
+            "freewill doctor --db /etc/passwd",
+            "pgrep -f secret_pattern",
+            "systemctl status",
+        ]
+        for cmd in flag_attacks {
+            assert !is_safe_process_command(cmd)
+            let rej = try {
+                let _ = register_health_probe(mut db, "eddy", "p", "process", cmd.clone(), 500i64, 1i64, false, "")?
+                false
+            } catch { HealthError { .. } => true, _ => false }
+            assert rej
+        }
+        assert is_safe_process_command("systemctl status freewill.service")
+        assert is_safe_process_command("freewill doctor --json")
+        assert is_safe_process_command("pgrep freewill")
+    }
+}
+
+test "sec-09: money workflow redacts approval_token, blocks token replay, and blocks DLQ auto-replay" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_760_000_200_000i64
+
+        let wf = register_workflow(mut db, "yaptocash", "payout-run", "manual", 0i64, "", "fail:gateway down", 1i64, true)?
+        let r1 = trigger_workflow(mut db, wf.id, "pay-sec-1", "{\"approval_token\":\"founder-pay-tok-881\",\"amount\":500}", now)?
+        assert r1.status == "dead_letter"
+        // Plaintext token must NEVER persist in run payload, output, or dead-letter queue.
+        assert !r1.payload_json.contains("founder-pay-tok-881")
+        assert !r1.output_text.contains("founder-pay-tok-881")
+        let dlqs = list_dead_letters(mut db, "yaptocash")?
+        assert dlqs.len() == 1u64
+        assert !dlqs[0u64].payload_json.contains("founder-pay-tok-881")
+
+        // Replaying the same approval_token on a second run MUST fail.
+        let replay_tok_blocked = try {
+            let _ = trigger_workflow(mut db, wf.id, "pay-sec-2", "{\"approval_token\":\"founder-pay-tok-881\",\"amount\":500}", now + 10i64)?
+            false
+        } catch { LoopError { .. } => true, _ => false }
+        assert replay_tok_blocked
+
+        // Replaying the dead-lettered money_gated workflow without fresh approval MUST fail.
+        let dlq_replay_blocked = try {
+            let _ = replay_dead_letter(mut db, dlqs[0u64].id, now + 20i64)?
+            false
+        } catch { LoopError { .. } => true, _ => false }
+        assert dlq_replay_blocked
+    }
+}
+
+test "sec-10: decisions block money-smuggled auto_decide and standalone approval token replay" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_760_000_300_000i64
+
+        // 1. Money signal smuggled in CHOICE/FEATURES title or context MUST block auto_decide=true.
+        let smuggled = propose_decision(
+            mut db, "eddy", "eddy", "CHOICE", "FEATURES",
+            "Issue refund for duplicate invoice", "Return $250 to customer",
+            "eddy-ceo", "tpl_smug", "opt_a", 1.0, sample_two_opts().view_of(), "", now,
+        )?
+        match try decide_decision(mut db, smuggled.decision.id, "opt_a", "auto", "", "bot", true, true, now + 5i64) {
+            .Err(e) => assert e.violation == "four_stops_human_required"
+            .Ok(_) => assert false
+        }
+
+        // 2. Standalone APPROVAL decision consumes approval_token once and rejects replay.
+        let empty_opts: Vec<DecisionOptionInput> = []
+        let ap1 = propose_decision(mut db, "scaly", "scaly", "APPROVAL", "APPROVALS", "Raise spend cap 1", "Need cap", "scaly-ceo", "tpl_cap", "", 1.0, empty_opts.view_of(), "", now + 10i64)?
+        let ap2 = propose_decision(mut db, "scaly", "scaly", "APPROVAL", "APPROVALS", "Raise spend cap 2", "Need cap", "scaly-ceo", "tpl_cap", "", 1.0, empty_opts.view_of(), "", now + 11i64)?
+        let ok1 = decide_decision(mut db, ap1.decision.id, "A", "Approved once", "standalone-tok-7741", "founder", false, false, now + 15i64)?
+        assert ok1.approval_status == "approved"
+        match try decide_decision(mut db, ap2.decision.id, "A", "Replayed token", "standalone-tok-7741", "founder", false, false, now + 20i64) {
+            .Err(e) => assert e.violation == "four_stops_approval_failed"
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "sec-11: gen3 route blocks four-stops money action smuggled in raw_detail" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_760_000_400_000i64
+
+        let dec = route_gen3_finding(
+            mut db, "eddy", "worker", "Retry stuck job", 2i64, false,
+            "", "flush_queue", false, "Customer requests refund of $199 for duplicate billing", now,
+        )?
+        assert dec.money_gated
+        assert !dec.auto_heal_allowed
+        assert dec.state == "suppressed_four_stops"
+        assert !dec.approval_id.is_empty()
+    }
+}
+
+test "sec-12: cross-tenant receipt overwrite and X-Freewill-Project isolation on kill-switch and decisions" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_760_000_500_000i64
+
+        // 1. Tenant A cannot overwrite Tenant B's landed commit receipt by reusing its SHA.
+        let _rc_b = record_commit_receipt(mut db, "sha_victim_001", "tenant-b", "", "", "b-ceo", "{\"ok\":true}", 5i64, 50_000i64, now)?
+        match try record_commit_receipt(mut db, "sha_victim_001", "tenant-a", "", "", "evil", "{}", 1i64, -999_999i64, now + 5i64) {
+            .Err(e) => assert e.violation == "cross_tenant_receipt"
+            .Ok(_) => assert false
+        }
+
+        // 2. X-Freewill-Project: tenant-a cannot trip global or tenant-b kill switch.
+        let ks_global = HttpRequest {
+            method: "POST", path: "/api/workflows/kill-switch", query: "",
+            host_header: "127.0.0.1:8787", project_header: "tenant-a",
+            body: "{\"scope\":\"global\",\"active\":true,\"reason\":\"dos\"}",
+        }
+        assert route_http_request(mut db, ks_global, now + 10i64).status == 403u16
+        assert !is_kill_switch_active(mut db, "global")?
+
+        let ks_other = HttpRequest {
+            method: "POST", path: "/api/workflows/kill-switch", query: "",
+            host_header: "127.0.0.1:8787", project_header: "tenant-a",
+            body: "{\"scope\":\"tenant-b\",\"active\":true,\"reason\":\"dos\"}",
+        }
+        assert route_http_request(mut db, ks_other, now + 11i64).status == 403u16
+        assert !is_kill_switch_active(mut db, "tenant-b")?
+
+        // 3. X-Freewill-Project: tenant-a cannot decide, vote, skip, or inspect lineage of tenant-b's decision.
+        let dec_b = propose_decision(mut db, "tenant-b", "tenant-b", "CHOICE", "FEATURES", "Private roadmap", "Secret plan", "b-ceo", "tpl_b", "opt_a", 0.9, sample_two_opts().view_of(), "", now + 20i64)?
+        let x_decide = HttpRequest {
+            method: "POST", path: "/api/decisions/decide", query: "",
+            host_header: "127.0.0.1:8787", project_header: "tenant-a",
+            body: "{\"decision_id\":\"${dec_b.decision.id}\",\"chosen_option_id\":\"opt_a\"}",
+        }
+        assert route_http_request(mut db, x_decide, now + 21i64).status == 403u16
+        let x_lineage = HttpRequest {
+            method: "GET", path: "/api/decisions/lineage", query: "id=${dec_b.decision.id}",
+            host_header: "127.0.0.1:8787", project_header: "tenant-a", body: "",
+        }
+        assert route_http_request(mut db, x_lineage, now + 22i64).status == 403u16
+    }
+}

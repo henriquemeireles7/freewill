@@ -224,14 +224,7 @@ pub fn ingest_error(
     message: str,
     ts_ms: i64,
 ) -> OtelErrorGroup needs { std.sys.Fs } fails { bsqlite.Error, OtelError } {
-    validate_otel_project(project_id)?
-    let clean_svc = sanitize_text(service, 128u64)
-    let clean_type = sanitize_text(error_type, 128u64)
-    let clean_msg = sanitize_text(message, 512u64)
-    if clean_svc.is_empty() || clean_type.is_empty() {
-        fail OtelError { message: "error service and error_type are required" }
-    }
-    let fp = bloodkit.otel_sink.compute_error_fingerprint(project_id, clean_svc, clean_type, clean_msg)
+    let (fp, clean_svc, clean_type, clean_msg) = normalize_error_fields(project_id, service, error_type, message)?
     let q_params: Vec<bsqlite.OwnedVal> = [sql_text(fp.clone()), sql_text(project_id.clone())]
     let existing = db.query_params(
         "SELECT count, recent_15m, first_seen_ms, last_seen_ms FROM fw_otel_errors WHERE fingerprint = ?1 AND project_id = ?2",
@@ -452,6 +445,7 @@ priv fn ingest_jsonl_fast_row(
     mut db: bsqlite.Database,
     mut st_span: bsqlite.Statement,
     mut st_metric: bsqlite.Statement,
+    mut st_error: bsqlite.Statement,
     row: OtelJsonlFast,
     default_project_id: str,
     batch_seed: str,
@@ -480,26 +474,58 @@ priv fn ingest_jsonl_fast_row(
     }
     if kind == "error" {
         let err_type = pick_str2(row.error_type, row.error_kind, "Error")
-        let _ = ingest_error(mut db, proj, svc, err_type, row.message, ts_ms)?
+        bind_and_exec_error(mut st_error, mut db, proj, svc, err_type, row.message, ts_ms)?
         return "error"
     }
     fail OtelError { message: "unsupported otel record kind" }
 }
 
 priv fn ingest_jsonl_line_prepared(
-    mut db: bsqlite.Database, mut st_span: bsqlite.Statement, mut st_metric: bsqlite.Statement,
+    mut db: bsqlite.Database, mut st_span: bsqlite.Statement, mut st_metric: bsqlite.Statement, mut st_error: bsqlite.Statement,
     line: str, default_project_id: str, batch_seed: str, seq: u64, now: i64,
     v_empty: bsqlite.OwnedVal, v_ok: bsqlite.OwnedVal, v_empty_obj: bsqlite.OwnedVal,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
     let decoded = try std.json.decode<OtelJsonlFast>(line)
     match decoded {
-        .Ok(fast_row) => ingest_jsonl_fast_row(mut db, mut st_span, mut st_metric, fast_row, default_project_id, batch_seed, seq, now, v_empty, v_ok, v_empty_obj)?
+        .Ok(fast_row) => ingest_jsonl_fast_row(mut db, mut st_span, mut st_metric, mut st_error, fast_row, default_project_id, batch_seed, seq, now, v_empty, v_ok, v_empty_obj)?
         .Err(_) => ingest_jsonl_line(mut db, line, default_project_id, now)?
     }
 }
 
-priv fn close_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
-    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+priv fn ingest_otel_fallback_line(
+    mut db: bsqlite.Database,
+    mut st_span: bsqlite.Statement,
+    mut st_metric_opt: Option<bsqlite.Statement>,
+    mut st_error_opt: Option<bsqlite.Statement>,
+    line: str,
+    default_project_id: str,
+    cache: OtelBatchCache,
+    seq: u64,
+    now: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let stm = match move st_metric_opt {
+        .Some(s) => move s
+        .None => match try db.prepare(SQL_INSERT_METRIC) {
+            .Ok(s) => move s
+            .Err(e) => { st_metric_opt = .None; fail e }
+        }
+    }
+    let ste = match move st_error_opt {
+        .Some(s) => move s
+        .None => match try db.prepare(SQL_UPSERT_ERROR) {
+            .Ok(s) => move s
+            .Err(e) => { st_metric_opt = .Some(move stm); st_error_opt = .None; fail e }
+        }
+    }
+    let res_k: Result<str, bsqlite.Error> = try {
+        .Ok(ingest_jsonl_line_prepared(mut db, mut st_span, mut stm, mut ste, line, default_project_id, cache.batch_seed, seq, now, cache.v_empty, cache.v_ok, cache.v_empty_obj)?)
+    } catch {
+        OtelError { .. } => .Ok("rejected")
+        e => .Err(e)
+    }
+    st_metric_opt = .Some(move stm)
+    st_error_opt = .Some(move ste)
+    res_k?
 }
 
 priv fn ingest_otel_jsonl_body(
@@ -509,14 +535,8 @@ priv fn ingest_otel_jsonl_body(
     now: i64,
 ) -> OtelIngestResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let st_span = db.prepare(SQL_INSERT_SPAN)?
-    let st_metric_res = try db.prepare(SQL_INSERT_METRIC)
-    let st_metric = match move st_metric_res {
-        .Ok(s) => move s
-        .Err(e) => {
-            close_stmt(move st_span, mut db)
-            fail e
-        }
-    }
+    let st_metric_opt: Option<bsqlite.Statement> = .None
+    let st_error_opt: Option<bsqlite.Statement> = .None
     let cache = new_otel_batch_cache(make_id("b"))
     let seq: u64 = 0u64
     let spans: i64 = 0i64
@@ -541,27 +561,19 @@ priv fn ingest_otel_jsonl_body(
                     exec_fast_span_slices(mut db, mut st_span, mut cache, jsonl_body, fast_sp, default_project_id, seq, now)?
                     "span"
                 } else {
-                    let line = jsonl_body[s..e]
-                    ingest_jsonl_line_prepared(mut db, mut st_span, mut st_metric, line, default_project_id, cache.batch_seed, seq, now, cache.v_empty, cache.v_ok, cache.v_empty_obj)?
+                    ingest_otel_fallback_line(mut db, mut st_span, mut st_metric_opt, mut st_error_opt, jsonl_body[s..e], default_project_id, cache, seq, now)?
                 }
             } catch {
                 OtelError { .. } => "rejected"
                 _ => ?
             }
-            if kind == "span" {
-                spans += 1i64
-            } else if kind == "metric" {
-                metrics += 1i64
-            } else if kind == "error" {
-                errors += 1i64
-            } else {
-                rejected += 1i64
-            }
+            if kind == "span" { spans += 1i64 } else if kind == "metric" { metrics += 1i64 } else if kind == "error" { errors += 1i64 } else { rejected += 1i64 }
         }
         ()
     }
-    close_stmt(move st_metric, mut db)
-    close_stmt(move st_span, mut db)
+    if move st_error_opt is .Some(ste) { bloodkit.sqlite.finish_statement_quiet(move ste, mut db) }
+    if move st_metric_opt is .Some(stm) { bloodkit.sqlite.finish_statement_quiet(move stm, mut db) }
+    bloodkit.sqlite.finish_statement_quiet(move st_span, mut db)
     if loop_res is .Err(e) { fail e }
     OtelIngestResult { spans: spans, metrics: metrics, errors: errors, rejected: rejected }
 }
@@ -672,7 +684,7 @@ pub fn query_latency_rollups(
         if !svc_trim.is_empty() { st.bind(2u32, sql_text(svc_trim))? }
         stream_rollups_stmt(mut st, mut db, project_id)?
     }
-    close_stmt(move st, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
     res?
 }
 

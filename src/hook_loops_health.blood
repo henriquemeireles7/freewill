@@ -4,24 +4,7 @@ namespace freewill
 // CLI Hook Dispatch for Subsystem 1 (Loops) & Subsystem 6 (Health Watch)
 // ---------------------------------------------------------------------------
 
-priv fn arg_or(args: [str], idx: u64, fallback: str) -> str {
-    if idx < args.len() { args[idx].clone() } else { fallback.clone() }
-}
-
-priv fn arg_i64(args: [str], idx: u64, fallback: i64) -> i64 {
-    if idx >= args.len() { return fallback }
-    try { std.num.parse_i64(args[idx])? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
-}
-
-priv fn arg_bool(args: [str], idx: u64) -> bool {
-    if idx >= args.len() { return false }
-    let v = ascii_lower(args[idx].trim())
-    v == "1" || v == "true" || v == "yes"
-}
-
-priv fn err_json(msg: str) -> str {
-    std.json.encode(ErrorPayload { ok: false, error: msg.clone() })
-}
+priv fn arg_bool(args: [str], idx: u64) -> bool { cli_arg_bool(args, idx, false) }
 
 priv fn dispatch_loops_a(
     mut db: bsqlite.Database,
@@ -30,21 +13,21 @@ priv fn dispatch_loops_a(
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if cmd == "kill-switch-set" {
         let out = try {
-            std.json.encode(set_kill_switch(mut db, arg_or(args, 0u64, "global"), arg_bool(args, 1u64), arg_or(args, 2u64, ""), now_ms())?)
+            std.json.encode(set_kill_switch(mut db, cli_arg_str(args, 0u64, "global"), arg_bool(args, 1u64), cli_arg_str(args, 2u64, ""), now_ms())?)
         } catch {
-            LoopError { message } => err_json(message)
-            e => err_json("${e}")
+            LoopError { message } => cli_err_json(message)
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "kill-switch-get" {
-        let scope = arg_or(args, 0u64, "global")
+        let scope = cli_arg_str(args, 0u64, "global")
         let out = try {
             let st = get_kill_switch(mut db, scope.clone())?
             let active = is_kill_switch_active(mut db, scope)?
             std.json.encode(KillSwitchState { scope: st.scope, active: active, reason: st.reason, updated_ms: st.updated_ms })
         } catch {
-            e => err_json("${e}")
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
@@ -52,36 +35,36 @@ priv fn dispatch_loops_a(
         let out = try {
             let wf = register_workflow(
                 mut db,
-                arg_or(args, 0u64, "freewill"),
-                arg_or(args, 1u64, "default"),
-                arg_or(args, 2u64, "cron"),
-                arg_i64(args, 3u64, 60000i64),
-                arg_or(args, 4u64, ""),
-                arg_or(args, 5u64, "noop"),
-                arg_i64(args, 6u64, 3i64),
+                cli_arg_str(args, 0u64, "freewill"),
+                cli_arg_str(args, 1u64, "default"),
+                cli_arg_str(args, 2u64, "cron"),
+                cli_arg_i64(args, 3u64, 60000i64),
+                cli_arg_str(args, 4u64, ""),
+                cli_arg_str(args, 5u64, "noop"),
+                cli_arg_i64(args, 6u64, 3i64),
                 arg_bool(args, 7u64),
             )?
             std.json.encode(wf)
         } catch {
-            LoopError { message } => err_json(message)
-            e => err_json("${e}")
+            LoopError { message } => cli_err_json(message)
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "workflow-list" {
         let out = try {
-            std.json.encode(list_workflows(mut db, arg_or(args, 0u64, ""))?)
+            std.json.encode(list_workflows(mut db, cli_arg_str(args, 0u64, ""))?)
         } catch {
-            e => err_json("${e}")
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "workflow-pause" {
         let out = try {
-            std.json.encode(set_workflow_paused(mut db, arg_or(args, 0u64, ""), arg_bool(args, 1u64))?)
+            std.json.encode(set_workflow_paused(mut db, cli_arg_str(args, 0u64, ""), arg_bool(args, 1u64))?)
         } catch {
-            LoopError { message } => err_json(message)
-            e => err_json("${e}")
+            LoopError { message } => cli_err_json(message)
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
@@ -95,19 +78,19 @@ priv fn dispatch_loops_b(
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if cmd == "workflow-trigger" {
         let out = try {
-            std.json.encode(trigger_workflow(mut db, arg_or(args, 0u64, ""), arg_or(args, 1u64, ""), arg_or(args, 2u64, "{}"), now_ms())?)
+            std.json.encode(trigger_workflow(mut db, cli_arg_str(args, 0u64, ""), cli_arg_str(args, 1u64, ""), cli_arg_str(args, 2u64, "{}"), now_ms())?)
         } catch {
-            LoopError { message } => err_json(message)
-            e => err_json("${e}")
+            LoopError { message } => cli_err_json(message)
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "webhook-trigger" {
         let out = try {
-            std.json.encode(trigger_webhook(mut db, arg_or(args, 0u64, ""), arg_or(args, 1u64, ""), arg_or(args, 2u64, "{}"), now_ms())?)
+            std.json.encode(trigger_webhook(mut db, cli_arg_str(args, 0u64, ""), cli_arg_str(args, 1u64, ""), cli_arg_str(args, 2u64, "{}"), now_ms())?)
         } catch {
-            LoopError { message } => err_json(message)
-            e => err_json("${e}")
+            LoopError { message } => cli_err_json(message)
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
@@ -115,32 +98,32 @@ priv fn dispatch_loops_b(
         let out = try {
             std.json.encode(tick_due_workflows(mut db, now_ms())?)
         } catch {
-            e => err_json("${e}")
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "dlq-list" {
         let out = try {
-            std.json.encode(list_dead_letters(mut db, arg_or(args, 0u64, ""))?)
+            std.json.encode(list_dead_letters(mut db, cli_arg_str(args, 0u64, ""))?)
         } catch {
-            e => err_json("${e}")
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "dlq-replay" {
         let out = try {
-            std.json.encode(replay_dead_letter(mut db, arg_or(args, 0u64, ""), now_ms())?)
+            std.json.encode(replay_dead_letter(mut db, cli_arg_str(args, 0u64, ""), now_ms())?)
         } catch {
-            LoopError { message } => err_json(message)
-            e => err_json("${e}")
+            LoopError { message } => cli_err_json(message)
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "workflow-runs" {
         let out = try {
-            std.json.encode(list_workflow_runs(mut db, arg_or(args, 0u64, ""), arg_i64(args, 1u64, 50i64))?)
+            std.json.encode(list_workflow_runs(mut db, cli_arg_str(args, 0u64, ""), cli_arg_i64(args, 1u64, 50i64))?)
         } catch {
-            e => err_json("${e}")
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
@@ -156,50 +139,50 @@ priv fn dispatch_health(
         let out = try {
             let p = register_health_probe(
                 mut db,
-                arg_or(args, 0u64, "freewill"),
-                arg_or(args, 1u64, "probe"),
-                arg_or(args, 2u64, "http"),
-                arg_or(args, 3u64, "mock://ok"),
-                arg_i64(args, 4u64, 500i64),
-                arg_i64(args, 5u64, 2i64),
+                cli_arg_str(args, 0u64, "freewill"),
+                cli_arg_str(args, 1u64, "probe"),
+                cli_arg_str(args, 2u64, "http"),
+                cli_arg_str(args, 3u64, "mock://ok"),
+                cli_arg_i64(args, 4u64, 500i64),
+                cli_arg_i64(args, 5u64, 2i64),
                 arg_bool(args, 6u64),
-                arg_or(args, 7u64, ""),
+                cli_arg_str(args, 7u64, ""),
             )?
             std.json.encode(p)
         } catch {
-            HealthError { message } => err_json(message)
-            e => err_json("${e}")
+            HealthError { message } => cli_err_json(message)
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "probe-list" {
-        let out = try { std.json.encode(list_health_probes(mut db, arg_or(args, 0u64, ""))?) } catch { e => err_json("${e}") }
+        let out = try { std.json.encode(list_health_probes(mut db, cli_arg_str(args, 0u64, ""))?) } catch { e => cli_err_json("${e}") }
         return .Some(out)
     }
     if cmd == "probe-run" {
         let out = try {
-            std.json.encode(run_health_probe(mut db, arg_or(args, 0u64, ""), now_ms())?)
+            std.json.encode(run_health_probe(mut db, cli_arg_str(args, 0u64, ""), now_ms())?)
         } catch {
-            HealthError { message } => err_json(message)
-            e => err_json("${e}")
+            HealthError { message } => cli_err_json(message)
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "incident-list" {
-        let out = try { std.json.encode(list_health_incidents(mut db, arg_or(args, 0u64, ""), arg_bool(args, 1u64))?) } catch { e => err_json("${e}") }
+        let out = try { std.json.encode(list_health_incidents(mut db, cli_arg_str(args, 0u64, ""), arg_bool(args, 1u64))?) } catch { e => cli_err_json("${e}") }
         return .Some(out)
     }
     if cmd == "incident-resolve" {
         let out = try {
-            std.json.encode(resolve_incident(mut db, arg_or(args, 0u64, ""), now_ms())?)
+            std.json.encode(resolve_incident(mut db, cli_arg_str(args, 0u64, ""), now_ms())?)
         } catch {
-            HealthError { message } => err_json(message)
-            e => err_json("${e}")
+            HealthError { message } => cli_err_json(message)
+            e => cli_err_json("${e}")
         }
         return .Some(out)
     }
     if cmd == "rollback-list" {
-        let out = try { std.json.encode(list_rollbacks(mut db, arg_or(args, 0u64, ""))?) } catch { e => err_json("${e}") }
+        let out = try { std.json.encode(list_rollbacks(mut db, cli_arg_str(args, 0u64, ""))?) } catch { e => cli_err_json("${e}") }
         return .Some(out)
     }
     .None
@@ -246,10 +229,10 @@ pub fn dispatch_loops_health(
         return .Some(run_http_server(mut db, host, port))
     }
     if cmd == "http-eval" {
-        let raw = arg_or(args, 0u64, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n")
+        let raw = cli_arg_str(args, 0u64, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n")
         return match move parse_http_request(raw) {
             .Some(req) => .Some(route_http_request(mut db, req, now_ms()).body)
-            .None => .Some(err_json("malformed http request"))
+            .None => .Some(cli_err_json("malformed http request"))
         }
     }
     if dispatch_loops_a(mut db, cmd, args) is .Some(res) {
