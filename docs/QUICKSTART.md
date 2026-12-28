@@ -26,7 +26,8 @@ Expected output includes `"ok":true`, `"sqlite_ok":true`, and `"four_stops_locke
 Point `FREEWILL_DB` at any writable SQLite path (WAL mode and a 5000ms busy timeout are configured automatically):
 
 ```sh
-FREEWILL_DB=/tmp/freewill-demo.db ./build/freewill serve --addr 127.0.0.1:8787
+FREEWILL_DB=/tmp/freewill-demo.db ./build/freewill serve --host 127.0.0.1 --port 8787
+# Shorthand equivalent: --addr 127.0.0.1:8787
 ```
 
 Verify the live pulse endpoint:

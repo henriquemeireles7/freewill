@@ -363,3 +363,65 @@ test "negative security: hostile billing support payload cannot bypass Four-Stop
         assert json_get_i64(ing.body, "rejected", 0i64) == 2i64
     }
 }
+
+test "parse_serve_args supports --host/--port/--addr and rejects unknown or malformed flags" {
+    let empty: Vec<str> = []
+    let (h0, p0) = parse_serve_args(empty.view_of())?
+    assert h0 == "127.0.0.1"
+    assert p0 == 8787u16
+
+    let hp: Vec<str> = ["--host", "0.0.0.0", "--port", "9000"]
+    let (h1, p1) = parse_serve_args(hp.view_of())?
+    assert h1 == "0.0.0.0"
+    assert p1 == 9000u16
+
+    let hp_eq: Vec<str> = ["--host=localhost", "--port=8888"]
+    let (h2, p2) = parse_serve_args(hp_eq.view_of())?
+    assert h2 == "localhost"
+    assert p2 == 8888u16
+
+    let addr_sp: Vec<str> = ["--addr", "0.0.0.0:9000"]
+    let (h3, p3) = parse_serve_args(addr_sp.view_of())?
+    assert h3 == "0.0.0.0"
+    assert p3 == 9000u16
+
+    let addr_eq: Vec<str> = ["--addr=127.0.0.1:8787"]
+    let (h4, p4) = parse_serve_args(addr_eq.view_of())?
+    assert h4 == "127.0.0.1"
+    assert p4 == 8787u16
+
+    let addr_lh: Vec<str> = ["--addr", "localhost:9123", "--port", "9124"]
+    let (h5, p5) = parse_serve_args(addr_lh.view_of())?
+    assert h5 == "localhost"
+    assert p5 == 9124u16
+
+    let bad_cases: Vec<Vec<str>> = [
+        ["--bogus"],
+        ["--bind", "0.0.0.0:9000"],
+        ["127.0.0.1:8787"],
+        ["--host"],
+        ["--port"],
+        ["--addr"],
+        ["--port", "0"],
+        ["--port", "65536"],
+        ["--port=abc"],
+        ["--addr", "127.0.0.1"],
+        ["--addr", ":8787"],
+        ["--addr", "127.0.0.1:0"],
+        ["--addr", "127.0.0.1:70000"],
+        ["--addr", "127.0.0.1:abc"],
+        ["--addr", "[::1]:8787"],
+        ["--addr", "bogus.invalid:8787"],
+        ["--host", "bogus.invalid"],
+        ["--host="],
+    ]
+    for c in bad_cases {
+        let failed = try {
+            let _ = parse_serve_args(c.view_of())?
+            false
+        } catch {
+            ServeArgError { message } => !message.is_empty()
+        }
+        assert failed
+    }
+}

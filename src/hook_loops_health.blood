@@ -188,32 +188,82 @@ priv fn dispatch_health(
     .None
 }
 
-priv fn parse_serve_port(raw: str, fallback: u16) -> u16 {
-    let n = try { std.num.parse_u64(raw.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return fallback }
-    if n == 0u64 || n > 65535u64 { return fallback }
+@derive(Eq, Show)
+pub struct ServeArgError {
+    pub message: str
+}
+
+priv fn parse_serve_port(raw: str) -> u16 fails { ServeArgError } {
+    let trimmed = raw.trim()
+    let n = try { std.num.parse_u64(trimmed)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ServeArgError { message: "invalid serve port '${trimmed}' (expected 1..65535)" }
+    }
+    if n == 0u64 || n > 65535u64 {
+        fail ServeArgError { message: "invalid serve port '${trimmed}' (expected 1..65535)" }
+    }
     n.to_u16()
 }
 
-pub fn parse_serve_args(args: [str]) -> (str, u16) {
+priv fn validate_serve_host(raw: str) -> str fails { ServeArgError } {
+    let h = raw.trim()
+    let lower = ascii_lower(h.clone())
+    if lower == "localhost" { return "localhost" }
+    if bloodkit.http.parse_ipv4_strict(h.clone()) is .Some(_) { return h }
+    fail ServeArgError { message: "invalid serve host '${h}' (expected IPv4 address or localhost)" }
+}
+
+priv fn parse_serve_addr(raw: str) -> (str, u16) fails { ServeArgError } {
+    let s = raw.trim()
+    let colon = try { s.find(":")? } catch {
+        std.NotFound { .. } => fail ServeArgError { message: "invalid --addr '${s}' (expected host:port)" }
+    }
+    let host_part = s[0u64..colon].clone()
+    let port_part = s[(colon + 1u64)..s.len()].clone()
+    if port_part.contains(":") {
+        fail ServeArgError { message: "invalid --addr '${s}' (expected IPv4 host:port or localhost:port)" }
+    }
+    let host = validate_serve_host(host_part)?
+    let port = parse_serve_port(port_part)?
+    (host, port)
+}
+
+priv fn next_flag_val(args: [str], i: u64, flag: str) -> str fails { ServeArgError } {
+    if i + 1u64 >= args.len() {
+        fail ServeArgError { message: "missing value for ${flag}" }
+    }
+    args[i + 1u64].clone()
+}
+
+pub fn parse_serve_args(args: [str]) -> (str, u16) fails { ServeArgError } {
     let host = "127.0.0.1"
     let port: u16 = 8787u16
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i].trim()
-        if a == "--host" && i + 1u64 < args.len() {
-            host = args[i + 1u64].trim()
+        if a == "--host" {
+            host = validate_serve_host(next_flag_val(args, i, "--host")?)?
             i += 2u64
         } else if a.starts_with("--host=") {
-            host = a[7u64..a.len()].trim()
+            host = validate_serve_host(a[7u64..a.len()].clone())?
             i += 1u64
-        } else if a == "--port" && i + 1u64 < args.len() {
-            port = parse_serve_port(args[i + 1u64], port)
+        } else if a == "--port" {
+            port = parse_serve_port(next_flag_val(args, i, "--port")?)?
             i += 2u64
         } else if a.starts_with("--port=") {
-            port = parse_serve_port(a[7u64..a.len()], port)
+            port = parse_serve_port(a[7u64..a.len()].clone())?
+            i += 1u64
+        } else if a == "--addr" {
+            let (h, p) = parse_serve_addr(next_flag_val(args, i, "--addr")?)?
+            host = h
+            port = p
+            i += 2u64
+        } else if a.starts_with("--addr=") {
+            let (h, p) = parse_serve_addr(a[7u64..a.len()].clone())?
+            host = h
+            port = p
             i += 1u64
         } else {
-            i += 1u64
+            fail ServeArgError { message: "unknown serve argument '${a}' (supported: --host, --port, --addr)" }
         }
     }
     (host, port)
@@ -225,8 +275,13 @@ pub fn dispatch_loops_health(
     args: [str],
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     if cmd == "serve" {
-        let (host, port) = parse_serve_args(args)
-        return .Some(run_http_server(mut db, host, port))
+        let out = try {
+            let (host, port) = parse_serve_args(args)?
+            run_http_server(mut db, host, port)
+        } catch {
+            ServeArgError { message } => cli_err_json(message)
+        }
+        return .Some(out)
     }
     if cmd == "http-eval" {
         let raw = cli_arg_str(args, 0u64, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n")

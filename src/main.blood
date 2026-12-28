@@ -106,17 +106,37 @@ priv fn extract_db_flags(args: [str]) -> (str, str, Vec<str>) needs { std.sys.En
     (resolved_db, resolved_crm, rest)
 }
 
+priv fn run_serve_command(rest: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let (db_path, crm_db_path, clean_rest) = extract_db_flags(rest)
+    let (host, port) = try {
+        parse_serve_args(clean_rest.view_of())?
+    } catch {
+        ServeArgError { message } => return (cli_err_json(message), 1u8)
+    }
+    match move try open_store_retry(db_path) {
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            match move try open_crm_store_retry(crm_db_path) {
+                .Ok(crm_db) => {
+                    defer bsqlite.Database.close(move crm_db)
+                    let res = run_http_server_with_crm(mut db, mut crm_db, host, port)
+                    let code = if json_get_bool(res.clone(), "ok", false) { 0u8 } else { 1u8 }
+                    (res, code)
+                }
+                .Err(e) => (std.json.encode(ErrorPayload { ok: false, error: "crm db open failed: ${e}" }), 1u8)
+            }
+        }
+        .Err(e) => (std.json.encode(ErrorPayload { ok: false, error: "${e}" }), 1u8)
+    }
+}
+
 priv fn run_crm_attached_command(
-    mut db: bsqlite.Database, cmd: str, crm_db_path: str, clean_rest: [str],
+    mut db: bsqlite.Database, cmd: str, crm_db_path: str,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio } {
-    if cmd != "serve" && cmd != "mcp" && cmd != "bench-crm" { return .None }
+    if cmd != "mcp" && cmd != "bench-crm" { return .None }
     match move try open_crm_store_retry(crm_db_path) {
         .Ok(crm_db) => {
             defer bsqlite.Database.close(move crm_db)
-            if cmd == "serve" {
-                let (host, port) = parse_serve_args(clean_rest)
-                return .Some(run_http_server_with_crm(mut db, mut crm_db, host, port))
-            }
             if cmd == "mcp" {
                 run_mcp_stdio_with_crm(mut db, mut crm_db)
                 return .Some("")
@@ -131,7 +151,7 @@ priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys
     let (db_path, crm_db_path, clean_rest) = extract_db_flags(rest)
     match move try open_store_retry(db_path) {
         .Ok(db) => {
-            let out = if run_crm_attached_command(mut db, cmd.clone(), crm_db_path, clean_rest.view_of()) is .Some(res) {
+            let out = if run_crm_attached_command(mut db, cmd.clone(), crm_db_path) is .Some(res) {
                 res
             } else if cmd == "pulse" {
                 try { std.json.encode(build_pulse(mut db, now_ms())?) } catch { e => std.json.encode(ErrorPayload { ok: false, error: "${e}" }) }
@@ -160,10 +180,15 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let cmd = if args.len() > 0u64 { args[0u64].clone() } else { "" }
         let rest: Vec<str> = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
+        let exit_code: u8 = 0u8
         let out = if cmd == "doctor" {
             "${doctor_json()}\n"
         } else if cmd.is_empty() || cmd == "--version" || cmd == "version" {
             "${version_str()}\n"
+        } else if cmd == "serve" {
+            let (res, code) = run_serve_command(rest.view_of())
+            exit_code = code
+            if res.is_empty() { "" } else { "${res}\n" }
         } else if dispatch_ui_check(cmd, rest.view_of()) is .Some(ui_out) {
             "${ui_out}\n"
         } else {
@@ -173,6 +198,6 @@ pub fn main() -> u8 {
         if !out.is_empty() {
             let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out))
         }
-        0u8
+        exit_code
     }
 }

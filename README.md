@@ -14,7 +14,7 @@ Requires Blood toolchain `0.0.23` (`blood --version`).
 git clone https://github.com/henriquemeireles7/freewill.git && cd freewill
 blood check && blood test && blood build -o build/freewill
 ./build/freewill doctor --json
-FREEWILL_DB=./freewill.db ./build/freewill serve --addr 127.0.0.1:8787
+FREEWILL_DB=./freewill.db ./build/freewill serve --host 127.0.0.1 --port 8787
 # Or attach as a stdio MCP server:
 # FREEWILL_DB=./freewill.db ./build/freewill mcp
 ```
