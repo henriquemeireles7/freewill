@@ -483,8 +483,17 @@ pub fn record_meta_review(
     }
 }
 
+priv fn check_approval_digest_unused(mut db: bsqlite.Database, tok_digest: str) needs { std.sys.Fs } fails { bsqlite.Error, Gen3Error } {
+    let rep_p: Vec<bsqlite.OwnedVal> = [sql_text(tok_digest)]
+    let rep = db.query_params("SELECT COUNT(*) FROM fw_approvals WHERE approval_token = ?1", rep_p.view_of())?
+    if !rep.rows.is_empty() && row_i64(rep.rows[0u64], 0u64) > 0i64 {
+        fail Gen3Error { message: "approval_token replay rejected" }
+    }
+}
+
 priv fn verify_and_hash_fresh_approval_token_with_secret(
     mut db: bsqlite.Database,
+    scope_id: str,
     approval_token: str,
     configured_secret: str,
     require_server_secret: bool,
@@ -497,15 +506,13 @@ priv fn verify_and_hash_fresh_approval_token_with_secret(
     if tok_trim.len() < MIN_APPROVAL_TOKEN_LEN || !is_strong_approval_token(tok_trim) {
         fail Gen3Error { message: "approved decision requires strong approval_token (min 8 non-trivial chars)" }
     }
-    if !secret_trim.is_empty() && !ct_eq(tok_trim, secret_trim) {
-        fail Gen3Error { message: "approval_token verification failed" }
+    let tok_digest = match match_approval_secret(tok_trim, secret_trim) {
+        .Rejected => fail Gen3Error { message: "approval_token verification failed" }
+        .MatchedWithNonce => "hmac:${hmac_sha256_hex(secret_trim, tok_trim)[0u64..32u64]}"
+        .MatchedFixed => "hmac:${hmac_sha256_hex(secret_trim, "${scope_id}:${tok_trim}")[0u64..32u64]}"
+        .NotConfigured => "sha256:${sha256_short(tok_trim, 32u64)}"
     }
-    let tok_digest = "sha256:${sha256_short(tok_trim, 32u64)}"
-    let rep_p: Vec<bsqlite.OwnedVal> = [sql_text(tok_digest.clone())]
-    let rep = db.query_params("SELECT COUNT(*) FROM fw_approvals WHERE approval_token = ?1", rep_p.view_of())?
-    if !rep.rows.is_empty() && row_i64(rep.rows[0u64], 0u64) > 0i64 {
-        fail Gen3Error { message: "approval_token replay rejected" }
-    }
+    check_approval_digest_unused(mut db, tok_digest.clone())?
     tok_digest
 }
 
@@ -528,7 +535,7 @@ pub fn decide_approval_with_secret(
         fail Gen3Error { message: "decided_by is required" }
     }
     let tok_digest = if dec == "approved" {
-        verify_and_hash_fresh_approval_token_with_secret(mut db, approval_token, configured_secret, require_server_secret)?
+        verify_and_hash_fresh_approval_token_with_secret(mut db, approval_id, approval_token, configured_secret, require_server_secret)?
     } else {
         ""
     }
@@ -570,7 +577,7 @@ pub fn decide_approval_with_secret(
         title: title,
         detail: detail,
         status: dec,
-        approval_token: tok_digest,
+        approval_token: "",
         decided_by: clean_who,
         created_ms: created_ms,
         decided_ms: now,
@@ -615,7 +622,7 @@ pub fn consume_standalone_approval_token_strict(
     now: i64,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Gen3Error } {
     let secret = (std.sys.Env.var("FREEWILL_APPROVAL_TOKEN") ?? "").trim()
-    let tok_digest = verify_and_hash_fresh_approval_token_with_secret(mut db, approval_token, secret, require_server_secret)?
+    let tok_digest = verify_and_hash_fresh_approval_token_with_secret(mut db, ref_id, approval_token, secret, require_server_secret)?
     let clean_who = sanitize_text(if decided_by.trim().is_empty() { "founder" } else { decided_by.clone() }, 128u64)
     let id = make_id("apr")
     let ins: Vec<bsqlite.OwnedVal> = [
@@ -694,9 +701,9 @@ pub fn list_approvals(
     validate_gen3_project(project_id)?
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone())]
     let sql = if only_pending {
-        "SELECT id, project_id, finding_id, action_kind, title, detail, status, approval_token, decided_by, created_ms, decided_ms FROM fw_approvals WHERE project_id = ?1 AND status = 'pending' ORDER BY created_ms DESC"
+        "SELECT id, project_id, finding_id, action_kind, title, detail, status, decided_by, created_ms, decided_ms FROM fw_approvals WHERE project_id = ?1 AND status = 'pending' ORDER BY created_ms DESC"
     } else {
-        "SELECT id, project_id, finding_id, action_kind, title, detail, status, approval_token, decided_by, created_ms, decided_ms FROM fw_approvals WHERE project_id = ?1 ORDER BY created_ms DESC"
+        "SELECT id, project_id, finding_id, action_kind, title, detail, status, decided_by, created_ms, decided_ms FROM fw_approvals WHERE project_id = ?1 ORDER BY created_ms DESC"
     }
     let rs = db.query_params(sql, p.view_of())?
     let out: Vec<ApprovalRecord> = []
@@ -709,10 +716,10 @@ pub fn list_approvals(
             title: row_str(row, 4u64),
             detail: row_str(row, 5u64),
             status: row_str(row, 6u64),
-            approval_token: row_str(row, 7u64),
-            decided_by: row_str(row, 8u64),
-            created_ms: row_i64(row, 9u64),
-            decided_ms: row_i64(row, 10u64),
+            approval_token: "",
+            decided_by: row_str(row, 7u64),
+            created_ms: row_i64(row, 8u64),
+            decided_ms: row_i64(row, 9u64),
         })
     }
     out

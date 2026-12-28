@@ -183,6 +183,47 @@ pub fn is_strong_approval_token(token: str) -> bool {
     distinct >= 4u64
 }
 
+@derive(Eq, Show)
+pub enum ApprovalSecretMatch {
+    NotConfigured,
+    MatchedFixed,
+    MatchedWithNonce,
+    Rejected,
+}
+
+/// Validates a per-click nonce suffix (`<secret>.<nonce>`): 4..=96 printable non-space ASCII bytes, >= 3 distinct.
+pub fn is_valid_approval_nonce(nonce: str) -> bool {
+    let n = nonce.trim()
+    if n.len() < 4u64 || n.len() > 96u64 { return false }
+    let seen: [bool; 128] = [false; 128]
+    let distinct: u64 = 0u64
+    for i in 0u64..n.len() {
+        let b = n.byte(i)
+        if b <= 32u8 || b >= 127u8 { return false }
+        let idx = b.to_u64()
+        if !seen[idx] { seen[idx] = true; distinct += 1u64 }
+    }
+    distinct >= 3u64
+}
+
+/// Constant-time verification of an approval token against a configured FREEWILL_APPROVAL_TOKEN.
+/// Supports both `<secret>.<nonce>` (global single-use replay protection) and exact `<secret>` (per-approval scoped).
+pub fn match_approval_secret(token: str, expected: str) -> ApprovalSecretMatch {
+    let exp = expected.trim()
+    if exp.is_empty() { return .NotConfigured }
+    let tok = token.trim()
+    if ct_eq(tok, exp) { return .MatchedFixed }
+    let elen = exp.len()
+    if tok.len() >= elen + 5u64 && tok.byte(elen) == '.' {
+        let prefix = tok[0u64..elen].clone()
+        let nonce = tok[(elen + 1u64)..tok.len()].clone()
+        if ct_eq(prefix, exp) && is_valid_approval_nonce(nonce) {
+            return .MatchedWithNonce
+        }
+    }
+    .Rejected
+}
+
 @inline
 priv fn is_secret_dash_prefix(bs: [u8], i: u64) -> bool {
     if i < 2u64 { return false }

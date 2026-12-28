@@ -105,8 +105,14 @@ test "sec-03: four-stops defeats mixed case, NUL padding, homoglyphs, token repl
 
         let ok_ap = decide_approval(mut db, smuggled_heal.approval_id, "approved", "founder-secret-99", "founder", now + 20i64)?
         assert ok_ap.status == "approved"
-        assert !ok_ap.approval_token.contains("founder-secret-99")
-        assert ok_ap.approval_token.starts_with("sha256:")
+        // Response omits both plaintext and hash digest; DB stores non-plaintext sha256 digest.
+        assert ok_ap.approval_token.is_empty()
+        let db_chk: Vec<bsqlite.OwnedVal> = [sql_text(smuggled_heal.approval_id.clone())]
+        let db_rs = db.query_params("SELECT approval_token FROM fw_approvals WHERE id = ?1", db_chk.view_of())?
+        assert db_rs.rows.len() == 1u64
+        let stored_tok = row_str(db_rs.rows[0u64], 0u64)
+        assert !stored_tok.contains("founder-secret-99")
+        assert stored_tok.starts_with("sha256:")
 
         let second = route_gen3_finding(
             mut db, "eddy", "billing", "Second payout", 3i64, true, "payout", "", false, "batch 2", now + 30i64,
@@ -579,5 +585,61 @@ test "sec-15: MCP callers cannot self-approve Four-Stops gates without server-co
 
         let ok_sec = decide_approval_with_secret(mut db, fnd.approval_id, "approved", "srv-fourstops-secret-42", "founder", "srv-fourstops-secret-42", true, now + 20i64)?
         assert ok_sec.status == "approved"
+    }
+}
+
+test "sec-16: fixed FREEWILL_APPROVAL_TOKEN and <secret>.<nonce> allow multiple approvals while omitting digests" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_760_000_700_000i64
+        let secret = "srv-fixed-secret-99"
+
+        // 1. Multiple distinct approvals with the same fixed server secret MUST all succeed (cl-4edc).
+        let f1 = route_gen3_finding(mut db, "scaly", "billing", "Refund #1", 4i64, true, "refund", "", false, "dup 1", now)?
+        let f2 = route_gen3_finding(mut db, "scaly", "billing", "Refund #2", 4i64, true, "refund", "", false, "dup 2", now + 1i64)?
+        let a1 = decide_approval_with_secret(mut db, f1.approval_id, "approved", secret, "founder", secret, true, now + 10i64)?
+        let a2 = decide_approval_with_secret(mut db, f2.approval_id, "approved", secret, "founder", secret, true, now + 11i64)?
+        assert a1.status == "approved" && a2.status == "approved"
+        assert a1.approval_token.is_empty() && a2.approval_token.is_empty()
+
+        // 2. <secret>.<nonce> succeeds on distinct nonces and STILL rejects nonce replay.
+        let f3 = route_gen3_finding(mut db, "scaly", "billing", "Refund #3", 4i64, true, "refund", "", false, "dup 3", now + 20i64)?
+        let f4 = route_gen3_finding(mut db, "scaly", "billing", "Refund #4", 4i64, true, "refund", "", false, "dup 4", now + 21i64)?
+        let a3 = decide_approval_with_secret(mut db, f3.approval_id, "approved", "${secret}.click-aaa1", "founder", secret, true, now + 30i64)?
+        assert a3.status == "approved" && a3.approval_token.is_empty()
+
+        let nonce_replay_blocked = try {
+            let _ = decide_approval_with_secret(mut db, f4.approval_id, "approved", "${secret}.click-aaa1", "founder", secret, true, now + 31i64)?
+            false
+        } catch { Gen3Error { .. } => true, _ => false }
+        assert nonce_replay_blocked
+
+        let short_nonce_blocked = try {
+            let _ = decide_approval_with_secret(mut db, f4.approval_id, "approved", "${secret}.ab", "founder", secret, true, now + 32i64)?
+            false
+        } catch { Gen3Error { .. } => true, _ => false }
+        assert short_nonce_blocked
+
+        let a4 = decide_approval_with_secret(mut db, f4.approval_id, "approved", "${secret}.click-bbb2", "founder", secret, true, now + 33i64)?
+        assert a4.status == "approved" && a4.approval_token.is_empty()
+
+        // 3. GET /api/approvals and list_approvals MUST NOT expose token digests or plaintext.
+        let listed = list_approvals(mut db, "scaly", false)?
+        assert listed.len() == 4u64
+        for rec in listed { assert rec.approval_token.is_empty() }
+        let http_apprs = route_http_request(mut db, mk_req("GET", "/api/approvals", "project_id=scaly", ""), now + 40i64)
+        assert http_apprs.status == 200u16
+        assert !http_apprs.body.contains("sha256:")
+        assert !http_apprs.body.contains("hmac:")
+        assert !http_apprs.body.contains(secret)
+
+        // 4. DB stores keyed hmac: digest (not plaintext, not raw unsalted sha256).
+        let db_p: Vec<bsqlite.OwnedVal> = [sql_text(f1.approval_id.clone())]
+        let db_r = db.query_params("SELECT approval_token FROM fw_approvals WHERE id = ?1", db_p.view_of())?
+        assert db_r.rows.len() == 1u64
+        let stored = row_str(db_r.rows[0u64], 0u64)
+        assert stored.starts_with("hmac:")
+        assert !stored.contains(secret)
     }
 }
