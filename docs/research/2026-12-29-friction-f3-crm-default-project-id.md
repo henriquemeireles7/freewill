@@ -45,7 +45,7 @@ VERIFIED — All 6 CRM API entry points silently fall back to `"freewill"` when 
 
 ## Decision
 
-Do it — ship `cl-1671` (in progress as adopt-infra Ship #3): require an explicit valid `project_id` on every CRM HTTP and MCP write (400 / JSON-RPC error with what/why/fix when omitted), turning `P-02` from BROKEN to HOLDS and `G-02` from 6 to 0.
+Do it — shipped in `cb26ed5` (`cl-1671`, adopt-infra Ship #3): all 45 CRM HTTP POST write endpoints and 24 stdio MCP CRM write tools now require an explicit valid `project_id` (`400 project_required` + hint when omitted), turning `P-02` from BROKEN to HOLDS and `G-02` from 6 to 0.
 
 ## Lesson encoded
 

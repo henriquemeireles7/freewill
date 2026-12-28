@@ -1,11 +1,11 @@
 {
   "date": "2026-12-29",
-  "repo": "wt-cl3d38-foundation-audit-4d6b80f-1798500284",
+  "repo": "wt-cl0c08-gdpr-hardening3-3be26fa-1798494372",
   "layer": null,
-  "head": "4d6b80fc68",
+  "head": "cb26ed594f",
   "findings": [
     {
-      "fp": "00bec20cfb",
+      "fp": "2782845861",
       "kind": "goal-missed",
       "score": 60,
       "title": "G-04 Dotted MCP tool names (freewill.*) in tools/list: 43 tools vs target 0 (down is better)",
@@ -14,7 +14,7 @@
       "fix": "empirical-research skill: hypothesis -> smallest change -> re-measure"
     },
     {
-      "fp": "1144c0fff6",
+      "fp": "2d2eb7ec6d",
       "kind": "goal-missed",
       "score": 60,
       "title": "G-07 Local compatibility shims (TEMP) awaiting upstream shared packages: 2 shims vs target 0 (down is better)",
@@ -23,25 +23,7 @@
       "fix": "empirical-research skill: hypothesis -> smallest change -> re-measure"
     },
     {
-      "fp": "5dde550e62",
-      "kind": "goal-missed",
-      "score": 60,
-      "title": "G-02 CRM HTTP/MCP write paths silently defaulting project_id to freewill: 6 sites vs target 0 (down is better)",
-      "where": "docs/goals.md",
-      "evidence": "$ awk '/d_str\\([^,]+,[[:space:]]*\"project_id\",[[:space:]]*\"freewill\"\\)/{c++} END{print c+0}' src/crm*_api.blood",
-      "fix": "empirical-research skill: hypothesis -> smallest change -> re-measure"
-    },
-    {
-      "fp": "ca8c35b791",
-      "kind": "goal-missed",
-      "score": 60,
-      "title": "G-06 Shared-stack dependency commits behind upstream main: 27 commits vs target 0 (down is better)",
-      "where": "docs/goals.md",
-      "evidence": "$ out=$(clot fleet deps --repo freewill --max-behind 0 --json); printf '%s' \"$out\" | jq -e '[.pins[].commits_behind] | add // 0'",
-      "fix": "empirical-research skill: hypothesis -> smallest change -> re-measure"
-    },
-    {
-      "fp": "e230459d44",
+      "fp": "324fe076e9",
       "kind": "goal-missed",
       "score": 60,
       "title": "G-03 Non-test exec(\"COMMIT\") sites without rollback-on-commit-failure guard: 21 sites vs target 0 (down is better)",
@@ -50,30 +32,30 @@
       "fix": "empirical-research skill: hypothesis -> smallest change -> re-measure"
     },
     {
-      "fp": "3beff5d742",
+      "fp": "b1b52a66fb",
+      "kind": "goal-missed",
+      "score": 60,
+      "title": "G-06 Shared-stack dependency commits behind upstream main: 27 commits vs target 0 (down is better)",
+      "where": "docs/goals.md",
+      "evidence": "$ out=$(clot fleet deps --repo freewill --max-behind 0 --json); printf '%s' \"$out\" | jq -e '[.pins[].commits_behind] | add // 0'",
+      "fix": "empirical-research skill: hypothesis -> smallest change -> re-measure"
+    },
+    {
+      "fp": "90f6394ba2",
       "kind": "duplication",
       "score": 39,
-      "title": "7.7% duplicated tokens",
+      "title": "7.8% duplicated tokens",
       "where": "clot dup",
       "evidence": "web/crm.js:2 = src/web_assets_crm_js.blood:5 (12546 tok)\nweb/app.js:2 = src/web_assets_js.blood:5 (6232 tok)\nsrc/http_conn_tests.blood:55 = src/http_conn_tests.blood:38 (168 tok)\nsrc/http_conn_tests.blood:179 = src/http_conn_tests.blood:143 (122 tok)\nsrc/http_conn_tests.blood:235 = src/http_conn_tests.blood:143 (120 tok)",
       "fix": "extract once, at the lowest layer that owns it"
     },
     {
-      "fp": "4aeccf1068",
-      "kind": "principle",
-      "score": 30,
-      "title": "P-02 Never silently default project_id on CRM writes is broken",
-      "where": "repo",
-      "evidence": "$ ! grep -En 'd_str\\([^,]+,[[:space:]]*\"project_id\",[[:space:]]*\"freewill\"\\)' src/crm*_api.blood\nsrc/crm_accounts_api.blood:602:    let proj = d_str(a, \"project_id\", \"freewill\")\nsrc/crm_api.blood:48:    d_str(c, \"project_id\", \"freewill\")\nsrc/crm_api.blood:344:    let proj = d_str(args, \"project_id\", \"freewill\")\nsrc/crm_api.blood:402:    let proj = d_str(args, \"project_id\", \"freewill\")\nsrc/crm_sales_api.blood:344:    let proj = d_str(args, \"project_id\", \"freewill\")\nsrc/crm_support_api.blood:672:    let proj = d_str(args, \"project_id\", \"freewill\")",
-      "fix": "restore the principle or, if the principle is wrong, change it through the design-principles skill"
-    },
-    {
-      "fp": "ea5e47b935",
+      "fp": "d7c1511431",
       "kind": "flaky",
       "score": 10,
       "title": "flaky gate step build",
       "where": "clot flaky",
-      "evidence": "{\"step\":\"build\",\"runs\":43,\"fails\":0,\"flakes\":1,\"rate\":2.3255813953488373,\"last_flake_s\":1798497943,\"advice\":\"flaky: add retries or fix it\"}",
+      "evidence": "{\"step\":\"build\",\"runs\":45,\"fails\":0,\"flakes\":1,\"rate\":2.2222222222222223,\"last_flake_s\":1798497943,\"advice\":\"flaky: add retries or fix it\"}",
       "fix": "fix the flake's cause; do not quarantine without a card"
     }
   ],
@@ -90,8 +72,8 @@
     {
       "id": "G-02",
       "subsystem": "crm tenant isolation",
-      "verdict": "MISSED",
-      "value": 6,
+      "verdict": "MET",
+      "value": 0,
       "target": 0,
       "unit": "sites",
       "northStar": false
@@ -145,7 +127,7 @@
       "id": "G-08",
       "subsystem": "verification suite",
       "verdict": "MET",
-      "value": 171,
+      "value": 175,
       "target": 160,
       "unit": "tests",
       "northStar": false
