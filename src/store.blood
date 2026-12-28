@@ -25,22 +25,37 @@ priv fn ensure_tasks_decision_id_column(mut db: bsqlite.Database) needs { std.sy
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_fw_tasks_decision ON fw_tasks(decision_id)")?
 }
 
+priv fn upgrade_read_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        CREATE INDEX IF NOT EXISTS idx_fw_runs_recent ON fw_workflow_runs(started_ms DESC,id);
+        CREATE INDEX IF NOT EXISTS idx_fw_runs_history ON fw_workflow_runs(workflow_id,started_ms DESC,id);
+        CREATE INDEX IF NOT EXISTS idx_fw_retry_due ON fw_workflow_runs(status,next_retry_ms);
+        CREATE INDEX IF NOT EXISTS idx_fw_cron_due ON fw_workflows(trigger_kind,paused,next_run_ms);
+        CREATE INDEX IF NOT EXISTS idx_fw_status_recent ON fw_tasks(status,priority DESC,updated_ms DESC);
+    """)?
+    let _ = db.exec("PRAGMA user_version = 4")?
+}
+
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let uv = db.query("PRAGMA user_version")?
     let ver = if !uv.rows.is_empty() { row_i64(uv.rows[0u64], 0u64) } else { 0i64 }
-    if ver >= 3i64 {
+    if ver >= 4i64 {
+        return
+    }
+    if ver == 3i64 {
+        upgrade_read_indexes(mut db)?
         return
     }
     if ver == 2i64 {
         let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_fw_tasks_prio ON fw_tasks(priority DESC, updated_ms DESC)")?
-        let _ = db.exec("PRAGMA user_version = 3")?
+        upgrade_read_indexes(mut db)?
         return
     }
     let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('fw_workflows','fw_tasks','fw_otel_spans','fw_experiments','fw_gen3_findings','fw_health_probes','fw_rollbacks','fw_decisions','fw_decision_options','fw_decision_votes','fw_taste_rules','fw_decision_settings','fw_commit_receipts')) OR (type = 'index' AND name IN ('idx_fw_spans_rollup','idx_fw_tasks_proj_prio','idx_fw_ledger_proj_fp','idx_fw_approvals_tok','idx_fw_dec_status_decided'))")?
     if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 18i64 {
         ensure_tasks_decision_id_column(mut db)?
         let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_fw_tasks_prio ON fw_tasks(priority DESC, updated_ms DESC)")?
-        let _ = db.exec("PRAGMA user_version = 3")?
+        upgrade_read_indexes(mut db)?
         return
     }
     let ddl = """
@@ -441,7 +456,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     """
     let _ = db.exec(ddl)?
     ensure_tasks_decision_id_column(mut db)?
-    let _ = db.exec("PRAGMA user_version = 3")?
+    upgrade_read_indexes(mut db)?
 }
 
 pub fn open_db_base(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {

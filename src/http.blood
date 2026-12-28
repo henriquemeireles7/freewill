@@ -67,7 +67,14 @@ priv struct HeadScan {
     too_large: bool = false
 }
 
-priv struct IdleConn { raw: i32, since_ms: i64, reqs: u32 = 0u32 }
+priv struct IdleConn {
+    raw: i32
+    since_ms: i64
+    reqs: u32 = 0u32
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    hdr_end: u64 = 0u64
+    scan: HeadScan = HeadScan {}
+}
 
 // ---------------------------------------------------------------------------
 // Response Builders & Wire Framing
@@ -361,16 +368,15 @@ priv fn recv_upto_deadline(
         match got {
             .Ok(n) => return n.to_i64()
             .Err(std.sys.IoError { kind, .. }) => {
-                if kind is .WouldBlock {
-                    if now_ms() >= deadline_ms { return -1i64 }
-                    if spins >= 64u64 {
-                        let wait_ns: u64 = if spins < 80u64 { 25_000u64 } else if spins < 96u64 { 150_000u64 } else { 1_000_000u64 }
-                        std.time.sleep(std.time.nanos(wait_ns))
-                    }
-                    spins += 1u64
-                    continue
+                if !(kind is .WouldBlock) { return 0i64 }
+                if deadline_ms == 0i64 { return -2i64 }
+                if now_ms() >= deadline_ms { return -1i64 }
+                if spins >= 64u64 {
+                    let wait_ns: u64 = if spins < 80u64 { 25_000u64 } else if spins < 96u64 { 150_000u64 } else { 1_000_000u64 }
+                    std.time.sleep(std.time.nanos(wait_ns))
                 }
-                return 0i64
+                spins += 1u64
+                continue
             }
         }
     }
@@ -409,27 +415,8 @@ priv fn step_http_headers(
     .NeedMore
 }
 
-priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Option<HttpRequest>, HttpResponse> needs { std.sys.Net, std.sys.Clock } {
-    let _nb = try std.sys.Net.set_nonblocking(fd, true)
-    let deadline = now_ms() + HTTP_READ_TIMEOUT_MS
-    let buf = std.bytes.Bytes.with_capacity(4096u64)
-    let hdr_end: u64 = 0u64
-    let hdr_block = ""
-    let scan = HeadScan {}
-    let have_headers = false
-    let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
-    loop {
-        if buf.len() >= max_total { return .Err(http_error(413u16, "Request too large")) }
-        let space = max_total - buf.len()
-        let n = recv_upto_deadline(fd, mut buf, if space > 32_768u64 { 32_768u64 } else { space }, deadline)
-        if n < 0i64 { return .Err(http_error(408u16, "Request read timed out")) }
-        if n == 0i64 { break }
-        match step_http_headers(buf, cfg, mut hdr_end, mut hdr_block, mut scan, mut have_headers) {
-            .Ready => break
-            .Err(e) => return .Err(e)
-            .NeedMore => {}
-        }
-    }
+priv fn finish_read(buf: std.bytes.Bytes, hdr_end: u64, scan: HeadScan, cfg: HttpServerConfig) -> Result<Option<HttpRequest>, HttpResponse> {
+    let have_headers = hdr_end != 0u64
     if buf.is_empty() { return .Ok(.None) }
     if !have_headers { return .Err(http_error(400u16, "Malformed HTTP request")) }
     if scan.has_cl && buf.len() < hdr_end + scan.clen { return .Err(http_error(400u16, "Incomplete HTTP request body")) }
@@ -442,6 +429,38 @@ priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Op
         }
         .None => .Err(http_error(400u16, "Malformed HTTP request"))
     }
+}
+
+priv fn read_piece(fd: std.os.Fd, mut state: IdleConn, cfg: HttpServerConfig, blocking: bool) -> ReadStep needs { std.sys.Net, std.sys.Clock } {
+    let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
+    if state.buf.len() >= max_total { return .Err(http_error(413u16, "Request too large")) }
+    let space = std.num.min(max_total - state.buf.len(), 32_768u64)
+    let deadline = if blocking { state.since_ms + HTTP_READ_TIMEOUT_MS } else { 0i64 }
+    let n = recv_upto_deadline(fd, mut state.buf, space, deadline)
+    if n == -2i64 { return .NeedMore }
+    if n < 0i64 { return .Err(http_error(408u16, "Request read timed out")) }
+    if n == 0i64 { return .Ready }
+    let have = state.hdr_end != 0u64
+    let hdr = ""
+    let pos = state.hdr_end
+    let scan = state.scan.clone()
+    let step = step_http_headers(state.buf, cfg, mut pos, mut hdr, mut scan, mut have)
+    state.hdr_end = pos
+    state.scan = scan
+    step
+}
+
+priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Option<HttpRequest>, HttpResponse> needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let state = IdleConn { raw: -1i32, since_ms: now_ms() }
+    loop {
+        match read_piece(fd, mut state, cfg, true) {
+            .Ready => break
+            .Err(e) => return .Err(e)
+            .NeedMore => {}
+        }
+    }
+    finish_read(state.buf, state.hdr_end, state.scan, cfg)
 }
 
 priv fn handle_one_http_request(
@@ -467,7 +486,7 @@ priv fn handle_http_conn_close(
     try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
 }
 
-priv fn park_conn(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, reqs: u32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn park_conn(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, move state: IdleConn) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     if idle.len() >= IDLE_CONN_CAP {
         std.sys.Net.close_quiet(move conn)
         return
@@ -476,7 +495,8 @@ priv fn park_conn(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std
     let tok = std.sys.Token { raw: raw.to_u64() + 1u64 }
     let parked = try { std.sys.Poll.register(mut p, raw, tok, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
     if parked {
-        idle.push(IdleConn { raw: raw, since_ms: now_ms(), reqs: reqs })
+        state.raw = raw
+        idle.push(move state)
     } else {
         std.sys.Net.close_quiet(std.os.from_raw(raw))
     }
@@ -484,24 +504,35 @@ priv fn park_conn(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std
 
 priv fn serve_conn_keepalive(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
-    mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, prev_reqs: u32,
+    mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, move state: IdleConn,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
-    let reqs = prev_reqs
-    let burst: u32 = 0u32
-    while burst < 4u32 {
-        let can_ka = reqs + 1u32 < KEEP_ALIVE_MAX_REQS && idle.len() < IDLE_CONN_CAP
-        let keep = handle_one_http_request(mut db, mut crm_db, mut cache, cfg, conn, can_ka)
-        reqs += 1u32
-        burst += 1u32
-        if !keep {
-            try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
-            std.sys.Net.close_quiet(move conn)
+    if state.buf.is_empty() { state.since_ms = now_ms() }
+    let result: Result<Option<HttpRequest>, HttpResponse> = match read_piece(conn, mut state, cfg, false) {
+        .NeedMore => {
+            park_conn(mut p, mut idle, move conn, move state)
             return
         }
-        let more = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
-        if more == 0u64 { break }
+        .Ready => finish_read(state.buf, state.hdr_end, state.scan, cfg)
+        .Err(e) => .Err(e)
     }
-    park_conn(mut p, mut idle, move conn, reqs)
+    let (res, keep) = match move result {
+        .Ok(.None) => { std.sys.Net.close_quiet(move conn); return }
+        .Ok(.Some(req)) => {
+            let ka = state.reqs + 1u32 < KEEP_ALIVE_MAX_REQS && req.keep_alive
+            (route_http_cached_with_crm(mut db, mut crm_db, mut cache, req, now_ms()), ka)
+        }
+        .Err(err_res) => (err_res, false)
+    }
+    let sent = try { send_http_response(conn, res, keep)?; true } catch { std.sys.IoError { .. } => false }
+    if sent && keep {
+        park_conn(mut p, mut idle, move conn, IdleConn { raw: -1i32, since_ms: now_ms(), reqs: state.reqs + 1u32 })
+    } else {
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn read_budget(state: IdleConn) -> i64 {
+    if state.buf.is_empty() { IDLE_CONN_MAX_MS } else { HTTP_READ_TIMEOUT_MS }
 }
 
 priv fn idle_index(idle: [IdleConn], raw: i32) -> Option<u64> {
@@ -513,35 +544,37 @@ priv fn idle_expired(idle: [IdleConn], now: i64) -> Vec<i32> {
     let out = Vec.new<i32>()
     let over = if idle.len() > IDLE_CONN_CAP { idle.len() - IDLE_CONN_CAP } else { 0u64 }
     for i in 0u64..idle.len() {
-        if i < over || now - idle[i].since_ms >= IDLE_CONN_MAX_MS { out.push(idle[i].raw) }
+        if i < over || now - idle[i].since_ms >= read_budget(idle[i]) { out.push(idle[i].raw) }
     }
     out
 }
 
 priv fn wait_budget_ns(idle: [IdleConn], now: i64, last_tick: i64) -> u64 {
     let until_tick = std.num.max(1i64, LOOP_TICK_INTERVAL_MS - (now - last_tick))
-    let ms = if idle.is_empty() { until_tick } else { std.num.min(until_tick, std.num.max(1i64, IDLE_CONN_MAX_MS - (now - idle[0u64].since_ms))) }
+    let ms = until_tick
+    for state in idle {
+        ms = std.num.min(ms, std.num.max(1i64, read_budget(state) - (now - state.since_ms)))
+    }
     ms.to_u64() * 1_000_000u64
 }
 
-priv fn drop_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, raw: i32) -> u32 needs { std.sys.Net, std.sys.Poll } {
+priv fn drop_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, raw: i32) -> IdleConn needs { std.sys.Net, std.sys.Poll } {
     try { std.sys.Poll.deregister(mut p, raw)? } catch { std.sys.IoError { .. } => () }
     if idle_index(idle.view_of(), raw) is .Some(i) {
         let removed: Option<IdleConn> = try { .Some(idle.remove(i)?) } catch { std.NotFound { .. } => .None }
-        if removed is .Some(ic) { return ic.reqs }
+        if removed is .Some(ic) { return ic }
     }
-    0u32
+    IdleConn { raw: raw, since_ms: 0i64 }
 }
 
 priv fn take_conn(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
-    let ready = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 1u64 }
-    if ready > 0u64 {
-        serve_conn_keepalive(mut db, mut crm_db, mut cache, cfg, mut p, mut idle, move conn, 0u32)
+    if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move conn)
         return
     }
-    park_conn(mut p, mut idle, move conn, 0u32)
+    park_conn(mut p, mut idle, move conn, IdleConn { raw: -1i32, since_ms: now_ms() })
 }
 
 priv fn background_loop_tick(mut db: bsqlite.Database, mut cache: ServerCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -558,8 +591,8 @@ priv fn serve_poll_event(
     if ev.token.raw != LISTEN_TOKEN {
         let raw = (ev.token.raw - 1u64).to_i32()
         if idle_index(idle.view_of(), raw) is .Some(_) {
-            let prev_reqs = drop_idle(mut p, mut idle, raw)
-            serve_conn_keepalive(mut db, mut crm_db, mut cache, cfg, mut p, mut idle, std.os.from_raw(raw), prev_reqs)
+            let previous = drop_idle(mut p, mut idle, raw)
+            serve_conn_keepalive(mut db, mut crm_db, mut cache, cfg, mut p, mut idle, std.os.from_raw(raw), move previous)
         }
         return true
     }
@@ -599,7 +632,14 @@ priv fn serve_poll_loop(
         for i in 0u64..evs.len() {
             if !serve_poll_event(mut db, mut crm_db, mut cache, cfg, mut p, mut idle, evs[i], listener) { return true }
         }
-        for raw in idle_expired(idle.view_of(), now_ms()) { let _ = drop_idle(mut p, mut idle, raw); std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        for raw in idle_expired(idle.view_of(), now_ms()) {
+            let expired = drop_idle(mut p, mut idle, raw)
+            let fd = std.os.from_raw(raw)
+            if !expired.buf.is_empty() {
+                let _ = try send_http_response(fd, http_error(408u16, "Request read timed out"), false)
+            }
+            std.sys.Net.close_quiet(move fd)
+        }
         background_loop_tick(mut db, mut cache)
     }
     true

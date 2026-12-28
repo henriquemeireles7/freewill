@@ -178,39 +178,22 @@ pub fn create_task(
 }
 
 priv fn has_dep_path(mut db: bsqlite.Database, start_id: str, target_id: str) -> bool needs { std.sys.Fs } fails { BoardError } {
-    let empty: Vec<bsqlite.OwnedVal> = []
-    let rs = db_query_board(mut db, "SELECT task_id, depends_on_id FROM fw_task_deps", empty.view_of())?
-    if rs.rows.is_empty() { return false }
-    let adj = Map.new<str, Vec<str>>()
-    for row in rs.rows {
-        let from_id = row_str(row, 0u64)
-        let to_id = row_str(row, 1u64)
-        let got = try adj.get(from_id)
-        match got {
-            .Ok(existing) => {
-                let next_list = existing.clone()
-                next_list.push(to_id)
-                let _ = adj.insert(from_id, next_list)
-            }
-            .Err(_) => {
-                let _ = adj.insert(from_id, [to_id])
-            }
-        }
-    }
-    let visited = Set.new<str>()
+    // Expand only reachable tasks via the composite (task_id, depends_on_id) key.
     let queue: Vec<str> = [start_id.clone()]
-    let head: u64 = 0u64
+    let visited = Set.new<str>()
+    let _ = visited.insert(start_id.clone())
+    let head = 0u64
     while head < queue.len() {
         let cur = queue[head].clone()
-        head += 1u64
         if cur == target_id { return true }
-        if visited.contains(cur) { continue }
-        let _ = visited.insert(cur.clone())
-        let nbrs_res = try adj.get(cur)
-        if nbrs_res is .Ok(nbrs) {
-            for nxt in nbrs {
-                if !visited.contains(nxt) { queue.push(nxt.clone()) }
-            }
+        head += 1u64
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(cur)]
+        let rs = db_query_board(mut db, "SELECT depends_on_id FROM fw_task_deps WHERE task_id = ?1", params.view_of())?
+        for row in rs.rows {
+            let next_id = row_str(row, 0u64)
+            if visited.contains(next_id) { continue }
+            let _ = visited.insert(next_id.clone())
+            queue.push(next_id)
         }
     }
     false

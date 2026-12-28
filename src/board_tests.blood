@@ -256,3 +256,27 @@ test "search_tasks global priority index stays fast on huge board" {
         assert res.tasks[0u64].priority == 99i64
     }
 }
+
+test "v3 upgrade restores workflow indexes and dependency traversal terminates on cycles" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DROP INDEX idx_fw_runs_recent; PRAGMA user_version = 3")?
+        init_schema(mut db)?
+        init_schema(mut db)?
+        let rs = db.query("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('idx_fw_runs_recent','idx_fw_runs_history','idx_fw_retry_due','idx_fw_cron_due','idx_fw_status_recent')")?
+        assert rs.rows.len() == 5u64
+        let _ = db.exec("INSERT INTO fw_task_deps VALUES ('a','b'),('b','c'),('c','a'),('d','e')")?
+        assert has_dep_path(mut db, "a", "c")?
+        assert !has_dep_path(mut db, "c", "e")?
+    }
+}
+
+test "partial requests retain their original read deadline across polls" {
+    let state = IdleConn { raw: 7i32, since_ms: 5i64 }
+    state.buf.push_str("G")
+    let peers: Vec<IdleConn> = [IdleConn { raw: 8i32, since_ms: 4i64 }, state]
+    assert wait_budget_ns(peers.view_of(), 5i64, 5i64) == HTTP_READ_TIMEOUT_MS.to_u64() * 1_000_000u64
+    let expired = idle_expired(peers.view_of(), 5i64 + HTTP_READ_TIMEOUT_MS)
+    assert expired.len() == 1u64 && expired[0u64] == 7i32
+}
