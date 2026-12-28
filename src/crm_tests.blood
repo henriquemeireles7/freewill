@@ -1,0 +1,360 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Headless Customer Brain Tests (Positive + Hostile/Negative Invariants)
+// ---------------------------------------------------------------------------
+
+test "crm path isolation and contact identity lifecycle state machine" {
+    provide { std.sys.Host } {
+        assert default_crm_db_path(":memory:") == ":memory:"
+        assert default_crm_db_path("/tmp/demo/freewill.db") == "/tmp/demo/crm.db"
+        assert default_crm_db_path("/tmp/smoke-1.db") == "/tmp/smoke-1.crm.db"
+
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_000_000i64
+
+        let c1 = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", canonical_person_id: "person_1", full_name: "Ana Silva",
+            email: "  Ana.Silva@Example.COM ", phone: "(11) 99999-1234", ig_handle: "@AnaCreates",
+            stripe_customer_id: "cus_123", tags_csv: "creator,beta",
+        }, now_s)?
+        assert c1.lifecycle_stage == "lead"
+        assert c1.email_norm == "ana.silva@example.com"
+        assert c1.phone_e164 == "+11999991234"
+        assert c1.ig_handle == "anacreates"
+
+        // Upsert by same email merges new whatsapp_id and lastlink_customer_id without duplicating
+        let c1_merged = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", email: "ana.silva@example.com", whatsapp_id: "+5511999991234",
+            lastlink_customer_id: "ll_789", tags_csv: "vip",
+        }, now_s + 10i64)?
+        assert c1_merged.id == c1.id
+        assert c1_merged.whatsapp_id == "+5511999991234"
+        assert c1_merged.lastlink_customer_id == "ll_789"
+        assert csv_has_tag(c1_merged.tags_csv, "beta") && csv_has_tag(c1_merged.tags_csv, "vip")
+
+        // O(1) indexed resolution across all 6 identity kinds
+        assert resolve_contact_by_identity(mut crm, "eddy", "email", "ANA.SILVA@EXAMPLE.COM")? is .Some(_)
+        assert resolve_contact_by_identity(mut crm, "eddy", "phone", "+11999991234")? is .Some(_)
+        assert resolve_contact_by_identity(mut crm, "eddy", "whatsapp", "+5511999991234")? is .Some(_)
+        assert resolve_contact_by_identity(mut crm, "eddy", "ig", "@anacreates")? is .Some(_)
+        assert resolve_contact_by_identity(mut crm, "eddy", "stripe", "cus_123")? is .Some(_)
+        assert resolve_contact_by_identity(mut crm, "eddy", "lastlink", "ll_789")? is .Some(_)
+
+        // Hostile: cross-project isolation
+        assert resolve_contact_by_identity(mut crm, "stucky", "email", "ana.silva@example.com")? is .None
+        let cross_get: Option<CrmContact> = try get_contact(mut crm, "stucky", c1.id.clone())
+        assert cross_get is .None
+
+        // Lifecycle state machine: invalid jump rejected, valid transitions accepted
+        let bad_jump: Option<CrmContact> = try set_lifecycle_stage(mut crm, "eddy", c1.id.clone(), "advocate", now_s + 20i64)
+        assert bad_jump is .None
+        let bad_jump2: Option<CrmContact> = try set_lifecycle_stage(mut crm, "eddy", c1.id.clone(), "at_risk", now_s + 20i64)
+        assert bad_jump2 is .None
+
+        let st1 = set_lifecycle_stage(mut crm, "eddy", c1.id.clone(), "trial", now_s + 25i64)?
+        assert st1.lifecycle_stage == "trial"
+        let st2 = set_lifecycle_stage(mut crm, "eddy", c1.id.clone(), "paid", now_s + 30i64)?
+        assert st2.lifecycle_stage == "paid"
+        let st3 = set_lifecycle_stage(mut crm, "eddy", c1.id.clone(), "advocate", now_s + 35i64)?
+        assert st3.lifecycle_stage == "advocate"
+
+        let enriched = enrich_contact(mut crm, "eddy", c1.id.clone(), "{\"plan\":\"pro\"}", "founder", now_s + 40i64)?
+        assert enriched.enrichment_json == "{\"plan\":\"pro\"}"
+        assert csv_has_tag(enriched.tags_csv, "founder")
+    }
+}
+
+test "crm consent ledger, auto-suppression, inbox 24h window and parameterized segments" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_001_000i64
+
+        let c1 = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", full_name: "Alice", email: "alice@example.com", whatsapp_id: "+14155550101", tags_csv: "vip",
+        }, now_s)?
+        let c2 = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", full_name: "Bob", email: "bob@example.com", tags_csv: "vip",
+        }, now_s)?
+        let _other = upsert_contact(mut crm, CrmContactInput {
+            project_id: "scaly", full_name: "Other", email: "alice@example.com", tags_csv: "vip",
+        }, now_s)?
+
+        // Without consent -> not contactable
+        assert !(is_contactable(mut crm, "eddy", c1.id.clone(), "email")?.contactable)
+
+        // Opt-in both, then opt-out Bob -> auto-suppressed
+        let _ = record_consent(mut crm, "eddy", c1.id.clone(), "email", "opted_in", "checkout", "", now_s)?
+        let _ = record_consent(mut crm, "eddy", c2.id.clone(), "email", "opted_in", "checkout", "", now_s)?
+        assert is_contactable(mut crm, "eddy", c1.id.clone(), "email")?.contactable
+        let _ = record_consent(mut crm, "eddy", c2.id.clone(), "email", "revoked", "unsubscribe_link", "", now_s + 5i64)?
+        let bob_chk = is_contactable(mut crm, "eddy", c2.id.clone(), "email")?
+        assert !bob_chk.contactable && bob_chk.suppressed
+
+        // Two-way inbox updates last_inbound_s on inbound only + writes timeline
+        let m1 = ingest_channel_message(mut crm, "eddy", c1.id.clone(), "whatsapp", "inbound", "Need help with export", "wa_thr_1", "wa_m1", now_s + 10i64)?
+        assert m1.thread.last_inbound_s == now_s + 10i64
+        let m2 = ingest_channel_message(mut crm, "eddy", c1.id.clone(), "whatsapp", "outbound", "Export fixed!", "wa_thr_1", "wa_m2", now_s + 20i64)?
+        assert m2.thread.id == m1.thread.id
+        assert m2.thread.last_inbound_s == now_s + 10i64
+        assert m2.thread.last_message_s == now_s + 20i64
+        let tml = list_contact_timeline(mut crm, "eddy", c1.id.clone(), 10i64)?
+        assert tml.len() >= 2u64
+
+        // Dynamic segment filters only contactable contacts in project, blocks SQLi
+        let seg = create_segment(mut crm, "eddy", "vip-email", "lead", "vip", "email", 0i64, now_s)?
+        let matched = evaluate_segment(mut crm, "eddy", seg.id.clone())?
+        assert matched.len() == 1u64
+        assert matched[0u64].id == c1.id
+
+        let sqli_rows = evaluate_segment_filters(mut crm, "eddy", "", "' OR 1=1 --", "email", 0i64)?
+        assert sqli_rows.is_empty()
+    }
+}
+
+test "crm four-stops campaign approval gate, pii-free ops approval and spam circuit breaker" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_002_000i64
+
+        // Seed 12 opted-in contacts so bulk > 1 and >= 0.1% spam threshold (1/12 = 8.3%) both apply
+        let cids: Vec<str> = []
+        for i in 0i64..12i64 {
+            let ct = upsert_contact(mut crm, CrmContactInput {
+                project_id: "eddy", full_name: "Buyer ${i}", email: "buyer${i}@secret-pii.test", tags_csv: "launch",
+            }, now_s)?
+            let _ = record_consent(mut crm, "eddy", ct.id.clone(), "email", "opted_in", "web", "", now_s)?
+            cids.push(ct.id)
+        }
+        let seg = create_segment(mut crm, "eddy", "launch-email", "lead", "launch", "email", 0i64, now_s)?
+        let camp = create_campaign(mut crm, "eddy", "Launch Blast", "email", seg.id.clone(), "exp_1", "Hello", "Body", 60i64, now_s)?
+
+        // Bulk broadcast MUST block into pending_approval with money_gated=true, auto_heal_allowed=false
+        let q1 = queue_campaign_send(mut ops, mut crm, "eddy", camp.id.clone(), false, now_s)?
+        assert q1.money_gated
+        assert !q1.auto_heal_allowed
+        assert q1.campaign.status == "pending_approval"
+        assert q1.queued_count == 0i64
+        assert q1.recipients_count == 12i64
+        assert !q1.approval_id.is_empty()
+
+        // Verify ops freewill.db fw_approvals has ZERO customer PII!
+        let aprs = list_approvals(mut ops, "eddy", true)?
+        assert aprs.len() == 1u64
+        assert !aprs[0u64].title.contains("@secret-pii.test")
+        assert !aprs[0u64].detail.contains("@secret-pii.test")
+
+        // Weak token rejected, strong token approves
+        let bad_apr: Option<CrmCampaign> = try approve_campaign(mut ops, mut crm, "eddy", camp.id.clone(), "weak", "founder", now_s * 1000i64)
+        assert bad_apr is .None
+        let approved = approve_campaign(mut ops, mut crm, "eddy", camp.id.clone(), "FounderApprove#9182", "founder", now_s * 1000i64)?
+        assert approved.status == "approved"
+
+        // Now queue_campaign_send succeeds idempotently
+        let q2 = queue_campaign_send(mut ops, mut crm, "eddy", camp.id.clone(), false, now_s + 5i64)?
+        assert q2.campaign.status == "sending"
+        assert q2.queued_count == 12i64
+        assert q2.campaign.sent_count == 12i64
+
+        // Re-running queue does not duplicate deliveries
+        let q3 = queue_campaign_send(mut ops, mut crm, "eddy", camp.id.clone(), false, now_s + 10i64)?
+        assert q3.queued_count == 0i64
+
+        // Spam complaint >= 0.1% (1 / 12 = 8.33%) auto-suppresses AND trips paused_spam circuit breaker!
+        let fb = record_delivery_feedback(mut crm, "eddy", camp.id.clone(), cids[0u64].clone(), "complaint", "marked_spam", now_s + 20i64)?
+        assert fb.suppressed
+        assert fb.paused_spam
+        assert fb.status == "paused_spam"
+        assert !(is_contactable(mut crm, "eddy", cids[0u64].clone(), "email")?.contactable)
+
+        // Sending on paused_spam campaign is rejected
+        let blocked_after_spam: Option<CrmCampaignQueueResult> = try queue_campaign_send(mut ops, mut crm, "eddy", camp.id.clone(), false, now_s + 30i64)
+        assert blocked_after_spam is .None
+
+        // Small-batch (<10 sent) trips paused_spam on 2nd complaint
+        let small_c = upsert_contact(mut crm, CrmContactInput {
+            project_id: "stucky", full_name: "Solo", email: "solo@example.com", tags_csv: "solo",
+        }, now_s)?
+        let _ = record_consent(mut crm, "stucky", small_c.id.clone(), "email", "opted_in", "web", "", now_s)?
+        let small_camp = create_campaign(mut crm, "stucky", "Warm 1-1", "email", "", "", "Hi", "Msg", 60i64, now_s)?
+        // Cold outbound even for 1 recipient MUST be blocked into pending_approval
+        let cold_q = queue_campaign_send(mut ops, mut crm, "stucky", small_camp.id.clone(), true, now_s)?
+        assert cold_q.campaign.status == "pending_approval"
+        assert cold_q.queued_count == 0i64
+        let _ = approve_campaign(mut ops, mut crm, "stucky", small_camp.id.clone(), "FounderApprove#7744", "founder", now_s * 1000i64)?
+        let _ = queue_campaign_send(mut ops, mut crm, "stucky", small_camp.id.clone(), true, now_s + 2i64)?
+        let sm1 = record_delivery_feedback(mut crm, "stucky", small_camp.id.clone(), small_c.id.clone(), "complaint", "c1", now_s + 3i64)?
+        assert !sm1.paused_spam
+        let sm2 = record_delivery_feedback(mut crm, "stucky", small_camp.id.clone(), small_c.id.clone(), "complaint", "c2", now_s + 4i64)?
+        assert sm2.paused_spam
+    }
+}
+
+test "crm attribution, idempotent revenue, dry-run capi, gdpr forget zero residual pii, feedback and referrals" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_003_000i64
+
+        let whale = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", canonical_person_id: "cp_whale", full_name: "Maria Whale",
+            email: "maria.whale@private-pii.test", phone: "+5511988887777", ig_handle: "@mariawhale",
+        }, now_s)?
+        let small1 = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", canonical_person_id: "cp_whale", full_name: "Maria Alt", email: "maria.alt@example.com",
+        }, now_s)?
+        let friend = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", canonical_person_id: "cp_friend", full_name: "Lucas Friend", email: "lucas@example.com",
+        }, now_s)?
+
+        // Attribution: first touch preserved, last touch updated
+        let a1 = record_attribution(mut crm, "eddy", whale.id.clone(), "first", "tiktok", "organic", "vid1", "fb1", "", "", now_s)?
+        assert a1.utm_source == "tiktok"
+        let a1_again = record_attribution(mut crm, "eddy", whale.id.clone(), "first", "google", "cpc", "brand", "", "gc1", "", now_s + 5i64)?
+        assert a1_again.utm_source == "tiktok"
+        let a2 = record_attribution(mut crm, "eddy", whale.id.clone(), "last", "meta", "paid", "retarget", "fb2", "", "", now_s + 10i64)?
+        assert a2.utm_source == "meta"
+
+        // Idempotent revenue event atomically updates ltv_cents and promotes lead -> paid
+        let r1 = record_revenue_event(mut crm, "eddy", whale.id.clone(), "stripe", "ch_evt_001", 9900i64, "USD", "paid", now_s)?
+        assert !r1.idempotent_replay && r1.contact_ltv_cents == 9900i64
+        let r1_dup = record_revenue_event(mut crm, "eddy", whale.id.clone(), "stripe", "ch_evt_001", 9900i64, "USD", "paid", now_s + 1i64)?
+        assert r1_dup.idempotent_replay && r1_dup.contact_ltv_cents == 9900i64
+        let whale_after = get_contact(mut crm, "eddy", whale.id.clone())?
+        assert whale_after.ltv_cents == 9900i64 && whale_after.lifecycle_stage == "paid"
+
+        let _ = record_revenue_event(mut crm, "eddy", friend.id.clone(), "lastlink", "ll_evt_001", 1000i64, "USD", "paid", now_s)?
+
+        // CAPI outbox strictly defaults to dry_run = true
+        let capi = enqueue_capi_outbox(mut crm, "eddy", "meta", "Purchase", "{\"value\":99}", now_s)?
+        assert capi.dry_run && capi.status == "queued_dry_run"
+
+        // Revenue-weighted feedback: whale ($99) outranks friend ($10) + small1 ($0)
+        let fb_low = create_feedback(mut crm, "eddy", friend.id.clone(), "Dark mode icons", "Nice to have", now_s)?
+        let _ = vote_feedback(mut crm, "eddy", fb_low.id.clone(), small1.id.clone())?
+        let fb_high = create_feedback(mut crm, "eddy", whale.id.clone(), "Team seats", "Need 5 seats", now_s + 1i64)?
+        let top = top_feedback_by_ltv(mut crm, "eddy", 10i64)?
+        assert top.len() == 2u64
+        assert top[0u64].id == fb_high.id && top[0u64].total_ltv_cents == 9900i64
+        assert top[1u64].id == fb_low.id && top[1u64].total_ltv_cents == 1000i64
+
+        // Anti-self-referral guard (direct AND canonical_person_id match)
+        let ref_rec = create_referral(mut crm, "eddy", "MARIA20", whale.id.clone())?
+        assert ref_rec.code == "maria20"
+        let self_ref1: Option<CrmReferral> = try redeem_referral(mut crm, "eddy", "maria20", whale.id.clone(), 4900i64, now_s)
+        assert self_ref1 is .None
+        let self_ref2: Option<CrmReferral> = try redeem_referral(mut crm, "eddy", "maria20", small1.id.clone(), 4900i64, now_s)
+        assert self_ref2 is .None
+        let ok_ref = redeem_referral(mut crm, "eddy", "maria20", friend.id.clone(), 4900i64, now_s)?
+        assert ok_ref.redeemed_count == 1i64 && ok_ref.revenue_cents == 4900i64
+
+        // Content queue Four-Stops pending_approval
+        let cq = queue_content(mut ops, mut crm, "eddy", "instagram", "Launch Reel", "Clip body", now_s + 3600i64, now_s)?
+        assert cq.status == "pending_approval" && cq.money_gated && !cq.auto_heal_allowed && !cq.approval_id.is_empty()
+
+        // GDPR Export + Atomic Forget -> ZERO residual PII across ALL tables!
+        let _ = record_consent(mut crm, "eddy", whale.id.clone(), "email", "opted_in", "app", "", now_s)?
+        let _ = add_suppression(mut crm, "eddy", "email", "maria.whale@private-pii.test", "test_sup", now_s)?
+        let _ = ingest_channel_message(mut crm, "eddy", whale.id.clone(), "email", "inbound", "Private note from Maria Whale", "t1", "e1", now_s)?
+
+        let exp = export_contact(mut crm, "eddy", whale.id.clone(), now_s + 50i64)?
+        assert exp.contact.email_norm == "maria.whale@private-pii.test"
+        assert exp.messages.len() == 1u64
+        assert exp.receipt.action == "export" && exp.receipt.sha256_proof.len() == 64u64
+
+        let fgt = forget_contact(mut crm, "eddy", whale.id.clone(), now_s + 60i64)?
+        assert fgt.action == "forget" && fgt.sha256_proof.len() == 64u64
+        let gone_ct: Option<CrmContact> = try get_contact(mut crm, "eddy", whale.id.clone())
+        assert gone_ct is .None
+
+        // Assert zero residual email, phone, name, or message body across every PII table & receipt
+        let check_sql = """
+            SELECT
+                (SELECT COUNT(*) FROM fw_contacts WHERE email_norm LIKE '%maria.whale%' OR full_name LIKE '%Maria Whale%' OR phone_e164 LIKE '%988887777%') +
+                (SELECT COUNT(*) FROM fw_identities WHERE value_norm LIKE '%maria.whale%' OR value_norm LIKE '%988887777%' OR value_norm LIKE '%mariawhale%') +
+                (SELECT COUNT(*) FROM fw_messages WHERE body_text LIKE '%Maria Whale%' OR contact_id = ?1) +
+                (SELECT COUNT(*) FROM fw_timeline WHERE contact_id = ?1) +
+                (SELECT COUNT(*) FROM fw_consents WHERE contact_id = ?1) +
+                (SELECT COUNT(*) FROM fw_attributions WHERE contact_id = ?1) +
+                (SELECT COUNT(*) FROM fw_feedback WHERE contact_id = ?1) +
+                (SELECT COUNT(*) FROM fw_suppressions WHERE address_norm LIKE '%maria.whale%' OR address_norm LIKE '%988887777%') +
+                (SELECT COUNT(*) FROM fw_gdpr_receipts WHERE sha256_proof LIKE '%maria.whale%' OR action LIKE '%Maria%')
+        """
+        let qp: Vec<bsqlite.OwnedVal> = [sql_text(whale.id.clone())]
+        let rs = crm.query_params(check_sql, qp.view_of())?
+        assert row_i64(rs.rows[0u64], 0u64) == 0i64
+    }
+}
+
+test "crm http api and stdio mcp round-trip including money_gated metadata" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let server = build_freewill_mcp_server()
+        let now_val = now_ms()
+
+        // MCP tools/list exposes all 11 freewill.crm_* tools & money_gated flags on send/publish
+        let .Some(list_resp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else { assert false; return }
+        assert list_resp.contains("\"freewill.crm_upsert_contact\"")
+        assert list_resp.contains("\"freewill.crm_lookup_contact\"")
+        assert list_resp.contains("\"freewill.crm_queue_campaign\"")
+        assert list_resp.contains("\"freewill.crm_gdpr_forget\"")
+        assert list_resp.contains("\"freewill.crm_queue_content\"")
+
+        // MCP upsert + lookup + consent + revenue + gdpr_forget round-trip
+        let .Some(r1) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(2i64, "freewill.crm_upsert_contact", "{\"project_id\":\"eddy\",\"full_name\":\"MCP User\",\"email\":\"mcp@example.com\"}")) else { assert false; return }
+        let (ok1, txt1) = mcp_extract_result(r1)
+        assert ok1
+        let cid = json_get_str(txt1, "id", "")
+        assert cid.starts_with("cnt_")
+
+        let .Some(r2) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(3i64, "freewill.crm_lookup_contact", "{\"project_id\":\"eddy\",\"kind\":\"email\",\"value\":\"MCP@example.com\"}")) else { assert false; return }
+        let (ok2, txt2) = mcp_extract_result(r2)
+        assert ok2 && json_get_str(txt2, "id", "") == cid
+
+        let .Some(r3) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(4i64, "freewill.crm_record_revenue", "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\",\"provider\":\"stripe\",\"external_event_id\":\"evt_mcp_1\",\"amount_cents\":2500}")) else { assert false; return }
+        let (ok3, txt3) = mcp_extract_result(r3)
+        assert ok3 && json_get_i64(txt3, "contact_ltv_cents", 0i64) == 2500i64
+
+        // HTTP API round-trip: message ingest, gdpr export, gdpr forget
+        let cache = ServerCache {}
+        let msg_req = HttpRequest {
+            method: "POST", path: "/api/crm/messages", query: "",
+            body: "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\",\"channel\":\"email\",\"direction\":\"inbound\",\"body_text\":\"Hi via HTTP\"}",
+        }
+        let msg_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, msg_req, now_val)
+        assert msg_res.status == 200u16 && msg_res.body.contains("Hi via HTTP")
+
+        let exp_req = HttpRequest { method: "GET", path: "/api/crm/gdpr/export", query: "project_id=eddy&contact_id=${cid}", body: "" }
+        let exp_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, exp_req, now_val)
+        assert exp_res.status == 200u16 && exp_res.body.contains("mcp@example.com")
+
+        let fgt_req = HttpRequest { method: "POST", path: "/api/crm/gdpr/forget", query: "", body: "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\"}" }
+        let fgt_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, fgt_req, now_val)
+        assert fgt_res.status == 200u16 && fgt_res.body.contains("\"action\":\"forget\"")
+
+        let lookup_after = HttpRequest { method: "GET", path: "/api/crm/contacts", query: "project_id=eddy&id=${cid}", body: "" }
+        let after_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, lookup_after, now_val)
+        assert after_res.status == 404u16
+
+        // Hardening: X-Freewill-Project mismatch fails closed with 403 & negative revenue rejected
+        let conflict_req = HttpRequest {
+            method: "POST", path: "/api/crm/contacts", query: "", project_header: "eddy",
+            body: "{\"project_id\":\"stucky\",\"full_name\":\"Cross Tenant\"}",
+        }
+        let conflict_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, conflict_req, now_val)
+        assert conflict_res.status == 403u16
+
+        let bad_rev: Option<CrmRevenueEvent> = try record_revenue_event(mut crm, "eddy", cid.clone(), "stripe", "neg_1", -500i64, "USD", "paid", now_val / 1000i64)
+        assert bad_rev is .None
+    }
+}

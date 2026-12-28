@@ -43,43 +43,97 @@ priv fn self_check_runtime() -> (bool, bool) {
     (crypto_ok, redaction_ok)
 }
 
+priv fn self_check_crm_sqlite() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match move try open_crm_store(":memory:") {
+        .Ok(crm_db) => {
+            let ok = try {
+                let c = upsert_contact(mut crm_db, CrmContactInput { project_id: "freewill", full_name: "Doctor Check", email: "doc@example.com" }, crm_now_s())?
+                let found = resolve_contact_by_identity(mut crm_db, "freewill", "email", "doc@example.com")?
+                found is .Some(_) && !c.id.is_empty()
+            } catch {
+                _ => false
+            }
+            bsqlite.Database.close(move crm_db)
+            ok
+        }
+        .Err(_) => false
+    }
+}
+
 pub fn doctor_json() -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let sqlite_ok = self_check_sqlite()
+    let crm_sqlite_ok = self_check_crm_sqlite()
     let (crypto_ok, redaction_ok) = self_check_runtime()
     std.json.encode(DoctorPayload {
-        ok: sqlite_ok && crypto_ok && redaction_ok,
+        ok: sqlite_ok && crm_sqlite_ok && crypto_ok && redaction_ok,
         name: "freewill",
         version: "0.1.0",
         sqlite_ok: sqlite_ok,
+        crm_sqlite_ok: crm_sqlite_ok,
         crypto_ok: crypto_ok,
         redaction_ok: redaction_ok,
         four_stops_locked: true,
-        subsystems: 6i64,
+        subsystems: 8i64,
     })
 }
 
-priv fn extract_db_flag(args: [str]) -> (str, Vec<str>) needs { std.sys.Env } {
+priv fn extract_db_flags(args: [str]) -> (str, str, Vec<str>) needs { std.sys.Env } {
     let db_path = ""
+    let crm_path = ""
     let rest: Vec<str> = []
     let i: u64 = 0u64
     while i < args.len() {
-        if args[i] == "--db" && (i + 1u64) < args.len() {
+        let a = args[i].trim()
+        if a == "--db" && (i + 1u64) < args.len() {
             db_path = args[i + 1u64].clone()
             i += 2u64
+        } else if a.starts_with("--db=") {
+            db_path = a[5u64..a.len()].clone()
+            i += 1u64
+        } else if a == "--crm-db" && (i + 1u64) < args.len() {
+            crm_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--crm-db=") {
+            crm_path = a[9u64..a.len()].clone()
+            i += 1u64
         } else {
             rest.push(args[i].clone())
             i += 1u64
         }
     }
-    let resolved = if db_path.trim().is_empty() { default_db_path() } else { db_path.trim() }
-    (resolved, rest)
+    let resolved_db = if db_path.trim().is_empty() { default_db_path() } else { db_path.trim() }
+    let resolved_crm = if crm_path.trim().is_empty() { default_crm_db_path(resolved_db.clone()) } else { crm_path.trim() }
+    (resolved_db, resolved_crm, rest)
+}
+
+priv fn run_crm_attached_command(
+    mut db: bsqlite.Database, cmd: str, crm_db_path: str, clean_rest: [str],
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    if cmd != "serve" && cmd != "mcp" && cmd != "bench-crm" { return .None }
+    match move try open_crm_store_retry(crm_db_path) {
+        .Ok(crm_db) => {
+            defer bsqlite.Database.close(move crm_db)
+            if cmd == "serve" {
+                let (host, port) = parse_serve_args(clean_rest)
+                return .Some(run_http_server_with_crm(mut db, mut crm_db, host, port))
+            }
+            if cmd == "mcp" {
+                run_mcp_stdio_with_crm(mut db, mut crm_db)
+                return .Some("")
+            }
+            .Some(run_crm_bench(mut crm_db))
+        }
+        .Err(e) => .Some(std.json.encode(ErrorPayload { ok: false, error: "crm db open failed: ${e}" }))
+    }
 }
 
 priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Poll } {
-    let (db_path, clean_rest) = extract_db_flag(rest)
+    let (db_path, crm_db_path, clean_rest) = extract_db_flags(rest)
     match move try open_store_retry(db_path) {
         .Ok(db) => {
-            let out = if cmd == "pulse" {
+            let out = if run_crm_attached_command(mut db, cmd.clone(), crm_db_path, clean_rest.view_of()) is .Some(res) {
+                res
+            } else if cmd == "pulse" {
                 try { std.json.encode(build_pulse(mut db, now_ms())?) } catch { e => std.json.encode(ErrorPayload { ok: false, error: "${e}" }) }
             } else if cmd == "bench-decisions" {
                 run_decisions_bench(mut db)

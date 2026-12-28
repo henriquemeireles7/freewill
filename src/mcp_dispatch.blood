@@ -517,6 +517,28 @@ priv fn dispatch_mcp_gen3_health(mut db: bsqlite.Database, name: str, args: Opti
     .None
 }
 
+pub fn dispatch_mcp_tool_with_crm(
+    mut db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    if tool_name.starts_with("freewill.crm_") {
+        if dispatch_mcp_crm(mut db, mut crm_db, tool_name, args, now_ms()) is .Some(r) { return r }
+    }
+    dispatch_mcp_tool(mut db, tool_name, args)
+}
+
+pub fn dispatch_mcp_tool_resp_with_crm(
+    mut db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+) -> bloodkit.mcp.McpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    let (ok, text) = dispatch_mcp_tool_with_crm(mut db, mut crm_db, tool_name, args)
+    if ok { bloodkit.mcp.mcp_ok(text) } else { bloodkit.mcp.mcp_tool_err(text) }
+}
+
 pub fn dispatch_mcp_tool(
     mut db: bsqlite.Database,
     tool_name: str,

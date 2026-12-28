@@ -253,7 +253,7 @@ priv fn insert_finding_row(
     )?
 }
 
-priv fn create_pending_approval(
+pub fn create_pending_approval(
     mut db: bsqlite.Database,
     project_id: str,
     finding_id: str,

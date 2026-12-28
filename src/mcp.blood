@@ -64,12 +64,13 @@ priv fn push_tools_health_support(mut tools: Vec<bloodkit.mcp.McpTool>) {
 }
 
 pub fn build_freewill_mcp_server() -> bloodkit.mcp.McpServer {
-    let tools: Vec<bloodkit.mcp.McpTool> = Vec.with_capacity(40u64)
+    let tools: Vec<bloodkit.mcp.McpTool> = Vec.with_capacity(56u64)
     push_tools_core_loops(mut tools)
     push_tools_board_otel(mut tools)
     push_tools_exp_gen3(mut tools)
     push_tools_health_support(mut tools)
     push_tools_decisions(mut tools)
+    push_tools_crm(mut tools)
     let info = bloodkit.mcp.McpServerInfo {
         name: "freewill",
         version: "0.1.0",
@@ -97,30 +98,64 @@ priv fn noop_mcp_handler(_name: str, _args: str) -> bloodkit.mcp.McpResponse {
     bloodkit.mcp.mcp_tool_err("handled out-of-band")
 }
 
+priv fn mcp_args_cursor(args_json: str) -> Option<std.json.Cursor> {
+    if args_json.trim().is_empty() { .None } else { .Some(std.json.Cursor.new(args_json)) }
+}
+
+priv enum McpLineAction {
+    Ignore,
+    Reply(str),
+    CallTool { id_raw: str, tool_name: str, args_json: str },
+}
+
+priv fn mcp_decode_line(server: bloodkit.mcp.McpServer, line: str) -> McpLineAction {
+    if line.trim().is_empty() { return .Ignore }
+    let req = match bloodkit.mcp.parse_rpc_line(line) {
+        .Ok(r) => r
+        .Err(err) => return .Reply(bloodkit.mcp.encode_jsonrpc_error("null", err.error_code, err.error_message))
+    }
+    if req.method != "tools/call" {
+        return match bloodkit.mcp.dispatch_rpc_line(server, line, noop_mcp_handler) {
+            .Some(s) => .Reply(s)
+            .None => .Ignore
+        }
+    }
+    if !req.has_id { return .Ignore }
+    if req.tool_name.trim().is_empty() {
+        return .Reply(bloodkit.mcp.encode_jsonrpc_error(req.id_raw, -32602i64, "tools/call requires params.name"))
+    }
+    .CallTool { id_raw: req.id_raw, tool_name: req.tool_name, args_json: req.args_json }
+}
+
+pub fn handle_mcp_line_with_crm(
+    mut db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    server: bloodkit.mcp.McpServer,
+    line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    match mcp_decode_line(server, line) {
+        .Ignore => .None
+        .Reply(s) => .Some(s)
+        .CallTool { id_raw, tool_name, args_json } => {
+            let res = dispatch_mcp_tool_resp_with_crm(mut db, mut crm_db, tool_name, mcp_args_cursor(args_json))
+            .Some(bloodkit.mcp.encode_jsonrpc_result(id_raw, encode_mcp_tool_result(res)))
+        }
+    }
+}
+
 pub fn handle_mcp_line_with_server(
     mut db: bsqlite.Database,
     server: bloodkit.mcp.McpServer,
     line: str,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
-    if line.trim().is_empty() { return .None }
-    let req = match bloodkit.mcp.parse_rpc_line(line) {
-        .Ok(r) => r
-        .Err(err) => return .Some(bloodkit.mcp.encode_jsonrpc_error("null", err.error_code, err.error_message))
-    }
-    if req.method == "tools/call" {
-        if !req.has_id { return .None }
-        if req.tool_name.trim().is_empty() {
-            return .Some(bloodkit.mcp.encode_jsonrpc_error(req.id_raw, -32602i64, "tools/call requires params.name"))
+    match mcp_decode_line(server, line) {
+        .Ignore => .None
+        .Reply(s) => .Some(s)
+        .CallTool { id_raw, tool_name, args_json } => {
+            let res = dispatch_mcp_tool_resp(mut db, tool_name, mcp_args_cursor(args_json))
+            .Some(bloodkit.mcp.encode_jsonrpc_result(id_raw, encode_mcp_tool_result(res)))
         }
-        let args_cursor: Option<std.json.Cursor> = if req.args_json.trim().is_empty() {
-            .None
-        } else {
-            .Some(std.json.Cursor.new(req.args_json))
-        }
-        let res = dispatch_mcp_tool_resp(mut db, req.tool_name, args_cursor)
-        return .Some(bloodkit.mcp.encode_jsonrpc_result(req.id_raw, encode_mcp_tool_result(res)))
     }
-    bloodkit.mcp.dispatch_rpc_line(server, line, noop_mcp_handler)
 }
 
 pub fn handle_mcp_line(
@@ -138,8 +173,9 @@ priv fn mcp_write_line(resp: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(buf.view_of())
 }
 
-pub fn run_mcp_stdio(
+pub fn run_mcp_stdio_with_crm(
     mut db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let server = build_freewill_mcp_server()
     let reader = std.io.StdinLineReader.new(std.io.Options {})
@@ -160,10 +196,22 @@ pub fn run_mcp_stdio(
         match next {
             .None => break
             .Some(line) => {
-                if handle_mcp_line_with_server(mut db, server, line) is .Some(resp) {
+                if handle_mcp_line_with_crm(mut db, mut crm_db, server, line) is .Some(resp) {
                     mcp_write_line(resp)
                 }
             }
         }
+    }
+}
+
+pub fn run_mcp_stdio(
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    match move try open_crm_store(":memory:") {
+        .Ok(crm_db) => {
+            defer bsqlite.Database.close(move crm_db)
+            run_mcp_stdio_with_crm(mut db, mut crm_db)
+        }
+        .Err(_) => ()
     }
 }

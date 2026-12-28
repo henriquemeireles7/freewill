@@ -248,7 +248,7 @@ priv fn is_clean_printable_ascii(text: str) -> bool {
     true
 }
 
-priv fn strip_control_and_zw(text: str) -> str {
+pub fn strip_control_and_zw(text: str) -> str {
     let n = text.len()
     let cleaned = std.bytes.Bytes.with_capacity(n)
     let j: u64 = 0u64

@@ -237,9 +237,9 @@ test "sec-06: bloodkit and clot.lib adoption invariants across http, mcp, otel, 
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
 
-        // 1. All 39 MCP tools are served via bloodkit.mcp with Four-Stops annotations.
+        // 1. All 50 MCP tools (39 core + 11 CRM) are served via bloodkit.mcp with Four-Stops annotations.
         let srv = build_freewill_mcp_server()
-        assert srv.tools.len() == 39u64
+        assert srv.tools.len() == 50u64
         let .Some(list_resp) = handle_mcp_line_with_server(mut db, srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else {
             assert false
             return
@@ -247,6 +247,7 @@ test "sec-06: bloodkit and clot.lib adoption invariants across http, mcp, otel, 
         assert list_resp.contains("\"money_gated\":true")
         assert list_resp.contains("\"auto_heal_allowed\":false")
         assert list_resp.contains("\"freewill.propose_decision\"")
+        assert list_resp.contains("\"freewill.crm_queue_campaign\"")
 
         // 2. Redaction catches Slack xoxa-/xoxe-/xoxs-, bearer tokens, emails, and Luhn cards without false positives.
         assert contains_sensitive_data("xoxa-123456-abcdef")

@@ -23,10 +23,11 @@ pub struct DoctorPayload {
     pub name: str = "freewill"
     pub version: str = "0.1.0"
     pub sqlite_ok: bool = true
+    pub crm_sqlite_ok: bool = true
     pub crypto_ok: bool = true
     pub redaction_ok: bool = true
     pub four_stops_locked: bool = true
-    pub subsystems: i64 = 6i64
+    pub subsystems: i64 = 8i64
 }
 
 @derive(std.Json, Eq, Show)

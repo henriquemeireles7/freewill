@@ -1,0 +1,651 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Customer Brain Priority 1: Two-Way Inbox, Dynamic Segments & Campaigns
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CrmThread {
+    pub id: str
+    pub project_id: str
+    pub contact_id: str
+    pub channel: str
+    pub external_thread_id: str = ""
+    pub status: str = "open"
+    pub last_message_s: i64 = 0i64
+    pub last_inbound_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmMessage {
+    pub id: str
+    pub project_id: str
+    pub thread_id: str
+    pub contact_id: str
+    pub channel: str
+    pub direction: str
+    pub body_text: str = ""
+    pub external_id: str = ""
+    pub status: str = "received"
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmMessageIngestResult {
+    pub ok: bool = true
+    pub thread: CrmThread
+    pub message: CrmMessage
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmTimelineEvent {
+    pub id: str
+    pub project_id: str
+    pub contact_id: str
+    pub kind: str
+    pub summary: str = ""
+    pub meta_json: str = "{}"
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmSegment {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub stage_filter: str = ""
+    pub tag_filter: str = ""
+    pub channel_filter: str = ""
+    pub min_ltv_cents: i64 = 0i64
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmCampaign {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub channel: str
+    pub segment_id: str = ""
+    pub experiment_id: str = ""
+    pub subject: str = ""
+    pub body_template: str = ""
+    pub status: str = "draft"
+    pub throttle_per_min: i64 = 60i64
+    pub sent_count: i64 = 0i64
+    pub bounce_count: i64 = 0i64
+    pub complaint_count: i64 = 0i64
+    pub approval_id: str = ""
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmCampaignQueueResult {
+    pub ok: bool = true
+    pub campaign: CrmCampaign
+    pub recipients_count: i64 = 0i64
+    pub queued_count: i64 = 0i64
+    pub money_gated: bool = true
+    pub auto_heal_allowed: bool = false
+    pub approval_id: str = ""
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmDeliveryFeedbackResult {
+    pub ok: bool = true
+    pub campaign_id: str
+    pub contact_id: str
+    pub kind: str
+    pub suppressed: bool = true
+    pub paused_spam: bool = false
+    pub status: str = ""
+    pub sent_count: i64 = 0i64
+    pub bounce_count: i64 = 0i64
+    pub complaint_count: i64 = 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Two-Way Inbox & Contact Timeline
+// ---------------------------------------------------------------------------
+
+priv fn find_or_create_thread(
+    mut db: bsqlite.Database,
+    proj: str,
+    contact_id: str,
+    ch: str,
+    ext_tid: str,
+    is_inbound: bool,
+    now_s: i64,
+) -> CrmThread needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(proj.clone()), sql_text(contact_id.clone()), sql_text(ch.clone()), sql_text(ext_tid.clone()),
+    ]
+    let rs = db.query_params(
+        "SELECT id, status, last_inbound_s FROM fw_threads WHERE project_id = ?1 AND contact_id = ?2 AND channel = ?3 AND external_thread_id = ?4 LIMIT 1",
+        p.view_of(),
+    )?
+    if !rs.rows.is_empty() {
+        let tid = row_str(rs.rows[0u64], 0u64)
+        let cur_status = row_str(rs.rows[0u64], 1u64)
+        let prev_in = row_i64(rs.rows[0u64], 2u64)
+        let next_in = if is_inbound { now_s } else { prev_in }
+        let next_status = if is_inbound && cur_status == "resolved" { "open" } else { cur_status }
+        let up: Vec<bsqlite.OwnedVal> = [
+            sql_text(next_status.clone()), sql_int(now_s), sql_int(next_in),
+            sql_text(proj.clone()), sql_text(tid.clone()),
+        ]
+        let _ = db.exec_params(
+            "UPDATE fw_threads SET status = ?1, last_message_s = ?2, last_inbound_s = ?3 WHERE project_id = ?4 AND id = ?5",
+            up.view_of(),
+        )?
+        return CrmThread {
+            id: tid, project_id: proj.clone(), contact_id: contact_id.clone(), channel: ch.clone(),
+            external_thread_id: ext_tid.clone(), status: next_status, last_message_s: now_s, last_inbound_s: next_in,
+        }
+    }
+    let tid = make_id("thr")
+    let in_ts = if is_inbound { now_s } else { 0i64 }
+    let ins: Vec<bsqlite.OwnedVal> = [
+        sql_text(tid.clone()), sql_text(proj.clone()), sql_text(contact_id.clone()), sql_text(ch.clone()),
+        sql_text(ext_tid.clone()), sql_text("open"), sql_int(now_s), sql_int(in_ts),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_threads (id, project_id, contact_id, channel, external_thread_id, status, last_message_s, last_inbound_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        ins.view_of(),
+    )?
+    CrmThread {
+        id: tid, project_id: proj.clone(), contact_id: contact_id.clone(), channel: ch.clone(),
+        external_thread_id: ext_tid.clone(), status: "open", last_message_s: now_s, last_inbound_s: in_ts,
+    }
+}
+
+pub fn ingest_channel_message(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    channel_raw: str,
+    direction_raw: str,
+    body_text: str,
+    external_thread_id: str,
+    external_id: str,
+    now_s: i64,
+) -> CrmMessageIngestResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    let cid = contact_id.trim()
+    if !contact_exists(mut db, proj.clone(), cid.clone())? {
+        fail crm_err_code(404u16, "contact not found for project")
+    }
+    let ch = crm_validate_channel(channel_raw)?
+    let dir = ascii_lower(direction_raw.trim())
+    if dir != "inbound" && dir != "outbound" {
+        fail crm_err("direction must be inbound or outbound")
+    }
+    let clean_body = crm_clean_text(body_text, 4096u64)
+    if clean_body.is_empty() { fail crm_err("body_text is required") }
+    let ext_tid = crm_clean_text(external_thread_id, 160u64)
+    let ext_id = crm_clean_text(external_id, 160u64)
+    let is_in = dir == "inbound"
+    let msg_id = make_id("msg")
+    let msg_status = if is_in { "received" } else { "sent" }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let out_res: Result<CrmMessageIngestResult, bsqlite.Error> = try {
+        let thr = find_or_create_thread(mut db, proj.clone(), cid.clone(), ch.clone(), ext_tid, is_in, now_s)?
+        let mp: Vec<bsqlite.OwnedVal> = [
+            sql_text(msg_id.clone()), sql_text(proj.clone()), sql_text(thr.id.clone()),
+            sql_text(cid.clone()), sql_text(ch.clone()), sql_text(dir.clone()),
+            sql_text(clean_body.clone()), sql_text(ext_id.clone()), sql_text(msg_status.clone()), sql_int(now_s),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO fw_messages (id, project_id, thread_id, contact_id, channel, direction, body_text, external_id, status, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            mp.view_of(),
+        )?
+        let kind = if is_in { "message_inbound" } else { "message_outbound" }
+        let preview = if clean_body.len() <= 120u64 { clean_body.clone() } else { clean_body[0u64..clean_body.floor_char_boundary(120u64)].clone() }
+        let _ = crm_append_timeline(mut db, proj.clone(), cid.clone(), kind, "[${ch}] ${preview}", "{\"thread_id\":\"${thr.id}\"}", now_s)?
+        .Ok(CrmMessageIngestResult {
+            ok: true,
+            thread: thr.clone(),
+            message: CrmMessage {
+                id: msg_id, project_id: proj, thread_id: thr.id, contact_id: cid,
+                channel: ch, direction: dir, body_text: clean_body, external_id: ext_id,
+                status: msg_status, created_s: now_s,
+            },
+        })
+    } catch { e => .Err(e) }
+    match out_res {
+        .Ok(val) => { let _ = db.exec("COMMIT")?; val }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
+
+pub fn list_contact_timeline(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    limit: i64,
+) -> Vec<CrmTimelineEvent> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(contact_id.trim()), sql_int(lim)]
+    let rs = db.query_params(
+        "SELECT id, project_id, contact_id, kind, summary, meta_json, created_s FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2 ORDER BY created_s DESC, rowid DESC LIMIT ?3",
+        p.view_of(),
+    )?
+    let out: Vec<CrmTimelineEvent> = []
+    for row in rs.rows {
+        out.push(CrmTimelineEvent {
+            id: row_str(row, 0u64), project_id: row_str(row, 1u64), contact_id: row_str(row, 2u64),
+            kind: row_str(row, 3u64), summary: row_str(row, 4u64), meta_json: row_str(row, 5u64),
+            created_s: row_i64(row, 6u64),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Segments (Strictly Parameterized SQL + Consent & Suppression Aware)
+// ---------------------------------------------------------------------------
+
+pub fn create_segment(
+    mut db: bsqlite.Database,
+    project_id: str,
+    name: str,
+    stage_filter: str,
+    tag_filter: str,
+    channel_filter: str,
+    min_ltv_cents: i64,
+    now_s: i64,
+) -> CrmSegment needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let clean_name = crm_clean_text(name, 128u64)
+    if clean_name.is_empty() { fail crm_err("segment name is required") }
+    let st = if stage_filter.trim().is_empty() { "" } else { lifecycle_stage_str(parse_lifecycle_stage(stage_filter)?) }
+    let ch = if channel_filter.trim().is_empty() { "" } else { crm_validate_channel(channel_filter)? }
+    let tag = ascii_lower(crm_clean_text(tag_filter, 48u64))
+    let min_ltv = if min_ltv_cents < 0i64 { 0i64 } else { min_ltv_cents }
+    let id = make_id("seg")
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(proj.clone()), sql_text(clean_name.clone()),
+        sql_text(st.clone()), sql_text(tag.clone()), sql_text(ch.clone()),
+        sql_int(min_ltv), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_segments (id, project_id, name, stage_filter, tag_filter, channel_filter, min_ltv_cents, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        p.view_of(),
+    )?
+    CrmSegment {
+        id: id, project_id: proj, name: clean_name, stage_filter: st,
+        tag_filter: tag, channel_filter: ch, min_ltv_cents: min_ltv, created_s: now_s,
+    }
+}
+
+pub fn get_segment(
+    mut db: bsqlite.Database,
+    project_id: str,
+    segment_id: str,
+) -> CrmSegment needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(segment_id.trim())]
+    let rs = db.query_params(
+        "SELECT id, project_id, name, stage_filter, tag_filter, channel_filter, min_ltv_cents, created_s FROM fw_segments WHERE project_id = ?1 AND id = ?2 LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "segment not found for project") }
+    let r = rs.rows[0u64]
+    CrmSegment {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), name: row_str(r, 2u64),
+        stage_filter: row_str(r, 3u64), tag_filter: row_str(r, 4u64), channel_filter: row_str(r, 5u64),
+        min_ltv_cents: row_i64(r, 6u64), created_s: row_i64(r, 7u64),
+    }
+}
+
+priv fn load_channel_suppressions(
+    mut db: bsqlite.Database,
+    proj: str,
+    ch: str,
+) -> (Set<str>, Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(ch)]
+    let rs = db.query_params(
+        "SELECT address_norm FROM fw_suppressions WHERE project_id = ?1 AND channel = ?2",
+        p.view_of(),
+    )?
+    let raw_sups = Set.new<str>()
+    let hashed_sups: Vec<str> = []
+    for r in rs.rows {
+        let a = row_str(r, 0u64)
+        if a.starts_with("sha256:") { hashed_sups.push(a) } else { let _ = raw_sups.insert(a) }
+    }
+    (raw_sups, hashed_sups)
+}
+
+priv fn load_opted_in_contacts(
+    mut db: bsqlite.Database,
+    proj: str,
+    ch: str,
+) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(ch)]
+    let rs = db.query_params(
+        "SELECT contact_id FROM fw_consents WHERE project_id = ?1 AND channel = ?2 AND status = 'opted_in'",
+        p.view_of(),
+    )?
+    let out = Set.new<str>()
+    for r in rs.rows { let _ = out.insert(row_str(r, 0u64)) }
+    out
+}
+
+priv fn row_channel_address(row: bsqlite.OutRow, ch: str) -> str {
+    if ch == "email" { return row_str(row, 4u64) }
+    if ch == "whatsapp" {
+        let wa = row_str(row, 6u64)
+        return if !wa.is_empty() { wa } else { row_str(row, 5u64) }
+    }
+    if ch == "sms" { return row_str(row, 5u64) }
+    if ch == "ig_dm" { return row_str(row, 7u64) }
+    row_str(row, 0u64)
+}
+
+priv fn is_suppressed_in_mem(raw_sups: Set<str>, hashed_sups: [str], addr: str) -> bool {
+    if addr.is_empty() { return true }
+    if !raw_sups.is_empty() && raw_sups.contains(addr.clone()) { return true }
+    if !hashed_sups.is_empty() {
+        let needle = "sha256:${sha256_hex(addr)}"
+        for h in hashed_sups {
+            if h == needle { return true }
+        }
+    }
+    false
+}
+
+priv fn segment_contacts_sql(has_stage: bool) -> str {
+    let cols = "SELECT id, project_id, canonical_person_id, full_name, email_norm, phone_e164, whatsapp_id, ig_handle, stripe_customer_id, lastlink_customer_id, lifecycle_stage, ltv_cents, currency, enrichment_json, tags_csv, created_s, updated_s FROM fw_contacts"
+    if has_stage {
+        return "${cols} WHERE project_id = ?1 AND lifecycle_stage = ?2 AND ltv_cents >= ?3 ORDER BY ltv_cents DESC"
+    }
+    "${cols} WHERE project_id = ?1 AND ltv_cents >= ?3 ORDER BY ltv_cents DESC"
+}
+
+pub fn evaluate_segment_filters(
+    mut db: bsqlite.Database,
+    project_id: str,
+    stage_filter: str,
+    tag_filter: str,
+    channel_filter: str,
+    min_ltv_cents: i64,
+) -> Vec<CrmContact> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let st = if stage_filter.trim().is_empty() { "" } else { lifecycle_stage_str(parse_lifecycle_stage(stage_filter)?) }
+    let ch = if channel_filter.trim().is_empty() { "" } else { crm_validate_channel(channel_filter)? }
+    let tag = ascii_lower(crm_clean_text(tag_filter, 48u64))
+    let min_ltv = if min_ltv_cents < 0i64 { 0i64 } else { min_ltv_cents }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(st.clone()), sql_int(min_ltv)]
+    let rs = db.query_params(segment_contacts_sql(!st.is_empty()), p.view_of())?
+    let has_ch = !ch.is_empty()
+    let opted_in = if has_ch { load_opted_in_contacts(mut db, proj.clone(), ch.clone())? } else { Set.new<str>() }
+    let (raw_sups, hashed_sups): (Set<str>, Vec<str>) = if has_ch { load_channel_suppressions(mut db, proj, ch.clone())? } else { (Set.new<str>(), Vec.new<str>()) }
+    let out: Vec<CrmContact> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        if has_ch && !opted_in.contains(row_str(row, 0u64)) { continue }
+        if !tag.is_empty() && !csv_has_tag(row_str(row, 14u64), tag) { continue }
+        if has_ch && is_suppressed_in_mem(raw_sups, hashed_sups.view_of(), row_channel_address(row, ch.clone())) {
+            continue
+        }
+        out.push(contact_from_row(row))
+    }
+    out
+}
+
+pub fn evaluate_segment(
+    mut db: bsqlite.Database,
+    project_id: str,
+    segment_id: str,
+) -> Vec<CrmContact> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let seg = get_segment(mut db, project_id, segment_id)?
+    evaluate_segment_filters(mut db, seg.project_id, seg.stage_filter, seg.tag_filter, seg.channel_filter, seg.min_ltv_cents)?
+}
+
+// ---------------------------------------------------------------------------
+// Campaigns, Four-Stops Safety Gate & Deliverability Spam Circuit Breaker
+// ---------------------------------------------------------------------------
+
+priv fn campaign_from_row(r: bsqlite.OutRow) -> CrmCampaign {
+    CrmCampaign {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), name: row_str(r, 2u64),
+        channel: row_str(r, 3u64), segment_id: row_str(r, 4u64), experiment_id: row_str(r, 5u64),
+        subject: row_str(r, 6u64), body_template: row_str(r, 7u64), status: row_str(r, 8u64),
+        throttle_per_min: row_i64(r, 9u64), sent_count: row_i64(r, 10u64),
+        bounce_count: row_i64(r, 11u64), complaint_count: row_i64(r, 12u64),
+        approval_id: row_str(r, 13u64), created_s: row_i64(r, 14u64),
+    }
+}
+
+pub fn get_campaign(
+    mut db: bsqlite.Database,
+    project_id: str,
+    campaign_id: str,
+) -> CrmCampaign needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(campaign_id.trim())]
+    let rs = db.query_params(
+        "SELECT id, project_id, name, channel, segment_id, experiment_id, subject, body_template, status, throttle_per_min, sent_count, bounce_count, complaint_count, approval_id, created_s FROM fw_campaigns WHERE project_id = ?1 AND id = ?2 LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "campaign not found for project") }
+    campaign_from_row(rs.rows[0u64])
+}
+
+pub fn create_campaign(
+    mut db: bsqlite.Database,
+    project_id: str,
+    name: str,
+    channel_raw: str,
+    segment_id: str,
+    experiment_id: str,
+    subject: str,
+    body_template: str,
+    throttle_per_min: i64,
+    now_s: i64,
+) -> CrmCampaign needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let clean_name = crm_clean_text(name, 160u64)
+    if clean_name.is_empty() { fail crm_err("campaign name is required") }
+    let ch = crm_validate_channel(channel_raw)?
+    let seg_id = segment_id.trim()
+    if !seg_id.is_empty() {
+        let _ = get_segment(mut db, proj.clone(), seg_id.clone())?
+    }
+    let throttle = if throttle_per_min <= 0i64 { 60i64 } else if throttle_per_min > 10_000i64 { 10_000i64 } else { throttle_per_min }
+    let id = make_id("cmp")
+    let clean_subj = crm_clean_text(subject, 240u64)
+    let clean_body = crm_clean_text(body_template, 8192u64)
+    let exp_id = crm_clean_text(experiment_id, 96u64)
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(proj.clone()), sql_text(clean_name.clone()),
+        sql_text(ch.clone()), sql_text(seg_id.clone()), sql_text(exp_id.clone()),
+        sql_text(clean_subj.clone()), sql_text(clean_body.clone()), sql_text("draft"),
+        sql_int(throttle), sql_int(0i64), sql_int(0i64), sql_int(0i64), sql_text(""), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_campaigns (id, project_id, name, channel, segment_id, experiment_id, subject, body_template, status, throttle_per_min, sent_count, bounce_count, complaint_count, approval_id, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+        p.view_of(),
+    )?
+    CrmCampaign {
+        id: id, project_id: proj, name: clean_name, channel: ch, segment_id: seg_id,
+        experiment_id: exp_id, subject: clean_subj, body_template: clean_body,
+        status: "draft", throttle_per_min: throttle, created_s: now_s,
+    }
+}
+
+priv fn is_ops_approval_granted(
+    mut ops_db: bsqlite.Database,
+    project_id: str,
+    approval_id: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if approval_id.trim().is_empty() { return false }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(approval_id.trim()), sql_text(project_id.trim())]
+    let rs = ops_db.query_params(
+        "SELECT status FROM fw_approvals WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+        p.view_of(),
+    )?
+    !rs.rows.is_empty() && row_str(rs.rows[0u64], 0u64) == "approved"
+}
+
+priv fn resolve_campaign_recipients(
+    mut crm_db: bsqlite.Database,
+    camp: CrmCampaign,
+) -> Vec<CrmContact> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    if camp.segment_id.is_empty() {
+        return evaluate_segment_filters(mut crm_db, camp.project_id, "", "", camp.channel, 0i64)?
+    }
+    let seg = get_segment(mut crm_db, camp.project_id.clone(), camp.segment_id.clone())?
+    let ch = if seg.channel_filter.is_empty() { camp.channel.clone() } else { seg.channel_filter }
+    evaluate_segment_filters(mut crm_db, camp.project_id, seg.stage_filter, seg.tag_filter, ch, seg.min_ltv_cents)?
+}
+
+pub fn queue_campaign_send(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    project_id: str,
+    campaign_id: str,
+    is_cold_outbound: bool,
+    now_s: i64,
+) -> CrmCampaignQueueResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let camp = get_campaign(mut crm_db, project_id, campaign_id)?
+    if camp.status == "paused_spam" {
+        fail crm_err_code(409u16, "campaign is paused_spam by deliverability circuit breaker")
+    }
+    let recipients = resolve_campaign_recipients(mut crm_db, camp.clone())?
+    let rec_count = recipients.len().to_i64()
+    let needs_approval = rec_count > 1i64 || is_cold_outbound
+    let already_approved = camp.status == "approved" && is_ops_approval_granted(mut ops_db, camp.project_id.clone(), camp.approval_id.clone())?
+    if needs_approval && !already_approved {
+        let apr_id = if !camp.approval_id.is_empty() {
+            camp.approval_id.clone()
+        } else {
+            let safe_title = sanitize_text("CRM campaign ${camp.id} (${rec_count} recipients)", 160u64)
+            let safe_detail = sanitize_text("channel=${camp.channel} cold=${is_cold_outbound} recipients=${rec_count}", 240u64)
+            create_pending_approval(mut ops_db, camp.project_id.clone(), camp.id.clone(), "crm_campaign_send", safe_title, safe_detail, now_s * 1000i64)?
+        }
+        let up: Vec<bsqlite.OwnedVal> = [sql_text("pending_approval"), sql_text(apr_id.clone()), sql_text(camp.project_id.clone()), sql_text(camp.id.clone())]
+        let _ = crm_db.exec_params("UPDATE fw_campaigns SET status = ?1, approval_id = ?2 WHERE project_id = ?3 AND id = ?4", up.view_of())?
+        let updated = camp.clone()
+        updated.status = "pending_approval"
+        updated.approval_id = apr_id.clone()
+        return CrmCampaignQueueResult {
+            ok: true, campaign: updated, recipients_count: rec_count, queued_count: 0i64,
+            money_gated: true, auto_heal_allowed: false, approval_id: apr_id,
+            reason: "four_stops_approval_required",
+        }
+    }
+    let queued: i64 = 0i64
+    let _ = crm_db.exec("BEGIN IMMEDIATE")?
+    let q_res: Result<i64, bsqlite.Error> = try {
+        for c in recipients {
+            let did = make_id("dlv")
+            let idem = "${camp.id}:${c.id}"
+            let dp: Vec<bsqlite.OwnedVal> = [
+                sql_text(did), sql_text(camp.project_id.clone()), sql_text(camp.id.clone()),
+                sql_text(c.id.clone()), sql_text(idem), sql_text("queued"), sql_int(now_s),
+            ]
+            let changed = crm_db.exec_params(
+                "INSERT OR IGNORE INTO fw_deliveries (id, project_id, campaign_id, contact_id, idempotency_key, status, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                dp.view_of(),
+            )?
+            if changed > 0i64 { queued += 1i64 }
+        }
+        let next_sent = camp.sent_count + queued
+        let cp: Vec<bsqlite.OwnedVal> = [sql_text("sending"), sql_int(next_sent), sql_text(camp.project_id.clone()), sql_text(camp.id.clone())]
+        let _ = crm_db.exec_params("UPDATE fw_campaigns SET status = ?1, sent_count = ?2 WHERE project_id = ?3 AND id = ?4", cp.view_of())?
+        .Ok(next_sent)
+    } catch { e => .Err(e) }
+    let final_sent = match q_res {
+        .Ok(n) => { let _ = crm_db.exec("COMMIT")?; n }
+        .Err(e) => { let _ = try crm_db.exec("ROLLBACK"); fail e }
+    }
+    let updated = camp.clone()
+    updated.status = "sending"
+    updated.sent_count = final_sent
+    CrmCampaignQueueResult {
+        ok: true, campaign: updated, recipients_count: rec_count, queued_count: queued,
+        money_gated: true, auto_heal_allowed: false, approval_id: camp.approval_id, reason: "queued",
+    }
+}
+
+pub fn approve_campaign(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    project_id: str,
+    campaign_id: str,
+    approval_token: str,
+    decided_by: str,
+    now_ms_val: i64,
+) -> CrmCampaign needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let camp = get_campaign(mut crm_db, project_id, campaign_id)?
+    if camp.approval_id.is_empty() {
+        fail crm_err("campaign has no pending approval_id")
+    }
+    let apr_res = try {
+        decide_approval(mut ops_db, camp.approval_id.clone(), "approved", approval_token, decided_by, now_ms_val)?
+    } catch {
+        Gen3Error { message } => fail crm_err_code(403u16, message)
+        _ => ?
+    }
+    if apr_res.status != "approved" {
+        fail crm_err_code(403u16, "approval was not granted")
+    }
+    let up: Vec<bsqlite.OwnedVal> = [sql_text("approved"), sql_text(camp.project_id.clone()), sql_text(camp.id.clone())]
+    let _ = crm_db.exec_params("UPDATE fw_campaigns SET status = ?1 WHERE project_id = ?2 AND id = ?3", up.view_of())?
+    let updated = camp.clone()
+    updated.status = "approved"
+    updated
+}
+
+pub fn record_delivery_feedback(
+    mut crm_db: bsqlite.Database,
+    project_id: str,
+    campaign_id: str,
+    contact_id: str,
+    kind_raw: str,
+    reason: str,
+    now_s: i64,
+) -> CrmDeliveryFeedbackResult needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let kind = ascii_lower(kind_raw.trim())
+    if kind != "bounce" && kind != "complaint" {
+        fail crm_err("feedback kind must be bounce or complaint")
+    }
+    let camp = get_campaign(mut crm_db, project_id, campaign_id)?
+    let c = get_contact(mut crm_db, project_id, contact_id)?
+    let addr = contact_channel_address(c.clone(), camp.channel.clone())
+    if !addr.is_empty() {
+        let sup_reason = if reason.trim().is_empty() { "delivery_${kind}" } else { reason.clone() }
+        let _ = add_suppression(mut crm_db, camp.project_id.clone(), camp.channel.clone(), addr, sup_reason, now_s)?
+    }
+    let dp: Vec<bsqlite.OwnedVal> = [sql_text(kind.clone()), sql_text(camp.project_id.clone()), sql_text(camp.id.clone()), sql_text(c.id.clone())]
+    let _ = crm_db.exec_params(
+        "UPDATE fw_deliveries SET status = ?1 WHERE project_id = ?2 AND campaign_id = ?3 AND contact_id = ?4",
+        dp.view_of(),
+    )?
+    let next_bounce = if kind == "bounce" { camp.bounce_count + 1i64 } else { camp.bounce_count }
+    let next_complaint = if kind == "complaint" { camp.complaint_count + 1i64 } else { camp.complaint_count }
+    let trip_spam = kind == "complaint" && (
+        (camp.sent_count >= 10i64 && next_complaint * 1000i64 >= camp.sent_count)
+        || (camp.sent_count < 10i64 && next_complaint >= 2i64)
+    )
+    let next_status = if trip_spam { "paused_spam" } else { camp.status.clone() }
+    let up: Vec<bsqlite.OwnedVal> = [
+        sql_int(next_bounce), sql_int(next_complaint), sql_text(next_status.clone()),
+        sql_text(camp.project_id.clone()), sql_text(camp.id.clone()),
+    ]
+    let _ = crm_db.exec_params(
+        "UPDATE fw_campaigns SET bounce_count = ?1, complaint_count = ?2, status = ?3 WHERE project_id = ?4 AND id = ?5",
+        up.view_of(),
+    )?
+    CrmDeliveryFeedbackResult {
+        ok: true, campaign_id: camp.id, contact_id: c.id, kind: kind,
+        suppressed: true, paused_spam: trip_spam || next_status == "paused_spam",
+        status: next_status, sent_count: camp.sent_count, bounce_count: next_bounce, complaint_count: next_complaint,
+    }
+}

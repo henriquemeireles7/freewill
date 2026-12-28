@@ -194,7 +194,7 @@ priv fn parse_serve_port(raw: str, fallback: u16) -> u16 {
     n.to_u16()
 }
 
-priv fn parse_serve_args(args: [str]) -> (str, u16) {
+pub fn parse_serve_args(args: [str]) -> (str, u16) {
     let host = "127.0.0.1"
     let port: u16 = 8787u16
     let i: u64 = 0u64

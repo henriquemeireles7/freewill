@@ -549,23 +549,32 @@ priv fn route_health_watch(
 // Top-Level Request Routing (With Pulse Cache Invalidation)
 // ---------------------------------------------------------------------------
 
-pub fn route_http_cached(
+priv fn route_http_core_pre(
     mut db: bsqlite.Database,
     mut cache: ServerCache,
     req: HttpRequest,
     now: i64,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+) -> Option<HttpResponse> needs { std.sys.Fs } {
     if req.method == "GET" {
-        if route_health_pulse(mut db, mut cache, req, now) is .Some(res) { return res }
+        if route_health_pulse(mut db, mut cache, req, now) is .Some(res) { return .Some(res) }
         if !req.path.starts_with("/api/") && !req.path.starts_with("/v1/") {
-            if route_static(req) is .Some(res) { return res }
+            if route_static(req) is .Some(res) { return .Some(res) }
         }
-    } else if req.path == "/api/experiments/bucket" {
-        return handle_bucket_request(req.body)
-    } else {
-        cache.pulse_json = ""
-        cache.pulse_at_ms = 0i64
+        return .None
     }
+    if req.path == "/api/experiments/bucket" {
+        return .Some(handle_bucket_request(req.body))
+    }
+    cache.pulse_json = ""
+    cache.pulse_at_ms = 0i64
+    .None
+}
+
+priv fn route_http_core_post(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     if route_workflows_a(mut db, req, now) is .Some(res) { return res }
     if route_workflows_b(mut db, req, now) is .Some(res) { return res }
     if route_board_reads(mut db, req, now) is .Some(res) { return res }
@@ -573,6 +582,28 @@ pub fn route_http_cached(
     if route_health_watch(mut db, req, now) is .Some(res) { return res }
     if route_server_api(mut db, req, now) is .Some(res) { return res }
     http_error(404u16, "Route not found: ${req.method} ${req.path}")
+}
+
+pub fn route_http_cached_with_crm(
+    mut db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    mut cache: ServerCache,
+    req: HttpRequest,
+    now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if route_http_core_pre(mut db, mut cache, req, now) is .Some(res) { return res }
+    if route_crm_api(mut db, mut crm_db, req, now) is .Some(res) { return res }
+    route_http_core_post(mut db, req, now)
+}
+
+pub fn route_http_cached(
+    mut db: bsqlite.Database,
+    mut cache: ServerCache,
+    req: HttpRequest,
+    now: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if route_http_core_pre(mut db, mut cache, req, now) is .Some(res) { return res }
+    route_http_core_post(mut db, req, now)
 }
 
 pub fn route_http_request(

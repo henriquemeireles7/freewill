@@ -1,0 +1,530 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Customer Brain HTTP REST API (/api/crm/*), Stdio MCP Tools & Benchmarks
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+priv struct CrmContactResp { pub ok: bool = true, pub contact: CrmContact }
+
+@derive(std.Json, Eq, Show)
+priv struct CrmContactsListResp { pub ok: bool = true, pub contacts: Vec<CrmContact>, pub count: i64 = 0i64 }
+
+@derive(std.Json, Eq, Show)
+priv struct CrmTimelineResp { pub ok: bool = true, pub events: Vec<CrmTimelineEvent> }
+
+@derive(std.Json, Eq, Show)
+priv struct CrmFeedbackTopResp { pub ok: bool = true, pub items: Vec<CrmFeedbackRanked> }
+
+@derive(std.Json, Eq, Show)
+priv struct CrmVoteResp { pub ok: bool = true, pub feedback_id: str, pub contact_id: str, pub weight_cents: i64 = 0i64 }
+
+@derive(std.Json, Eq, Show)
+pub struct CrmBenchResult {
+    pub ok: bool = true
+    pub contacts_seeded: i64 = 0i64
+    pub upsert_ms: f64 = 0.0
+    pub upsert_ops_sec: i64 = 0i64
+    pub lookup_iters: i64 = 0i64
+    pub lookup_us: f64 = 0.0
+    pub segment_iters: i64 = 0i64
+    pub segment_matches: i64 = 0i64
+    pub segment_us: f64 = 0.0
+    pub ingest_iters: i64 = 0i64
+    pub ingest_us: f64 = 0.0
+    pub feedback_iters: i64 = 0i64
+    pub feedback_us: f64 = 0.0
+}
+
+priv fn crm_cursor(body: str) -> Option<std.json.Cursor> {
+    if body.trim().is_empty() { .None } else { .Some(std.json.Cursor.new(body)) }
+}
+
+priv fn crm_proj_from_req(req: HttpRequest, c: Option<std.json.Cursor>) -> str {
+    let hdr = req.project_header.trim()
+    if !hdr.is_empty() { return hdr }
+    let q = query_param(req.query, "project_id").trim()
+    if !q.is_empty() { return q }
+    d_str(c, "project_id", "freewill")
+}
+
+priv fn crm_contact_input_from_cursor(proj: str, c: Option<std.json.Cursor>) -> CrmContactInput {
+    CrmContactInput {
+        project_id: proj.clone(),
+        canonical_person_id: d_str(c, "canonical_person_id", ""),
+        full_name: d_str(c, "full_name", ""),
+        email: d_str2(c, "email", "email_norm", ""),
+        phone: d_str2(c, "phone", "phone_e164", ""),
+        whatsapp_id: d_str(c, "whatsapp_id", ""),
+        ig_handle: d_str(c, "ig_handle", ""),
+        stripe_customer_id: d_str(c, "stripe_customer_id", ""),
+        lastlink_customer_id: d_str(c, "lastlink_customer_id", ""),
+        currency: d_str(c, "currency", "USD"),
+        enrichment_json: d_str(c, "enrichment_json", "{}"),
+        tags_csv: d_str2(c, "tags_csv", "tags", ""),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Groups (Decomposed for Low Cognitive Complexity)
+// ---------------------------------------------------------------------------
+
+priv fn handle_crm_contact_get(
+    mut crm_db: bsqlite.Database, proj: str, query: str,
+) -> HttpResponse needs { std.sys.Fs } {
+    let cid = query_param(query, "id").trim()
+    let cid2 = if cid.is_empty() { query_param(query, "contact_id").trim() } else { cid }
+    let kind = query_param(query, "kind").trim()
+    let val = query_param(query, "value").trim()
+    try {
+        if !cid2.is_empty() {
+            return http_json(200u16, "OK", std.json.encode(CrmContactResp { ok: true, contact: get_contact(mut crm_db, proj, cid2)? }))
+        }
+        if !kind.is_empty() {
+            return match resolve_contact_by_identity(mut crm_db, proj, kind, val)? {
+                .Some(ct) => http_json(200u16, "OK", std.json.encode(CrmContactResp { ok: true, contact: ct }))
+                .None => http_error(404u16, "contact not found for identity")
+            }
+        }
+        http_error(400u16, "id/contact_id or kind+value query parameters required")
+    } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") }
+}
+
+priv fn route_crm_contacts(
+    mut crm_db: bsqlite.Database, req: HttpRequest, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let c = crm_cursor(req.body)
+    let proj = crm_proj_from_req(req, c)
+    if req.path == "/api/crm/contacts" {
+        if req.method == "GET" { return .Some(handle_crm_contact_get(mut crm_db, proj, req.query)) }
+        if req.method == "POST" {
+            return .Some(try {
+                let ct = upsert_contact(mut crm_db, crm_contact_input_from_cursor(proj, c), now_s)?
+                http_json(200u16, "OK", std.json.encode(CrmContactResp { ok: true, contact: ct }))
+            } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+        }
+    }
+    if req.method == "POST" && req.path == "/api/crm/contacts/stage" {
+        return .Some(try {
+            let ct = set_lifecycle_stage(mut crm_db, proj, d_str2(c, "contact_id", "id", ""), d_str2(c, "lifecycle_stage", "stage", ""), now_s)?
+            http_json(200u16, "OK", std.json.encode(CrmContactResp { ok: true, contact: ct }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "POST" && req.path == "/api/crm/contacts/enrich" {
+        return .Some(try {
+            let ct = enrich_contact(mut crm_db, proj, d_str2(c, "contact_id", "id", ""), d_str(c, "enrichment_json", ""), d_str2(c, "tags_csv", "tags", ""), now_s)?
+            http_json(200u16, "OK", std.json.encode(CrmContactResp { ok: true, contact: ct }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "POST" && req.path == "/api/crm/consents" {
+        return .Some(try {
+            let cn = record_consent(mut crm_db, proj, d_str(c, "contact_id", ""), d_str(c, "channel", ""), d_str(c, "status", ""), d_str(c, "source", ""), d_str(c, "proof_hash", ""), now_s)?
+            http_json(200u16, "OK", std.json.encode(cn))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "GET" && req.path == "/api/crm/consents/check" {
+        return .Some(try {
+            let res = is_contactable(mut crm_db, proj, query_param(req.query, "contact_id"), query_param(req.query, "channel"))?
+            http_json(200u16, "OK", std.json.encode(res))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+priv fn handle_crm_segment_eval(
+    mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>,
+) -> HttpResponse needs { std.sys.Fs } {
+    let is_get = req.method == "GET"
+    let seg_id = if is_get { query_param(req.query, "segment_id") } else { d_str2(c, "segment_id", "id", "") }
+    try {
+        let rows = if !seg_id.trim().is_empty() {
+            evaluate_segment(mut crm_db, proj, seg_id)?
+        } else {
+            let st = if is_get { query_param(req.query, "stage_filter") } else { d_str(c, "stage_filter", "") }
+            let tg = if is_get { query_param(req.query, "tag_filter") } else { d_str(c, "tag_filter", "") }
+            let ch = if is_get { query_param(req.query, "channel_filter") } else { d_str(c, "channel_filter", "") }
+            let ml = if is_get { query_i64(req.query, "min_ltv_cents", 0i64) } else { d_i64(c, "min_ltv_cents", 0i64) }
+            evaluate_segment_filters(mut crm_db, proj, st, tg, ch, ml)?
+        }
+        let cnt = rows.len().to_i64()
+        http_json(200u16, "OK", std.json.encode(CrmContactsListResp { ok: true, contacts: rows, count: cnt }))
+    } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") }
+}
+
+priv fn route_crm_inbox_segments(
+    mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "POST" && req.path == "/api/crm/messages" {
+        return .Some(try {
+            let m = ingest_channel_message(mut crm_db, proj, d_str(c, "contact_id", ""), d_str(c, "channel", ""), d_str(c, "direction", "inbound"), d_str2(c, "body_text", "body", ""), d_str(c, "external_thread_id", ""), d_str(c, "external_id", ""), now_s)?
+            http_json(200u16, "OK", std.json.encode(m))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "GET" && req.path == "/api/crm/timeline" {
+        return .Some(try {
+            let evs = list_contact_timeline(mut crm_db, proj, query_param(req.query, "contact_id"), query_i64(req.query, "limit", 50i64))?
+            http_json(200u16, "OK", std.json.encode(CrmTimelineResp { ok: true, events: evs }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "POST" && req.path == "/api/crm/segments" {
+        return .Some(try {
+            let seg = create_segment(mut crm_db, proj, d_str(c, "name", ""), d_str(c, "stage_filter", ""), d_str(c, "tag_filter", ""), d_str(c, "channel_filter", ""), d_i64(c, "min_ltv_cents", 0i64), now_s)?
+            http_json(200u16, "OK", std.json.encode(seg))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if (req.method == "GET" || req.method == "POST") && req.path == "/api/crm/segments/eval" {
+        return .Some(handle_crm_segment_eval(mut crm_db, proj, req, c))
+    }
+    .None
+}
+
+priv fn route_crm_campaigns(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_ms_val: i64, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if req.method != "POST" { return .None }
+    if req.path == "/api/crm/campaigns" {
+        return .Some(try {
+            let cmp = create_campaign(mut crm_db, proj, d_str(c, "name", ""), d_str(c, "channel", ""), d_str(c, "segment_id", ""), d_str(c, "experiment_id", ""), d_str(c, "subject", ""), d_str(c, "body_template", ""), d_i64(c, "throttle_per_min", 60i64), now_s)?
+            http_json(200u16, "OK", std.json.encode(cmp))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/campaigns/queue" {
+        return .Some(try {
+            let res = queue_campaign_send(mut ops_db, mut crm_db, proj, d_str2(c, "campaign_id", "id", ""), d_bool(c, "is_cold_outbound", false), now_s)?
+            http_json(200u16, "OK", std.json.encode(res))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/campaigns/approve" {
+        return .Some(try {
+            let cmp = approve_campaign(mut ops_db, mut crm_db, proj, d_str2(c, "campaign_id", "id", ""), d_str(c, "approval_token", ""), d_str(c, "decided_by", "operator"), now_ms_val)?
+            http_json(200u16, "OK", std.json.encode(cmp))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/campaigns/feedback" {
+        return .Some(try {
+            let res = record_delivery_feedback(mut crm_db, proj, d_str(c, "campaign_id", ""), d_str(c, "contact_id", ""), d_str(c, "kind", ""), d_str(c, "reason", ""), now_s)?
+            http_json(200u16, "OK", std.json.encode(res))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+priv fn route_crm_attr_gdpr(
+    mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "POST" && req.path == "/api/crm/attributions" {
+        return .Some(try {
+            let a = record_attribution(mut crm_db, proj, d_str(c, "contact_id", ""), d_str(c, "touch_kind", "first"), d_str(c, "utm_source", ""), d_str(c, "utm_medium", ""), d_str(c, "utm_campaign", ""), d_str(c, "fbclid", ""), d_str(c, "gclid", ""), d_str(c, "ref_code", ""), now_s)?
+            http_json(200u16, "OK", std.json.encode(a))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "POST" && req.path == "/api/crm/revenue" {
+        return .Some(try {
+            let r = record_revenue_event(mut crm_db, proj, d_str(c, "contact_id", ""), d_str(c, "provider", "stripe"), d_str(c, "external_event_id", ""), d_i64(c, "amount_cents", 0i64), d_str(c, "currency", "USD"), d_str(c, "status", "paid"), now_s)?
+            http_json(200u16, "OK", std.json.encode(r))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "POST" && req.path == "/api/crm/capi" {
+        return .Some(try {
+            let o = enqueue_capi_outbox(mut crm_db, proj, d_str(c, "platform", "meta"), d_str(c, "event_name", ""), d_str(c, "payload_json", "{}"), now_s)?
+            http_json(200u16, "OK", std.json.encode(o))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if (req.method == "GET" || req.method == "POST") && req.path == "/api/crm/gdpr/export" {
+        let cid = if req.method == "GET" { query_param(req.query, "contact_id") } else { d_str2(c, "contact_id", "id", "") }
+        return .Some(try {
+            http_json(200u16, "OK", std.json.encode(export_contact(mut crm_db, proj, cid, now_s)?))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "POST" && req.path == "/api/crm/gdpr/forget" {
+        return .Some(try {
+            http_json(200u16, "OK", std.json.encode(forget_contact(mut crm_db, proj, d_str2(c, "contact_id", "id", ""), now_s)?))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+priv fn route_crm_feedback_ref_content(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method == "POST" && req.path == "/api/crm/feedback" {
+        return .Some(try {
+            http_json(200u16, "OK", std.json.encode(create_feedback(mut crm_db, proj, d_str(c, "contact_id", ""), d_str(c, "title", ""), d_str(c, "body", ""), now_s)?))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "POST" && req.path == "/api/crm/feedback/vote" {
+        return .Some(try {
+            let fbid = d_str(c, "feedback_id", "")
+            let cid = d_str(c, "contact_id", "")
+            let w = vote_feedback(mut crm_db, proj, fbid.clone(), cid.clone())?
+            http_json(200u16, "OK", std.json.encode(CrmVoteResp { ok: true, feedback_id: fbid, contact_id: cid, weight_cents: w }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "GET" && req.path == "/api/crm/feedback/top" {
+        return .Some(try {
+            let items = top_feedback_by_ltv(mut crm_db, proj, query_i64(req.query, "limit", 20i64))?
+            http_json(200u16, "OK", std.json.encode(CrmFeedbackTopResp { ok: true, items: items }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "POST" && req.path == "/api/crm/referrals" {
+        return .Some(try {
+            http_json(200u16, "OK", std.json.encode(create_referral(mut crm_db, proj, d_str(c, "code", ""), d_str(c, "owner_contact_id", ""))?))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "POST" && req.path == "/api/crm/referrals/redeem" {
+        return .Some(try {
+            http_json(200u16, "OK", std.json.encode(redeem_referral(mut crm_db, proj, d_str(c, "code", ""), d_str(c, "redeemer_contact_id", ""), d_i64(c, "revenue_cents", 0i64), now_s)?))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.method == "POST" && req.path == "/api/crm/content-queue" {
+        return .Some(try {
+            let item = queue_content(mut ops_db, mut crm_db, proj, d_str(c, "channel", ""), d_str(c, "title", ""), d_str(c, "body", ""), d_i64(c, "scheduled_s", now_s), now_s)?
+            http_json(200u16, "OK", std.json.encode(item))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+priv fn crm_check_project_header_conflict(req: HttpRequest, c: Option<std.json.Cursor>) -> Option<HttpResponse> {
+    let hdr = req.project_header.trim()
+    if hdr.is_empty() { return .None }
+    let q = query_param(req.query, "project_id").trim()
+    if !q.is_empty() && q != hdr {
+        return .Some(http_error(403u16, "Forbidden: cross-project access denied"))
+    }
+    let b = d_str(c, "project_id", "").trim()
+    if !b.is_empty() && b != hdr {
+        return .Some(http_error(403u16, "Forbidden: cross-project access denied"))
+    }
+    .None
+}
+
+pub fn route_crm_api(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    req: HttpRequest,
+    now_ms_val: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if !req.path.starts_with("/api/crm/") { return .None }
+    let now_s = now_ms_val / 1000i64
+    let c = crm_cursor(req.body)
+    if crm_check_project_header_conflict(req.clone(), c) is .Some(denied) { return .Some(denied) }
+    let proj = crm_proj_from_req(req, c)
+    if route_crm_contacts(mut crm_db, req.clone(), now_s) is .Some(res) { return .Some(res) }
+    if route_crm_inbox_segments(mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
+    if route_crm_campaigns(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_ms_val, now_s) is .Some(res) { return .Some(res) }
+    if route_crm_attr_gdpr(mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
+    route_crm_feedback_ref_content(mut ops_db, mut crm_db, proj, req, c, now_s)
+}
+
+// ---------------------------------------------------------------------------
+// Stdio MCP Tools for Customer Brain (Four-Stops money_gated on send/publish)
+// ---------------------------------------------------------------------------
+
+pub fn push_tools_crm(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    add_mcp_tool(mut tools, "freewill.crm_upsert_contact", "Upsert a customer contact and sync normalized identities in isolated crm.db", r#"{"type":"object","properties":{"project_id":{"type":"string"},"canonical_person_id":{"type":"string"},"full_name":{"type":"string"},"email":{"type":"string"},"phone":{"type":"string"},"whatsapp_id":{"type":"string"},"ig_handle":{"type":"string"},"stripe_customer_id":{"type":"string"},"lastlink_customer_id":{"type":"string"},"tags_csv":{"type":"string"},"enrichment_json":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_lookup_contact", "Resolve a customer contact by id or O(1) indexed identity (email/phone/whatsapp/ig/stripe/lastlink)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"kind":{"type":"string"},"value":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_record_consent", "Record channel opt-in/opt-out/revoked consent with SHA-256 proof and auto-suppression", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"channel":{"type":"string"},"status":{"type":"string"},"source":{"type":"string"},"proof_hash":{"type":"string"}},"required":["project_id","contact_id","channel","status"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_ingest_message", "Ingest inbound or outbound channel message, update 24h thread window, and append timeline", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"channel":{"type":"string"},"direction":{"type":"string"},"body_text":{"type":"string"},"external_thread_id":{"type":"string"},"external_id":{"type":"string"}},"required":["project_id","contact_id","channel","direction","body_text"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_eval_segment", "Evaluate a saved or ad-hoc customer segment with parameterized SQL respecting consents and suppressions", r#"{"type":"object","properties":{"project_id":{"type":"string"},"segment_id":{"type":"string"},"stage_filter":{"type":"string"},"tag_filter":{"type":"string"},"channel_filter":{"type":"string"},"min_ltv_cents":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_queue_campaign", "Queue a campaign send with Four-Stops approval gate for bulk (>1) or cold outbound broadcasts", r#"{"type":"object","properties":{"project_id":{"type":"string"},"campaign_id":{"type":"string"},"is_cold_outbound":{"type":"boolean"}},"required":["project_id","campaign_id"]}"#, true)
+    add_mcp_tool(mut tools, "freewill.crm_record_revenue", "Record an idempotent Stripe or Lastlink revenue event and atomically update contact LTV", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"provider":{"type":"string"},"external_event_id":{"type":"string"},"amount_cents":{"type":"integer"},"currency":{"type":"string"},"status":{"type":"string"}},"required":["project_id","contact_id","provider","external_event_id","amount_cents"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_gdpr_export", "Export a complete portable GDPR/LGPD JSON bundle for a contact with SHA-256 audit receipt", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_gdpr_forget", "Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_top_feedback", "Rank customer feature requests by summed voter LTV cents", r#"{"type":"object","properties":{"project_id":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_queue_content", "Queue outbound channel content into pending_approval with Four-Stops gate", r#"{"type":"object","properties":{"project_id":{"type":"string"},"channel":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"scheduled_s":{"type":"integer"}},"required":["project_id","channel","title"]}"#, true)
+}
+
+priv fn mcp_crm_contacts_dispatch(
+    mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let proj = d_str(args, "project_id", "freewill")
+    if name == "freewill.crm_upsert_contact" {
+        return .Some(try {
+            (true, std.json.encode(upsert_contact(mut crm_db, crm_contact_input_from_cursor(proj, args), now_s)?))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_lookup_contact" {
+        return .Some(try {
+            let cid = d_str2(args, "contact_id", "id", "")
+            if !cid.trim().is_empty() {
+                (true, std.json.encode(get_contact(mut crm_db, proj, cid)?))
+            } else {
+                match resolve_contact_by_identity(mut crm_db, proj, d_str(args, "kind", ""), d_str(args, "value", ""))? {
+                    .Some(ct) => (true, std.json.encode(ct))
+                    .None => (false, "contact not found")
+                }
+            }
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_record_consent" {
+        return .Some(try {
+            let cn = record_consent(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "channel", ""), d_str(args, "status", ""), d_str(args, "source", ""), d_str(args, "proof_hash", ""), now_s)?
+            (true, std.json.encode(cn))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_ingest_message" {
+        return .Some(try {
+            let m = ingest_channel_message(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "channel", ""), d_str(args, "direction", "inbound"), d_str2(args, "body_text", "body", ""), d_str(args, "external_thread_id", ""), d_str(args, "external_id", ""), now_s)?
+            (true, std.json.encode(m))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_eval_segment" {
+        return .Some(try {
+            let sid = d_str(args, "segment_id", "")
+            let rows = if !sid.trim().is_empty() {
+                evaluate_segment(mut crm_db, proj, sid)?
+            } else {
+                evaluate_segment_filters(mut crm_db, proj, d_str(args, "stage_filter", ""), d_str(args, "tag_filter", ""), d_str(args, "channel_filter", ""), d_i64(args, "min_ltv_cents", 0i64))?
+            }
+            (true, std.json.encode(CrmContactsListResp { ok: true, contacts: rows, count: rows.len().to_i64() }))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    .None
+}
+
+pub fn dispatch_mcp_crm(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    name: str,
+    args: Option<std.json.Cursor>,
+    ts_ms: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !name.starts_with("freewill.crm_") { return .None }
+    let now_s = ts_ms / 1000i64
+    if mcp_crm_contacts_dispatch(mut crm_db, name, args, now_s) is .Some(r) { return .Some(r) }
+    let proj = d_str(args, "project_id", "freewill")
+    if name == "freewill.crm_queue_campaign" {
+        return .Some(try {
+            (true, std.json.encode(queue_campaign_send(mut ops_db, mut crm_db, proj, d_str2(args, "campaign_id", "id", ""), d_bool(args, "is_cold_outbound", false), now_s)?))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_record_revenue" {
+        return .Some(try {
+            (true, std.json.encode(record_revenue_event(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "provider", "stripe"), d_str(args, "external_event_id", ""), d_i64(args, "amount_cents", 0i64), d_str(args, "currency", "USD"), d_str(args, "status", "paid"), now_s)?))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_gdpr_export" {
+        return .Some(try {
+            (true, std.json.encode(export_contact(mut crm_db, proj, d_str2(args, "contact_id", "id", ""), now_s)?))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_gdpr_forget" {
+        return .Some(try {
+            (true, std.json.encode(forget_contact(mut crm_db, proj, d_str2(args, "contact_id", "id", ""), now_s)?))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_top_feedback" {
+        return .Some(try {
+            let items = top_feedback_by_ltv(mut crm_db, proj, d_i64(args, "limit", 20i64))?
+            (true, std.json.encode(CrmFeedbackTopResp { ok: true, items: items }))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_queue_content" {
+        return .Some(try {
+            let item = queue_content(mut ops_db, mut crm_db, proj, d_str(args, "channel", ""), d_str(args, "title", ""), d_str(args, "body", ""), d_i64(args, "scheduled_s", now_s), now_s)?
+            (true, std.json.encode(item))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// CRM Hot-Path Benchmark Harness (Used for 3 Measured Speed Rounds)
+// ---------------------------------------------------------------------------
+
+priv fn bench_seed_contacts(
+    mut crm_db: bsqlite.Database, proj: str, n_contacts: i64, now_s: i64,
+) -> (Vec<str>, f64, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let sample_ids: Vec<str> = []
+    let t0 = std.sys.Clock.wall().ns
+    for i in 0i64..n_contacts {
+        let tag = if (i % 2i64) == 0i64 { "vip,launch" } else { "trial" }
+        let inp = CrmContactInput {
+            project_id: proj.clone(), full_name: "Customer ${i}",
+            email: "cust${i}@example.com", phone: "+1555000${i}", tags_csv: tag,
+        }
+        let ct = try { upsert_contact(mut crm_db, inp, now_s)? } catch { _ => continue }
+        if i < 20i64 { sample_ids.push(ct.id.clone()) }
+        let _: Option<CrmConsent> = try record_consent(mut crm_db, proj.clone(), ct.id.clone(), "email", "opted_in", "bench", "", now_s)
+        if (i % 3i64) == 0i64 {
+            let _: Option<CrmRevenueEvent> = try record_revenue_event(mut crm_db, proj.clone(), ct.id.clone(), "stripe", "evt_${i}", 4900i64 + (i * 10i64), "USD", "paid", now_s)
+        }
+        if (i % 25i64) == 0i64 {
+            let _: Option<CrmSuppression> = try add_suppression(mut crm_db, proj.clone(), "email", "cust${i}@example.com", "bench_bounce", now_s)
+        }
+    }
+    let up_ns = std.num.max(1i64, std.sys.Clock.wall().ns - t0)
+    (sample_ids, round4(up_ns.to_f64() / 1_000_000.0), ((n_contacts.to_f64() * 1_000_000_000.0) / up_ns.to_f64()).to_i64())
+}
+
+priv fn bench_feedback_ranking(
+    mut crm_db: bsqlite.Database, proj: str, sample_ids: [str], fb_iters: i64, now_s: i64,
+) -> f64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let fb_ids: Vec<str> = []
+    for i in 0u64..sample_ids.len() {
+        let fb = try { create_feedback(mut crm_db, proj.clone(), sample_ids[i].clone(), "Feature ${i}", "Details ${i}", now_s)? } catch { _ => continue }
+        fb_ids.push(fb.id)
+    }
+    for i in 0u64..fb_ids.len() {
+        for j in 0u64..sample_ids.len() {
+            if ((i + j) % 2u64) == 0u64 {
+                let _: Option<i64> = try vote_feedback(mut crm_db, proj.clone(), fb_ids[i].clone(), sample_ids[j].clone())
+            }
+        }
+    }
+    let t4 = std.sys.Clock.wall().ns
+    for _ in 0i64..fb_iters {
+        let _: Option<Vec<CrmFeedbackRanked>> = try top_feedback_by_ltv(mut crm_db, proj.clone(), 20i64)
+    }
+    let fb_ns = std.num.max(1i64, std.sys.Clock.wall().ns - t4)
+    round4(fb_ns.to_f64() / (fb_iters.to_f64() * 1000.0))
+}
+
+pub fn run_crm_bench(
+    mut crm_db: bsqlite.Database,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now_s = crm_now_s()
+    let proj = "crmbench"
+    let n_contacts: i64 = 520i64
+    let (sample_ids, up_ms, up_ops) = bench_seed_contacts(mut crm_db, proj.clone(), n_contacts, now_s)
+
+    let lookup_iters: i64 = 500i64
+    let t1 = std.sys.Clock.wall().ns
+    for i in 0i64..lookup_iters {
+        let idx = i % n_contacts
+        let _: Option<Option<CrmContact>> = try resolve_contact_by_identity(mut crm_db, proj.clone(), "email", "cust${idx}@example.com")
+    }
+    let lk_ns = std.num.max(1i64, std.sys.Clock.wall().ns - t1)
+    let lk_us = round4(lk_ns.to_f64() / (lookup_iters.to_f64() * 1000.0))
+
+    let seg_id = try { create_segment(mut crm_db, proj.clone(), "paid-vip", "paid", "vip", "email", 4000i64, now_s)?.id } catch { _ => "" }
+    let seg_iters: i64 = 30i64
+    let seg_matches: i64 = 0i64
+    let t2 = std.sys.Clock.wall().ns
+    for _ in 0i64..seg_iters {
+        let rows = try { evaluate_segment(mut crm_db, proj.clone(), seg_id.clone())? } catch { _ => [] }
+        seg_matches = rows.len().to_i64()
+    }
+    let seg_ns = std.num.max(1i64, std.sys.Clock.wall().ns - t2)
+    let seg_us = round4(seg_ns.to_f64() / (seg_iters.to_f64() * 1000.0))
+
+    let ingest_iters: i64 = 100i64
+    let first_cid = if sample_ids.is_empty() { "" } else { sample_ids[0u64].clone() }
+    let t3 = std.sys.Clock.wall().ns
+    for i in 0i64..ingest_iters {
+        let _: Option<CrmMessageIngestResult> = try ingest_channel_message(mut crm_db, proj.clone(), first_cid.clone(), "whatsapp", "inbound", "Hello #${i}", "ext_thr_1", "ext_msg_${i}", now_s + i)
+    }
+    let ing_ns = std.num.max(1i64, std.sys.Clock.wall().ns - t3)
+    let ing_us = round4(ing_ns.to_f64() / (ingest_iters.to_f64() * 1000.0))
+
+    let fb_iters: i64 = 100i64
+    let fb_us = bench_feedback_ranking(mut crm_db, proj, sample_ids.view_of(), fb_iters, now_s)
+
+    std.json.encode(CrmBenchResult {
+        ok: true, contacts_seeded: n_contacts, upsert_ms: up_ms, upsert_ops_sec: up_ops,
+        lookup_iters: lookup_iters, lookup_us: lk_us, segment_iters: seg_iters,
+        segment_matches: seg_matches, segment_us: seg_us, ingest_iters: ingest_iters,
+        ingest_us: ing_us, feedback_iters: fb_iters, feedback_us: fb_us,
+    })
+}

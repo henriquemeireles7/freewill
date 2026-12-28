@@ -443,13 +443,13 @@ priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Op
 }
 
 priv fn handle_one_http_request(
-    mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, conn: std.os.Fd, can_keep_alive: bool,
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, conn: std.os.Fd, can_keep_alive: bool,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let (res, keep) = match move read_http_request_opt(conn, cfg) {
         .Ok(.None) => return false
         .Ok(.Some(req)) => {
             let ka = can_keep_alive && req.keep_alive
-            (route_http_cached(mut db, mut cache, req, now_ms()), ka)
+            (route_http_cached_with_crm(mut db, mut crm_db, mut cache, req, now_ms()), ka)
         }
         .Err(err_res) => (err_res, false)
     }
@@ -458,10 +458,10 @@ priv fn handle_one_http_request(
 }
 
 priv fn handle_http_conn_close(
-    mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, move conn: std.os.Fd,
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, move conn: std.os.Fd,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     defer std.sys.Net.close_quiet(move conn)
-    let _ = handle_one_http_request(mut db, mut cache, cfg, conn, false)
+    let _ = handle_one_http_request(mut db, mut crm_db, mut cache, cfg, conn, false)
     try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
 }
 
@@ -481,14 +481,14 @@ priv fn park_conn(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std
 }
 
 priv fn serve_conn_keepalive(
-    mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, prev_reqs: u32,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
     let reqs = prev_reqs
     let burst: u32 = 0u32
     while burst < 4u32 {
         let can_ka = reqs + 1u32 < KEEP_ALIVE_MAX_REQS && idle.len() < IDLE_CONN_CAP
-        let keep = handle_one_http_request(mut db, mut cache, cfg, conn, can_ka)
+        let keep = handle_one_http_request(mut db, mut crm_db, mut cache, cfg, conn, can_ka)
         reqs += 1u32
         burst += 1u32
         if !keep {
@@ -532,11 +532,11 @@ priv fn drop_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, raw: i32) -> u
 }
 
 priv fn take_conn(
-    mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd,
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
     let ready = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 1u64 }
     if ready > 0u64 {
-        serve_conn_keepalive(mut db, mut cache, cfg, mut p, mut idle, move conn, 0u32)
+        serve_conn_keepalive(mut db, mut crm_db, mut cache, cfg, mut p, mut idle, move conn, 0u32)
         return
     }
     park_conn(mut p, mut idle, move conn, 0u32)
@@ -550,14 +550,14 @@ priv fn background_loop_tick(mut db: bsqlite.Database, mut cache: ServerCache) n
 }
 
 priv fn serve_poll_event(
-    mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, mut p: std.sys.Poller, mut idle: Vec<IdleConn>,
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, mut p: std.sys.Poller, mut idle: Vec<IdleConn>,
     ev: std.sys.PollEvent, listener: std.os.Fd,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
     if ev.token.raw != LISTEN_TOKEN {
         let raw = (ev.token.raw - 1u64).to_i32()
         if idle_index(idle.view_of(), raw) is .Some(_) {
             let prev_reqs = drop_idle(mut p, mut idle, raw)
-            serve_conn_keepalive(mut db, mut cache, cfg, mut p, mut idle, std.os.from_raw(raw), prev_reqs)
+            serve_conn_keepalive(mut db, mut crm_db, mut cache, cfg, mut p, mut idle, std.os.from_raw(raw), prev_reqs)
         }
         return true
     }
@@ -571,7 +571,7 @@ priv fn serve_poll_event(
         }
         match move got {
             .Some(conn) => {
-                take_conn(mut db, mut cache, cfg, mut p, mut idle, move conn)
+                take_conn(mut db, mut crm_db, mut cache, cfg, mut p, mut idle, move conn)
                 accepted += 1u32
             }
             .None => break
@@ -581,7 +581,7 @@ priv fn serve_poll_event(
 }
 
 priv fn serve_poll_loop(
-    mut db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, listener: std.os.Fd,
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, listener: std.os.Fd,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
     let _nb = try std.sys.Net.set_nonblocking(listener, true)
     let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
@@ -595,7 +595,7 @@ priv fn serve_poll_loop(
         let budget = wait_budget_ns(idle.view_of(), now_ms(), cache.last_tick_ms)
         let _n = try { std.sys.Poll.wait(mut p, mut evs, .Some(budget))? } catch { std.sys.IoError { .. } => 0u64 }
         for i in 0u64..evs.len() {
-            if !serve_poll_event(mut db, mut cache, cfg, mut p, mut idle, evs[i], listener) { return true }
+            if !serve_poll_event(mut db, mut crm_db, mut cache, cfg, mut p, mut idle, evs[i], listener) { return true }
         }
         for raw in idle_expired(idle.view_of(), now_ms()) { let _ = drop_idle(mut p, mut idle, raw); std.sys.Net.close_quiet(std.os.from_raw(raw)) }
         background_loop_tick(mut db, mut cache)
@@ -603,25 +603,25 @@ priv fn serve_poll_loop(
     true
 }
 
-pub fn serve_http_loop(
-    mut db: bsqlite.Database, listener: std.os.Fd, cfg: HttpServerConfig,
+pub fn serve_http_loop_with_crm(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, listener: std.os.Fd, cfg: HttpServerConfig,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let cache = ServerCache { last_tick_ms: now_ms() }
-    let polled = provide { std.sys.Poll.Live } { serve_poll_loop(mut db, mut cache, cfg, listener) }
+    let polled = provide { std.sys.Poll.Live } { serve_poll_loop(mut db, mut crm_db, mut cache, cfg, listener) }
     let running = !polled
     while running {
         let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
             std.sys.IoError { kind, .. } => { if kind is .Invalid { running = false }; .None }
         }
         match move accepted {
-            .Some(conn) => { handle_http_conn_close(mut db, mut cache, cfg, move conn); background_loop_tick(mut db, mut cache) }
+            .Some(conn) => { handle_http_conn_close(mut db, mut crm_db, mut cache, cfg, move conn); background_loop_tick(mut db, mut cache) }
             .None => {}
         }
     }
 }
 
-pub fn run_http_server(
-    mut db: bsqlite.Database, host: str, port: u16,
+pub fn run_http_server_with_crm(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, host: str, port: u16,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let h_trim = host.trim()
     let is_loopback = is_loopback_bind(h_trim)
@@ -639,6 +639,18 @@ pub fn run_http_server(
         bind_host: if h_trim.is_empty() { "127.0.0.1" } else { h_trim }, port: port,
         api_token: api_tok, extra_hosts: std.sys.Env.var("FREEWILL_ALLOWED_HOSTS") ?? "",
     }
-    serve_http_loop(mut db, listener, cfg)
+    serve_http_loop_with_crm(mut db, mut crm_db, listener, cfg)
     std.json.encode(OkPayload { ok: true, id: "serve", message: "stopped" })
+}
+
+pub fn run_http_server(
+    mut db: bsqlite.Database, host: str, port: u16,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    match move try open_crm_store(":memory:") {
+        .Ok(crm_db) => {
+            defer bsqlite.Database.close(move crm_db)
+            run_http_server_with_crm(mut db, mut crm_db, host, port)
+        }
+        .Err(e) => std.json.encode(ErrorPayload { ok: false, error: "${e}" })
+    }
 }

@@ -1,0 +1,421 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Isolated Customer Brain SQLite Store (crm.db) — Strict PII Wall from Ops DB
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CrmError {
+    pub message: str
+    pub code: u16 = 400u16
+}
+
+pub fn crm_err(msg: str) -> CrmError {
+    CrmError { message: msg.clone(), code: 400u16 }
+}
+
+pub fn crm_err_code(code: u16, msg: str) -> CrmError {
+    CrmError { message: msg.clone(), code: code }
+}
+
+pub fn crm_now_s() -> i64 needs { std.sys.Clock } {
+    now_ms() / 1000i64
+}
+
+pub fn validate_crm_project(project_id: str) fails { CrmError } {
+    if !is_valid_project_id(project_id.trim()) {
+        fail crm_err("invalid project_id")
+    }
+}
+
+pub fn default_crm_db_path(freewill_db_path: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("FREEWILL_CRM_DB") is .Some(v) {
+        if !v.trim().is_empty() { return v.trim() }
+    }
+    let fw = freewill_db_path.trim()
+    if fw.is_empty() || fw == ":memory:" {
+        return ":memory:"
+    }
+    if fw.ends_with("/freewill.db") && fw.len() > 12u64 {
+        let dir = fw[0u64..(fw.len() - 12u64)].clone()
+        return "${dir}/crm.db"
+    }
+    if fw.ends_with(".db") && fw.len() > 3u64 {
+        let stem = fw[0u64..(fw.len() - 3u64)].clone()
+        return "${stem}.crm.db"
+    }
+    "${fw}.crm.db"
+}
+
+// ---------------------------------------------------------------------------
+// CRM Normalization & Cleaning Helpers (Preserves Customer PII Inside crm.db)
+// ---------------------------------------------------------------------------
+
+pub fn crm_clean_text(text: str, max_len: u64) -> str {
+    let trimmed = strip_control_and_zw(text)
+    if trimmed.len() <= max_len { return trimmed }
+    let cut = trimmed.floor_char_boundary(max_len)
+    trimmed[0u64..cut].clone()
+}
+
+pub fn crm_norm_email(raw: str) -> str {
+    let s = ascii_lower(crm_clean_text(raw, 254u64))
+    if s.is_empty() { return "" }
+    s
+}
+
+pub fn crm_norm_phone(raw: str) -> str {
+    let s = crm_clean_text(raw, 40u64)
+    if s.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    let has_plus = s.starts_with("+")
+    if has_plus { out.push_byte('+') }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { out.push_byte(b) }
+    }
+    let digits_str = std.bytes.Bytes.into_str_lossy(move out)
+    if digits_str.is_empty() || digits_str == "+" { return "" }
+    if has_plus { digits_str } else { "+${digits_str}" }
+}
+
+pub fn crm_norm_handle(raw: str) -> str {
+    let s = ascii_lower(crm_clean_text(raw, 128u64))
+    if s.starts_with("@") && s.len() > 1u64 {
+        return s[1u64..s.len()].clone()
+    }
+    s
+}
+
+pub fn crm_norm_id(raw: str) -> str {
+    crm_clean_text(raw, 128u64)
+}
+
+pub fn crm_norm_identity_val(kind: str, raw: str) -> str {
+    let k = ascii_lower(kind.trim())
+    if k == "email" { return crm_norm_email(raw) }
+    if k == "phone" || k == "whatsapp" { return crm_norm_phone(raw) }
+    if k == "ig" || k == "ig_handle" || k == "instagram" { return crm_norm_handle(raw) }
+    crm_norm_id(raw)
+}
+
+pub fn crm_canonical_identity_kind(raw: str) -> str fails { CrmError } {
+    let k = ascii_lower(raw.trim())
+    if k == "email" { return "email" }
+    if k == "phone" || k == "phone_e164" { return "phone" }
+    if k == "whatsapp" || k == "whatsapp_id" { return "whatsapp" }
+    if k == "ig" || k == "ig_handle" || k == "instagram" { return "ig" }
+    if k == "stripe" || k == "stripe_customer_id" { return "stripe" }
+    if k == "lastlink" || k == "lastlink_customer_id" { return "lastlink" }
+    fail crm_err("unsupported identity kind: ${raw}")
+}
+
+pub fn crm_validate_channel(raw: str) -> str fails { CrmError } {
+    let c = ascii_lower(raw.trim())
+    if c == "email" || c == "whatsapp" || c == "ig_dm" || c == "sms" || c == "in_app" {
+        return c
+    }
+    fail crm_err("unsupported channel: ${raw} (expected email|whatsapp|ig_dm|sms|in_app)")
+}
+
+pub fn crm_merge_tags_csv(existing: str, added: str) -> str {
+    let seen: Vec<str> = []
+    for part in existing.split(",") {
+        let t = ascii_lower(crm_clean_text(part, 48u64))
+        if !t.is_empty() && !crm_vec_has(seen.view_of(), t) { seen.push(t) }
+    }
+    for part in added.split(",") {
+        let t = ascii_lower(crm_clean_text(part, 48u64))
+        if !t.is_empty() && !crm_vec_has(seen.view_of(), t) { seen.push(t) }
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..seen.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(seen[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn crm_vec_has(items: [str], needle: str) -> bool {
+    for it in items {
+        if it == needle { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Schema Initialization & Store Openers
+// ---------------------------------------------------------------------------
+
+pub fn init_crm_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_contacts','fw_identities','fw_consents','fw_suppressions','fw_threads','fw_messages','fw_timeline','fw_segments','fw_campaigns','fw_deliveries','fw_attributions','fw_revenue_events','fw_capi_outbox','fw_gdpr_receipts','fw_feedback','fw_feedback_votes','fw_referrals','fw_content_queue')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 18i64 {
+        return
+    }
+    let ddl = """
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS fw_contacts (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            canonical_person_id TEXT NOT NULL DEFAULT '',
+            full_name TEXT NOT NULL DEFAULT '',
+            email_norm TEXT NOT NULL DEFAULT '',
+            phone_e164 TEXT NOT NULL DEFAULT '',
+            whatsapp_id TEXT NOT NULL DEFAULT '',
+            ig_handle TEXT NOT NULL DEFAULT '',
+            stripe_customer_id TEXT NOT NULL DEFAULT '',
+            lastlink_customer_id TEXT NOT NULL DEFAULT '',
+            lifecycle_stage TEXT NOT NULL DEFAULT 'lead',
+            ltv_cents INTEGER NOT NULL DEFAULT 0,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            enrichment_json TEXT NOT NULL DEFAULT '{}',
+            tags_csv TEXT NOT NULL DEFAULT '',
+            created_s INTEGER NOT NULL DEFAULT 0,
+            updated_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_contacts_proj_stage ON fw_contacts(project_id, lifecycle_stage, ltv_cents DESC);
+        CREATE INDEX IF NOT EXISTS idx_crm_contacts_proj_ltv ON fw_contacts(project_id, ltv_cents DESC);
+        CREATE INDEX IF NOT EXISTS idx_crm_contacts_canonical ON fw_contacts(canonical_person_id);
+
+        CREATE TABLE IF NOT EXISTS fw_identities (
+            project_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            value_norm TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            PRIMARY KEY (project_id, kind, value_norm)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_identities_contact ON fw_identities(project_id, contact_id);
+
+        CREATE TABLE IF NOT EXISTS fw_consents (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            status TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT '',
+            proof_hash TEXT NOT NULL DEFAULT '',
+            updated_s INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (project_id, contact_id, channel)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_consents_lookup ON fw_consents(project_id, channel, status, contact_id);
+
+        CREATE TABLE IF NOT EXISTS fw_suppressions (
+            project_id TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            address_norm TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            created_s INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, channel, address_norm)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_suppressions_addr ON fw_suppressions(project_id, address_norm);
+
+        CREATE TABLE IF NOT EXISTS fw_threads (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            external_thread_id TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            last_message_s INTEGER NOT NULL DEFAULT 0,
+            last_inbound_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_threads_lookup ON fw_threads(project_id, contact_id, channel, external_thread_id);
+        CREATE INDEX IF NOT EXISTS idx_crm_threads_status ON fw_threads(project_id, status, last_message_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_messages (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            body_text TEXT NOT NULL DEFAULT '',
+            external_id TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'received',
+            created_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_messages_thread ON fw_messages(project_id, thread_id, created_s ASC);
+        CREATE INDEX IF NOT EXISTS idx_crm_messages_contact ON fw_messages(project_id, contact_id, created_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_timeline (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_timeline_contact ON fw_timeline(project_id, contact_id, created_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_segments (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            stage_filter TEXT NOT NULL DEFAULT '',
+            tag_filter TEXT NOT NULL DEFAULT '',
+            channel_filter TEXT NOT NULL DEFAULT '',
+            min_ltv_cents INTEGER NOT NULL DEFAULT 0,
+            created_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_segments_proj ON fw_segments(project_id, created_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_campaigns (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            segment_id TEXT NOT NULL DEFAULT '',
+            experiment_id TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '',
+            body_template TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'draft',
+            throttle_per_min INTEGER NOT NULL DEFAULT 60,
+            sent_count INTEGER NOT NULL DEFAULT 0,
+            bounce_count INTEGER NOT NULL DEFAULT 0,
+            complaint_count INTEGER NOT NULL DEFAULT 0,
+            approval_id TEXT NOT NULL DEFAULT '',
+            created_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_campaigns_proj ON fw_campaigns(project_id, status, created_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_deliveries (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            campaign_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued',
+            created_s INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (project_id, idempotency_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_deliveries_camp ON fw_deliveries(project_id, campaign_id, contact_id);
+
+        CREATE TABLE IF NOT EXISTS fw_attributions (
+            contact_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            touch_kind TEXT NOT NULL,
+            utm_source TEXT NOT NULL DEFAULT '',
+            utm_medium TEXT NOT NULL DEFAULT '',
+            utm_campaign TEXT NOT NULL DEFAULT '',
+            fbclid TEXT NOT NULL DEFAULT '',
+            gclid TEXT NOT NULL DEFAULT '',
+            ref_code TEXT NOT NULL DEFAULT '',
+            created_s INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, contact_id, touch_kind)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_attr_proj ON fw_attributions(project_id, utm_source, utm_campaign);
+
+        CREATE TABLE IF NOT EXISTS fw_revenue_events (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            external_event_id TEXT NOT NULL,
+            amount_cents INTEGER NOT NULL DEFAULT 0,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            status TEXT NOT NULL DEFAULT 'paid',
+            created_s INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (project_id, provider, external_event_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_rev_contact ON fw_revenue_events(project_id, contact_id, created_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_capi_outbox (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            event_name TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            dry_run INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'queued_dry_run',
+            created_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_capi_proj ON fw_capi_outbox(project_id, status, created_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_gdpr_receipts (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            sha256_proof TEXT NOT NULL,
+            created_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_gdpr_proj ON fw_gdpr_receipts(project_id, contact_id, created_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_feedback (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            created_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_feedback_proj ON fw_feedback(project_id, status, created_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_feedback_votes (
+            feedback_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            weight_cents INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (feedback_id, contact_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_fb_votes_contact ON fw_feedback_votes(contact_id);
+        CREATE INDEX IF NOT EXISTS idx_crm_fb_votes_fb ON fw_feedback_votes(feedback_id, weight_cents);
+
+        CREATE TABLE IF NOT EXISTS fw_referrals (
+            code TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            owner_contact_id TEXT NOT NULL,
+            redeemed_count INTEGER NOT NULL DEFAULT 0,
+            revenue_cents INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, code)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_referrals_owner ON fw_referrals(project_id, owner_contact_id);
+
+        CREATE TABLE IF NOT EXISTS fw_content_queue (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending_approval',
+            scheduled_s INTEGER NOT NULL DEFAULT 0,
+            created_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_content_proj ON fw_content_queue(project_id, status, scheduled_s ASC);
+        COMMIT;
+    """
+    let _ = db.exec(ddl)?
+}
+
+pub fn open_crm_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let db = open_db_base(db_path)?
+    let res = try init_crm_schema(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+pub fn open_crm_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = open_db_retry_base(db_path)?
+    let attempt: i64 = 0i64
+    while attempt < STORE_BUSY_TRIES {
+        match try init_crm_schema(mut db) {
+            .Ok(_) => return move db
+            .Err(.Busy) => store_busy_backoff(attempt)
+            .Err(e) => {
+                bsqlite.Database.close(move db)
+                fail e
+            }
+        }
+        attempt += 1i64
+    }
+    let final_res = try init_crm_schema(mut db)
+    if final_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}

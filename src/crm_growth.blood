@@ -1,0 +1,595 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Customer Brain Priority 2 & 3: Attribution, LTV, CAPI, GDPR, Feedback,
+// Referrals & Content Queue
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAttribution {
+    pub contact_id: str
+    pub project_id: str
+    pub touch_kind: str
+    pub utm_source: str = ""
+    pub utm_medium: str = ""
+    pub utm_campaign: str = ""
+    pub fbclid: str = ""
+    pub gclid: str = ""
+    pub ref_code: str = ""
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmRevenueEvent {
+    pub id: str
+    pub project_id: str
+    pub contact_id: str
+    pub provider: str
+    pub external_event_id: str
+    pub amount_cents: i64 = 0i64
+    pub currency: str = "USD"
+    pub status: str = "paid"
+    pub created_s: i64 = 0i64
+    pub idempotent_replay: bool = false
+    pub contact_ltv_cents: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmCapiOutbox {
+    pub id: str
+    pub project_id: str
+    pub platform: str
+    pub event_name: str
+    pub payload_json: str = "{}"
+    pub dry_run: bool = true
+    pub status: str = "queued_dry_run"
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmGdprReceipt {
+    pub id: str
+    pub project_id: str
+    pub contact_id: str
+    pub action: str
+    pub sha256_proof: str
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmGdprExport {
+    pub ok: bool = true
+    pub contact: CrmContact
+    pub consents: Vec<CrmConsent>
+    pub messages: Vec<CrmMessage>
+    pub timeline: Vec<CrmTimelineEvent>
+    pub attributions: Vec<CrmAttribution>
+    pub revenue_events: Vec<CrmRevenueEvent>
+    pub feedback: Vec<CrmFeedback>
+    pub receipt: CrmGdprReceipt
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmFeedback {
+    pub id: str
+    pub project_id: str
+    pub contact_id: str
+    pub title: str
+    pub body: str = ""
+    pub status: str = "open"
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmFeedbackRanked {
+    pub id: str
+    pub project_id: str
+    pub contact_id: str
+    pub title: str
+    pub body: str = ""
+    pub status: str = "open"
+    pub vote_count: i64 = 0i64
+    pub total_ltv_cents: i64 = 0i64
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmReferral {
+    pub code: str
+    pub project_id: str
+    pub owner_contact_id: str
+    pub redeemed_count: i64 = 0i64
+    pub revenue_cents: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmContentItem {
+    pub id: str
+    pub project_id: str
+    pub channel: str
+    pub title: str
+    pub body: str = ""
+    pub status: str = "pending_approval"
+    pub scheduled_s: i64 = 0i64
+    pub created_s: i64 = 0i64
+    pub money_gated: bool = true
+    pub auto_heal_allowed: bool = false
+    pub approval_id: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Attribution, Idempotent Revenue Events & Dry-Run CAPI Outbox
+// ---------------------------------------------------------------------------
+
+priv fn attribution_from_row(r: bsqlite.OutRow) -> CrmAttribution {
+    CrmAttribution {
+        contact_id: row_str(r, 0u64), project_id: row_str(r, 1u64), touch_kind: row_str(r, 2u64),
+        utm_source: row_str(r, 3u64), utm_medium: row_str(r, 4u64), utm_campaign: row_str(r, 5u64),
+        fbclid: row_str(r, 6u64), gclid: row_str(r, 7u64), ref_code: row_str(r, 8u64), created_s: row_i64(r, 9u64),
+    }
+}
+
+pub fn record_attribution(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    touch_kind_raw: str,
+    utm_source: str,
+    utm_medium: str,
+    utm_campaign: str,
+    fbclid: str,
+    gclid: str,
+    ref_code: str,
+    now_s: i64,
+) -> CrmAttribution needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let tk = ascii_lower(touch_kind_raw.trim())
+    if tk != "first" && tk != "last" {
+        fail crm_err("touch_kind must be first or last")
+    }
+    let src = crm_clean_text(utm_source, 128u64)
+    let med = crm_clean_text(utm_medium, 128u64)
+    let cmp = crm_clean_text(utm_campaign, 160u64)
+    let fb = crm_clean_text(fbclid, 160u64)
+    let gc = crm_clean_text(gclid, 160u64)
+    let rc = crm_clean_text(ref_code, 64u64)
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(c.id.clone()), sql_text(c.project_id.clone()), sql_text(tk.clone()),
+        sql_text(src.clone()), sql_text(med.clone()), sql_text(cmp.clone()),
+        sql_text(fb.clone()), sql_text(gc.clone()), sql_text(rc.clone()), sql_int(now_s),
+    ]
+    let sql = if tk == "first" {
+        "INSERT OR IGNORE INTO fw_attributions (contact_id, project_id, touch_kind, utm_source, utm_medium, utm_campaign, fbclid, gclid, ref_code, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+    } else {
+        "INSERT OR REPLACE INTO fw_attributions (contact_id, project_id, touch_kind, utm_source, utm_medium, utm_campaign, fbclid, gclid, ref_code, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+    }
+    let _ = db.exec_params(sql, p.view_of())?
+    let qp: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(c.id.clone()), sql_text(tk.clone())]
+    let rs = db.query_params(
+        "SELECT contact_id, project_id, touch_kind, utm_source, utm_medium, utm_campaign, fbclid, gclid, ref_code, created_s FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2 AND touch_kind = ?3 LIMIT 1",
+        qp.view_of(),
+    )?
+    if rs.rows.is_empty() {
+        return CrmAttribution {
+            contact_id: c.id, project_id: c.project_id, touch_kind: tk,
+            utm_source: src, utm_medium: med, utm_campaign: cmp, fbclid: fb, gclid: gc, ref_code: rc, created_s: now_s,
+        }
+    }
+    attribution_from_row(rs.rows[0u64])
+}
+
+pub fn record_revenue_event(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    provider_raw: str,
+    external_event_id: str,
+    amount_cents: i64,
+    currency: str,
+    status_raw: str,
+    now_s: i64,
+) -> CrmRevenueEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let prov = ascii_lower(provider_raw.trim())
+    if prov != "stripe" && prov != "lastlink" {
+        fail crm_err("provider must be stripe or lastlink")
+    }
+    let ext_id = crm_clean_text(external_event_id, 160u64)
+    if ext_id.is_empty() { fail crm_err("external_event_id is required") }
+    if amount_cents <= 0i64 { fail crm_err("amount_cents must be positive") }
+    let st = ascii_lower(crm_clean_text(status_raw, 32u64))
+    let status = if st.is_empty() { "paid" } else { st }
+    let cur = crm_clean_text(currency, 8u64)
+    let cur_final = if cur.is_empty() { "USD" } else { cur }
+
+    let chk_p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(prov.clone()), sql_text(ext_id.clone())]
+    let chk = db.query_params(
+        "SELECT id, contact_id, amount_cents, currency, status, created_s FROM fw_revenue_events WHERE project_id = ?1 AND provider = ?2 AND external_event_id = ?3 LIMIT 1",
+        chk_p.view_of(),
+    )?
+    if !chk.rows.is_empty() {
+        let r = chk.rows[0u64]
+        return CrmRevenueEvent {
+            id: row_str(r, 0u64), project_id: c.project_id, contact_id: row_str(r, 1u64),
+            provider: prov, external_event_id: ext_id, amount_cents: row_i64(r, 2u64),
+            currency: row_str(r, 3u64), status: row_str(r, 4u64), created_s: row_i64(r, 5u64),
+            idempotent_replay: true, contact_ltv_cents: c.ltv_cents,
+        }
+    }
+
+    let rev_id = make_id("rev")
+    let delta = if status == "refunded" { 0i64 - amount_cents } else if status == "paid" || status == "succeeded" { amount_cents } else { 0i64 }
+    let next_ltv = c.ltv_cents + delta
+    let next_stage = if delta > 0i64 && (c.lifecycle_stage == "lead" || c.lifecycle_stage == "trial") { "paid" } else { c.lifecycle_stage.clone() }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        let ip: Vec<bsqlite.OwnedVal> = [
+            sql_text(rev_id.clone()), sql_text(c.project_id.clone()), sql_text(c.id.clone()),
+            sql_text(prov.clone()), sql_text(ext_id.clone()), sql_int(amount_cents),
+            sql_text(cur_final.clone()), sql_text(status.clone()), sql_int(now_s),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO fw_revenue_events (id, project_id, contact_id, provider, external_event_id, amount_cents, currency, status, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            ip.view_of(),
+        )?
+        let up: Vec<bsqlite.OwnedVal> = [
+            sql_int(next_ltv), sql_text(next_stage), sql_int(now_s),
+            sql_text(c.project_id.clone()), sql_text(c.id.clone()),
+        ]
+        let _ = db.exec_params(
+            "UPDATE fw_contacts SET ltv_cents = ?1, lifecycle_stage = ?2, updated_s = ?3 WHERE project_id = ?4 AND id = ?5",
+            up.view_of(),
+        )?
+        if delta != 0i64 {
+            let vp: Vec<bsqlite.OwnedVal> = [sql_int(next_ltv), sql_text(c.id.clone())]
+            let _ = db.exec_params("UPDATE fw_feedback_votes SET weight_cents = ?1 WHERE contact_id = ?2", vp.view_of())?
+        }
+        let _ = crm_append_timeline(mut db, c.project_id.clone(), c.id.clone(), "revenue", "${prov} ${status} ${amount_cents} ${cur_final}", "{\"external_event_id\":\"${ext_id}\"}", now_s)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+    CrmRevenueEvent {
+        id: rev_id, project_id: c.project_id, contact_id: c.id, provider: prov,
+        external_event_id: ext_id, amount_cents: amount_cents, currency: cur_final,
+        status: status, created_s: now_s, idempotent_replay: false, contact_ltv_cents: next_ltv,
+    }
+}
+
+pub fn enqueue_capi_outbox(
+    mut db: bsqlite.Database,
+    project_id: str,
+    platform_raw: str,
+    event_name: str,
+    payload_json: str,
+    now_s: i64,
+) -> CrmCapiOutbox needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let plat = ascii_lower(platform_raw.trim())
+    if plat != "meta" && plat != "google" {
+        fail crm_err("platform must be meta or google")
+    }
+    let ev = crm_clean_text(event_name, 96u64)
+    if ev.is_empty() { fail crm_err("event_name is required") }
+    let payload = if payload_json.trim().is_empty() { "{}" } else { crm_clean_text(payload_json, 8192u64) }
+    let id = make_id("cap")
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(proj.clone()), sql_text(plat.clone()),
+        sql_text(ev.clone()), sql_text(payload.clone()), sql_int(1i64),
+        sql_text("queued_dry_run"), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_capi_outbox (id, project_id, platform, event_name, payload_json, dry_run, status, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        p.view_of(),
+    )?
+    CrmCapiOutbox {
+        id: id, project_id: proj, platform: plat, event_name: ev,
+        payload_json: payload, dry_run: true, status: "queued_dry_run", created_s: now_s,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GDPR / LGPD One-Click Export & Atomic Forget (Zero Residual PII + Receipt)
+// ---------------------------------------------------------------------------
+
+priv fn write_gdpr_receipt(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    action: str,
+    proof_input: str,
+    now_s: i64,
+) -> CrmGdprReceipt needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let id = make_id("gdp")
+    let proof = sha256_hex("${project_id}|${contact_id}|${action}|${proof_input}|${now_s}")
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(project_id.clone()), sql_text(contact_id.clone()),
+        sql_text(action.clone()), sql_text(proof.clone()), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_gdpr_receipts (id, project_id, contact_id, action, sha256_proof, created_s) VALUES (?1,?2,?3,?4,?5,?6)",
+        p.view_of(),
+    )?
+    CrmGdprReceipt { id: id, project_id: project_id.clone(), contact_id: contact_id.clone(), action: action.clone(), sha256_proof: proof, created_s: now_s }
+}
+
+priv fn load_contact_consents(mut db: bsqlite.Database, proj: str, cid: str) -> Vec<CrmConsent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
+    let rs = db.query_params("SELECT id, project_id, contact_id, channel, status, source, proof_hash, updated_s FROM fw_consents WHERE project_id=?1 AND contact_id=?2", p.view_of())?
+    let out: Vec<CrmConsent> = []
+    for r in rs.rows {
+        out.push(CrmConsent {
+            id: row_str(r, 0u64), project_id: row_str(r, 1u64), contact_id: row_str(r, 2u64),
+            channel: row_str(r, 3u64), status: row_str(r, 4u64), source: row_str(r, 5u64),
+            proof_hash: row_str(r, 6u64), updated_s: row_i64(r, 7u64),
+        })
+    }
+    out
+}
+
+priv fn load_contact_messages(mut db: bsqlite.Database, proj: str, cid: str) -> Vec<CrmMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
+    let rs = db.query_params("SELECT id, project_id, thread_id, contact_id, channel, direction, body_text, external_id, status, created_s FROM fw_messages WHERE project_id=?1 AND contact_id=?2 ORDER BY created_s ASC", p.view_of())?
+    let out: Vec<CrmMessage> = []
+    for r in rs.rows {
+        out.push(CrmMessage {
+            id: row_str(r, 0u64), project_id: row_str(r, 1u64), thread_id: row_str(r, 2u64),
+            contact_id: row_str(r, 3u64), channel: row_str(r, 4u64), direction: row_str(r, 5u64),
+            body_text: row_str(r, 6u64), external_id: row_str(r, 7u64), status: row_str(r, 8u64), created_s: row_i64(r, 9u64),
+        })
+    }
+    out
+}
+
+priv fn load_contact_attrs_rev_fb(
+    mut db: bsqlite.Database,
+    proj: str,
+    cid: str,
+) -> (Vec<CrmAttribution>, Vec<CrmRevenueEvent>, Vec<CrmFeedback>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
+    let ra = db.query_params("SELECT contact_id, project_id, touch_kind, utm_source, utm_medium, utm_campaign, fbclid, gclid, ref_code, created_s FROM fw_attributions WHERE project_id=?1 AND contact_id=?2", p.view_of())?
+    let attrs: Vec<CrmAttribution> = []
+    for r in ra.rows { attrs.push(attribution_from_row(r)) }
+    let rr = db.query_params("SELECT id, project_id, contact_id, provider, external_event_id, amount_cents, currency, status, created_s FROM fw_revenue_events WHERE project_id=?1 AND contact_id=?2 ORDER BY created_s ASC", p.view_of())?
+    let revs: Vec<CrmRevenueEvent> = []
+    for r in rr.rows {
+        revs.push(CrmRevenueEvent {
+            id: row_str(r, 0u64), project_id: row_str(r, 1u64), contact_id: row_str(r, 2u64),
+            provider: row_str(r, 3u64), external_event_id: row_str(r, 4u64), amount_cents: row_i64(r, 5u64),
+            currency: row_str(r, 6u64), status: row_str(r, 7u64), created_s: row_i64(r, 8u64),
+        })
+    }
+    let rf = db.query_params("SELECT id, project_id, contact_id, title, body, status, created_s FROM fw_feedback WHERE project_id=?1 AND contact_id=?2 ORDER BY created_s ASC", p.view_of())?
+    let fbs: Vec<CrmFeedback> = []
+    for r in rf.rows {
+        fbs.push(CrmFeedback {
+            id: row_str(r, 0u64), project_id: row_str(r, 1u64), contact_id: row_str(r, 2u64),
+            title: row_str(r, 3u64), body: row_str(r, 4u64), status: row_str(r, 5u64), created_s: row_i64(r, 6u64),
+        })
+    }
+    (attrs, revs, fbs)
+}
+
+pub fn export_contact(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    now_s: i64,
+) -> CrmGdprExport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let consents = load_contact_consents(mut db, c.project_id.clone(), c.id.clone())?
+    let messages = load_contact_messages(mut db, c.project_id.clone(), c.id.clone())?
+    let timeline = list_contact_timeline(mut db, c.project_id.clone(), c.id.clone(), 200i64)?
+    let (attrs, revs, fbs) = load_contact_attrs_rev_fb(mut db, c.project_id.clone(), c.id.clone())?
+    let receipt = write_gdpr_receipt(mut db, c.project_id.clone(), c.id.clone(), "export", "${messages.len()}|${revs.len()}", now_s)?
+    CrmGdprExport {
+        ok: true, contact: c, consents: consents, messages: messages, timeline: timeline,
+        attributions: attrs, revenue_events: revs, feedback: fbs, receipt: receipt,
+    }
+}
+
+priv fn scrub_contact_suppressions(mut db: bsqlite.Database, c: CrmContact) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let addrs: Vec<str> = [c.email_norm.clone(), c.phone_e164.clone(), c.whatsapp_id.clone(), c.ig_handle.clone()]
+    for addr in addrs {
+        if addr.is_empty() { continue }
+        let hashed = "sha256:${sha256_hex(addr)}"
+        let up: Vec<bsqlite.OwnedVal> = [sql_text(hashed), sql_text(c.project_id.clone()), sql_text(addr)]
+        let _ = db.exec_params("UPDATE OR IGNORE fw_suppressions SET address_norm = ?1 WHERE project_id = ?2 AND address_norm = ?3", up.view_of())?
+        let dp: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(addr)]
+        let _ = db.exec_params("DELETE FROM fw_suppressions WHERE project_id = ?1 AND address_norm = ?2", dp.view_of())?
+    }
+}
+
+pub fn forget_contact(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    now_s: i64,
+) -> CrmGdprReceipt needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<CrmGdprReceipt, bsqlite.Error> = try {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(c.id.clone())]
+        let _ = db.exec_params("DELETE FROM fw_identities WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+        let _ = db.exec_params("DELETE FROM fw_consents WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+        let _ = db.exec_params("DELETE FROM fw_messages WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+        let _ = db.exec_params("DELETE FROM fw_threads WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+        let _ = db.exec_params("DELETE FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+        let _ = db.exec_params("DELETE FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+        let _ = db.exec_params("DELETE FROM fw_feedback_votes WHERE contact_id = ?2 OR feedback_id IN (SELECT id FROM fw_feedback WHERE project_id = ?1 AND contact_id = ?2)", p.view_of())?
+        let _ = db.exec_params("DELETE FROM fw_feedback WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+        let _ = db.exec_params("DELETE FROM fw_deliveries WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+        let _ = db.exec_params("DELETE FROM fw_referrals WHERE project_id = ?1 AND owner_contact_id = ?2", p.view_of())?
+        scrub_contact_suppressions(mut db, c.clone())?
+        let _ = db.exec_params("DELETE FROM fw_contacts WHERE project_id = ?1 AND id = ?2", p.view_of())?
+        .Ok(write_gdpr_receipt(mut db, c.project_id.clone(), c.id.clone(), "forget", "erased_all_pii", now_s)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(rec) => { let _ = db.exec("COMMIT")?; rec }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Revenue-Weighted Feedback, Anti-Self-Referral & Content Queue
+// ---------------------------------------------------------------------------
+
+pub fn create_feedback(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    title: str,
+    body: str,
+    now_s: i64,
+) -> CrmFeedback needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let clean_title = crm_clean_text(title, 200u64)
+    if clean_title.is_empty() { fail crm_err("feedback title is required") }
+    let clean_body = crm_clean_text(body, 4096u64)
+    let id = make_id("fbk")
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(c.project_id.clone()), sql_text(c.id.clone()),
+        sql_text(clean_title.clone()), sql_text(clean_body.clone()), sql_text("open"), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_feedback (id, project_id, contact_id, title, body, status, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        p.view_of(),
+    )?
+    let vp: Vec<bsqlite.OwnedVal> = [sql_text(id.clone()), sql_text(c.id.clone()), sql_int(c.ltv_cents)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1,?2,?3)", vp.view_of())?
+    CrmFeedback { id: id, project_id: c.project_id, contact_id: c.id, title: clean_title, body: clean_body, status: "open", created_s: now_s }
+}
+
+pub fn vote_feedback(
+    mut db: bsqlite.Database,
+    project_id: str,
+    feedback_id: str,
+    contact_id: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let chk_p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(feedback_id.trim())]
+    let chk = db.query_params("SELECT id FROM fw_feedback WHERE project_id = ?1 AND id = ?2 LIMIT 1", chk_p.view_of())?
+    if chk.rows.is_empty() { fail crm_err_code(404u16, "feedback item not found for project") }
+    let vp: Vec<bsqlite.OwnedVal> = [sql_text(feedback_id.trim()), sql_text(c.id), sql_int(c.ltv_cents)]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1,?2,?3)",
+        vp.view_of(),
+    )?
+    c.ltv_cents
+}
+
+pub fn top_feedback_by_ltv(
+    mut db: bsqlite.Database,
+    project_id: str,
+    limit: i64,
+) -> Vec<CrmFeedbackRanked> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let lim = if limit <= 0i64 { 20i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_int(lim)]
+    let rs = db.query_params(
+        "SELECT f.id, f.project_id, f.contact_id, f.title, f.body, f.status, COUNT(v.contact_id), COALESCE(SUM(v.weight_cents), 0) AS total_ltv, f.created_s FROM fw_feedback f LEFT JOIN fw_feedback_votes v ON v.feedback_id = f.id WHERE f.project_id = ?1 GROUP BY f.id ORDER BY total_ltv DESC, f.created_s DESC LIMIT ?2",
+        p.view_of(),
+    )?
+    let out: Vec<CrmFeedbackRanked> = []
+    for r in rs.rows {
+        out.push(CrmFeedbackRanked {
+            id: row_str(r, 0u64), project_id: row_str(r, 1u64), contact_id: row_str(r, 2u64),
+            title: row_str(r, 3u64), body: row_str(r, 4u64), status: row_str(r, 5u64),
+            vote_count: row_i64(r, 6u64), total_ltv_cents: row_i64(r, 7u64), created_s: row_i64(r, 8u64),
+        })
+    }
+    out
+}
+
+pub fn create_referral(
+    mut db: bsqlite.Database,
+    project_id: str,
+    code_raw: str,
+    owner_contact_id: str,
+) -> CrmReferral needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let owner = get_contact(mut db, project_id, owner_contact_id)?
+    let code = ascii_lower(crm_clean_text(code_raw, 48u64))
+    if code.is_empty() { fail crm_err("referral code is required") }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(code.clone()), sql_text(owner.project_id.clone()), sql_text(owner.id.clone())]
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO fw_referrals (code, project_id, owner_contact_id, redeemed_count, revenue_cents) VALUES (?1,?2,?3,0,0)",
+        p.view_of(),
+    )?
+    let qp: Vec<bsqlite.OwnedVal> = [sql_text(owner.project_id.clone()), sql_text(code.clone())]
+    let rs = db.query_params("SELECT code, project_id, owner_contact_id, redeemed_count, revenue_cents FROM fw_referrals WHERE project_id=?1 AND code=?2 LIMIT 1", qp.view_of())?
+    if rs.rows.is_empty() { fail crm_err("failed to create referral") }
+    let r = rs.rows[0u64]
+    CrmReferral {
+        code: row_str(r, 0u64), project_id: row_str(r, 1u64), owner_contact_id: row_str(r, 2u64),
+        redeemed_count: row_i64(r, 3u64), revenue_cents: row_i64(r, 4u64),
+    }
+}
+
+pub fn redeem_referral(
+    mut db: bsqlite.Database,
+    project_id: str,
+    code_raw: str,
+    redeemer_contact_id: str,
+    revenue_cents: i64,
+    now_s: i64,
+) -> CrmReferral needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let redeemer = get_contact(mut db, project_id, redeemer_contact_id)?
+    let code = ascii_lower(crm_clean_text(code_raw, 48u64))
+    let qp: Vec<bsqlite.OwnedVal> = [sql_text(redeemer.project_id.clone()), sql_text(code.clone())]
+    let rs = db.query_params("SELECT owner_contact_id, redeemed_count, revenue_cents FROM fw_referrals WHERE project_id=?1 AND code=?2 LIMIT 1", qp.view_of())?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "referral code not found for project") }
+    let owner_id = row_str(rs.rows[0u64], 0u64)
+    if owner_id == redeemer.id {
+        fail crm_err_code(403u16, "self-referral rejected: owner_contact_id == redeemer_contact_id")
+    }
+    let owner = get_contact(mut db, redeemer.project_id.clone(), owner_id.clone())?
+    if !owner.canonical_person_id.is_empty() && owner.canonical_person_id == redeemer.canonical_person_id {
+        fail crm_err_code(403u16, "self-referral rejected: matching canonical_person_id")
+    }
+    let add_rev = if revenue_cents < 0i64 { 0i64 } else { revenue_cents }
+    let next_cnt = row_i64(rs.rows[0u64], 1u64) + 1i64
+    let next_rev = row_i64(rs.rows[0u64], 2u64) + add_rev
+    let up: Vec<bsqlite.OwnedVal> = [sql_int(next_cnt), sql_int(next_rev), sql_text(redeemer.project_id.clone()), sql_text(code.clone())]
+    let _ = db.exec_params("UPDATE fw_referrals SET redeemed_count=?1, revenue_cents=?2 WHERE project_id=?3 AND code=?4", up.view_of())?
+    let _ = crm_append_timeline(mut db, redeemer.project_id.clone(), owner.id.clone(), "referral_redeemed", "code=${code} rev=${add_rev}", "{}", now_s)?
+    CrmReferral { code: code, project_id: redeemer.project_id, owner_contact_id: owner.id, redeemed_count: next_cnt, revenue_cents: next_rev }
+}
+
+pub fn queue_content(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    project_id: str,
+    channel_raw: str,
+    title: str,
+    body: str,
+    scheduled_s: i64,
+    now_s: i64,
+) -> CrmContentItem needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let ch = crm_clean_text(ascii_lower(channel_raw.trim()), 48u64)
+    if ch.is_empty() { fail crm_err("channel is required") }
+    let clean_title = crm_clean_text(title, 200u64)
+    if clean_title.is_empty() { fail crm_err("title is required") }
+    let clean_body = crm_clean_text(body, 8192u64)
+    let id = make_id("cntq")
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()), sql_text(proj.clone()), sql_text(ch.clone()),
+        sql_text(clean_title.clone()), sql_text(clean_body.clone()),
+        sql_text("pending_approval"), sql_int(scheduled_s), sql_int(now_s),
+    ]
+    let _ = crm_db.exec_params(
+        "INSERT INTO fw_content_queue (id, project_id, channel, title, body, status, scheduled_s, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        p.view_of(),
+    )?
+    let safe_title = sanitize_text("CRM content publish ${id} (${ch})", 160u64)
+    let apr_id = create_pending_approval(mut ops_db, proj.clone(), id.clone(), "crm_content_publish", safe_title, "channel=${ch}", now_s * 1000i64)?
+    CrmContentItem {
+        id: id, project_id: proj, channel: ch, title: clean_title, body: clean_body,
+        status: "pending_approval", scheduled_s: scheduled_s, created_s: now_s,
+        money_gated: true, auto_heal_allowed: false, approval_id: apr_id,
+    }
+}

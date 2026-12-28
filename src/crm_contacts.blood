@@ -1,0 +1,575 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Customer Brain Priority 1: Unified Customer, Identity & Consent Ledger
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum LifecycleStage {
+    Lead,
+    Trial,
+    Paid,
+    AtRisk,
+    Churned,
+    Advocate,
+}
+
+pub fn parse_lifecycle_stage(raw: str) -> LifecycleStage fails { CrmError } {
+    match ascii_lower(raw.trim()) {
+        "lead" => .Lead
+        "trial" => .Trial
+        "paid" => .Paid
+        "at_risk" => .AtRisk
+        "churned" => .Churned
+        "advocate" => .Advocate
+        _ => fail crm_err("invalid lifecycle_stage: ${raw}")
+    }
+}
+
+pub fn lifecycle_stage_str(stage: LifecycleStage) -> str {
+    match stage {
+        .Lead => "lead"
+        .Trial => "trial"
+        .Paid => "paid"
+        .AtRisk => "at_risk"
+        .Churned => "churned"
+        .Advocate => "advocate"
+    }
+}
+
+pub fn can_transition_stage(from: LifecycleStage, to: LifecycleStage) -> bool {
+    if from == to { return true }
+    match from {
+        .Lead => to == .Trial || to == .Paid || to == .Churned
+        .Trial => to == .Paid || to == .AtRisk || to == .Churned
+        .Paid => to == .AtRisk || to == .Churned || to == .Advocate
+        .AtRisk => to == .Paid || to == .Churned || to == .Advocate
+        .Churned => to == .Lead || to == .Trial || to == .Paid
+        .Advocate => to == .Paid || to == .AtRisk || to == .Churned
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmContact {
+    pub id: str
+    pub project_id: str
+    pub canonical_person_id: str = ""
+    pub full_name: str = ""
+    pub email_norm: str = ""
+    pub phone_e164: str = ""
+    pub whatsapp_id: str = ""
+    pub ig_handle: str = ""
+    pub stripe_customer_id: str = ""
+    pub lastlink_customer_id: str = ""
+    pub lifecycle_stage: str = "lead"
+    pub ltv_cents: i64 = 0i64
+    pub currency: str = "USD"
+    pub enrichment_json: str = "{}"
+    pub tags_csv: str = ""
+    pub created_s: i64 = 0i64
+    pub updated_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmConsent {
+    pub id: str
+    pub project_id: str
+    pub contact_id: str
+    pub channel: str
+    pub status: str
+    pub source: str = ""
+    pub proof_hash: str = ""
+    pub updated_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmSuppression {
+    pub project_id: str
+    pub channel: str
+    pub address_norm: str
+    pub reason: str = ""
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmContactableResult {
+    pub contact_id: str
+    pub project_id: str
+    pub channel: str
+    pub contactable: bool = false
+    pub consent_status: str = "none"
+    pub suppressed: bool = false
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmContactInput {
+    pub project_id: str = ""
+    pub canonical_person_id: str = ""
+    pub full_name: str = ""
+    pub email: str = ""
+    pub phone: str = ""
+    pub whatsapp_id: str = ""
+    pub ig_handle: str = ""
+    pub stripe_customer_id: str = ""
+    pub lastlink_customer_id: str = ""
+    pub currency: str = "USD"
+    pub enrichment_json: str = "{}"
+    pub tags_csv: str = ""
+}
+
+pub fn contact_from_row(row: bsqlite.OutRow) -> CrmContact {
+    CrmContact {
+        id: row_str(row, 0u64),
+        project_id: row_str(row, 1u64),
+        canonical_person_id: row_str(row, 2u64),
+        full_name: row_str(row, 3u64),
+        email_norm: row_str(row, 4u64),
+        phone_e164: row_str(row, 5u64),
+        whatsapp_id: row_str(row, 6u64),
+        ig_handle: row_str(row, 7u64),
+        stripe_customer_id: row_str(row, 8u64),
+        lastlink_customer_id: row_str(row, 9u64),
+        lifecycle_stage: row_str(row, 10u64),
+        ltv_cents: row_i64(row, 11u64),
+        currency: row_str(row, 12u64),
+        enrichment_json: row_str(row, 13u64),
+        tags_csv: row_str(row, 14u64),
+        created_s: row_i64(row, 15u64),
+        updated_s: row_i64(row, 16u64),
+    }
+}
+
+pub fn contact_channel_address(c: CrmContact, channel: str) -> str {
+    if channel == "email" { return c.email_norm.clone() }
+    if channel == "whatsapp" {
+        if !c.whatsapp_id.is_empty() { return c.whatsapp_id.clone() }
+        return c.phone_e164.clone()
+    }
+    if channel == "sms" { return c.phone_e164.clone() }
+    if channel == "ig_dm" { return c.ig_handle.clone() }
+    c.id.clone()
+}
+
+pub fn crm_append_timeline(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    kind: str,
+    summary: str,
+    meta_json: str,
+    now_s: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let id = make_id("tml")
+    let clean_meta = if meta_json.trim().is_empty() { "{}" } else { crm_clean_text(meta_json, 2048u64) }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(id.clone()),
+        sql_text(project_id.clone()),
+        sql_text(contact_id.clone()),
+        sql_text(crm_clean_text(kind, 64u64)),
+        sql_text(crm_clean_text(summary, 512u64)),
+        sql_text(clean_meta),
+        sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_timeline (id, project_id, contact_id, kind, summary, meta_json, created_s) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        p.view_of(),
+    )?
+    id
+}
+
+pub fn contact_exists(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let cid = contact_id.trim()
+    if cid.is_empty() { fail crm_err("contact_id is required") }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(cid)]
+    let rs = db.query_params("SELECT 1 FROM fw_contacts WHERE project_id = ?1 AND id = ?2 LIMIT 1", p.view_of())?
+    !rs.rows.is_empty()
+}
+
+pub fn get_contact(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+) -> CrmContact needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let cid = contact_id.trim()
+    if cid.is_empty() { fail crm_err("contact_id is required") }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(cid)]
+    let rs = db.query_params(
+        "SELECT id, project_id, canonical_person_id, full_name, email_norm, phone_e164, whatsapp_id, ig_handle, stripe_customer_id, lastlink_customer_id, lifecycle_stage, ltv_cents, currency, enrichment_json, tags_csv, created_s, updated_s FROM fw_contacts WHERE project_id = ?1 AND id = ?2 LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "contact not found for project") }
+    contact_from_row(rs.rows[0u64])
+}
+
+pub fn resolve_contact_by_identity(
+    mut db: bsqlite.Database,
+    project_id: str,
+    kind: str,
+    value: str,
+) -> Option<CrmContact> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let k = crm_canonical_identity_kind(kind)?
+    let v = crm_norm_identity_val(k, value)
+    if v.is_empty() { return .None }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(k), sql_text(v)]
+    let rs = db.query_params(
+        "SELECT c.id, c.project_id, c.canonical_person_id, c.full_name, c.email_norm, c.phone_e164, c.whatsapp_id, c.ig_handle, c.stripe_customer_id, c.lastlink_customer_id, c.lifecycle_stage, c.ltv_cents, c.currency, c.enrichment_json, c.tags_csv, c.created_s, c.updated_s FROM fw_identities i JOIN fw_contacts c ON c.id = i.contact_id AND c.project_id = i.project_id WHERE i.project_id = ?1 AND i.kind = ?2 AND i.value_norm = ?3 LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { return .None }
+    .Some(contact_from_row(rs.rows[0u64]))
+}
+
+priv fn lookup_identity_cid(
+    mut db: bsqlite.Database,
+    proj: str,
+    kind: str,
+    val: str,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if val.is_empty() { return .None }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(kind), sql_text(val)]
+    let rs = db.query_params(
+        "SELECT contact_id FROM fw_identities WHERE project_id = ?1 AND kind = ?2 AND value_norm = ?3 LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(row_str(rs.rows[0u64], 0u64)) }
+}
+
+priv fn find_existing_contact_id(
+    mut db: bsqlite.Database,
+    proj: str,
+    email: str,
+    phone: str,
+    wa: str,
+    ig: str,
+    stripe: str,
+    lastlink: str,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !email.is_empty() { if lookup_identity_cid(mut db, proj.clone(), "email", email.clone())? is .Some(id) { return .Some(id) } }
+    if !phone.is_empty() { if lookup_identity_cid(mut db, proj.clone(), "phone", phone.clone())? is .Some(id) { return .Some(id) } }
+    if !wa.is_empty() { if lookup_identity_cid(mut db, proj.clone(), "whatsapp", wa.clone())? is .Some(id) { return .Some(id) } }
+    if !ig.is_empty() { if lookup_identity_cid(mut db, proj.clone(), "ig", ig.clone())? is .Some(id) { return .Some(id) } }
+    if !stripe.is_empty() { if lookup_identity_cid(mut db, proj.clone(), "stripe", stripe.clone())? is .Some(id) { return .Some(id) } }
+    if !lastlink.is_empty() { if lookup_identity_cid(mut db, proj, "lastlink", lastlink.clone())? is .Some(id) { return .Some(id) } }
+    .None
+}
+
+priv fn upsert_identity_row(
+    mut db: bsqlite.Database,
+    proj: str,
+    kind: str,
+    val: str,
+    contact_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(kind), sql_text(val), sql_text(contact_id)]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO fw_identities (project_id, kind, value_norm, contact_id) VALUES (?1, ?2, ?3, ?4)",
+        p.view_of(),
+    )?
+}
+
+priv fn sync_contact_identities(mut db: bsqlite.Database, c: CrmContact) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !c.email_norm.is_empty() { upsert_identity_row(mut db, c.project_id.clone(), "email", c.email_norm.clone(), c.id.clone())? }
+    if !c.phone_e164.is_empty() { upsert_identity_row(mut db, c.project_id.clone(), "phone", c.phone_e164.clone(), c.id.clone())? }
+    if !c.whatsapp_id.is_empty() { upsert_identity_row(mut db, c.project_id.clone(), "whatsapp", c.whatsapp_id.clone(), c.id.clone())? }
+    if !c.ig_handle.is_empty() { upsert_identity_row(mut db, c.project_id.clone(), "ig", c.ig_handle.clone(), c.id.clone())? }
+    if !c.stripe_customer_id.is_empty() { upsert_identity_row(mut db, c.project_id.clone(), "stripe", c.stripe_customer_id.clone(), c.id.clone())? }
+    if !c.lastlink_customer_id.is_empty() { upsert_identity_row(mut db, c.project_id.clone(), "lastlink", c.lastlink_customer_id.clone(), c.id.clone())? }
+}
+
+priv fn pick_non_empty(next_val: str, cur_val: str) -> str {
+    if !next_val.is_empty() { next_val.clone() } else { cur_val.clone() }
+}
+
+priv fn merge_contact_fields(cur: CrmContact, inp: CrmContactInput, now_s: i64) -> CrmContact {
+    let cur_enrich = if cur.enrichment_json.trim().is_empty() { "{}" } else { cur.enrichment_json.clone() }
+    let next_enrich = crm_clean_text(inp.enrichment_json, 8192u64)
+    let enrich = if !next_enrich.is_empty() && next_enrich != "{}" { next_enrich } else { cur_enrich }
+    let next_cur = crm_clean_text(inp.currency, 8u64)
+    CrmContact {
+        id: cur.id.clone(),
+        project_id: cur.project_id.clone(),
+        canonical_person_id: pick_non_empty(crm_norm_id(inp.canonical_person_id), cur.canonical_person_id),
+        full_name: pick_non_empty(crm_clean_text(inp.full_name, 160u64), cur.full_name),
+        email_norm: pick_non_empty(crm_norm_email(inp.email), cur.email_norm),
+        phone_e164: pick_non_empty(crm_norm_phone(inp.phone), cur.phone_e164),
+        whatsapp_id: pick_non_empty(crm_norm_phone(inp.whatsapp_id), cur.whatsapp_id),
+        ig_handle: pick_non_empty(crm_norm_handle(inp.ig_handle), cur.ig_handle),
+        stripe_customer_id: pick_non_empty(crm_norm_id(inp.stripe_customer_id), cur.stripe_customer_id),
+        lastlink_customer_id: pick_non_empty(crm_norm_id(inp.lastlink_customer_id), cur.lastlink_customer_id),
+        lifecycle_stage: cur.lifecycle_stage.clone(),
+        ltv_cents: cur.ltv_cents,
+        currency: if next_cur.is_empty() { cur.currency } else { next_cur },
+        enrichment_json: enrich,
+        tags_csv: crm_merge_tags_csv(cur.tags_csv, inp.tags_csv),
+        created_s: cur.created_s,
+        updated_s: now_s,
+    }
+}
+
+priv fn persist_contact_upsert(
+    mut db: bsqlite.Database,
+    c: CrmContact,
+    is_new: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(c.id.clone()), sql_text(c.project_id.clone()), sql_text(c.canonical_person_id.clone()),
+        sql_text(c.full_name.clone()), sql_text(c.email_norm.clone()), sql_text(c.phone_e164.clone()),
+        sql_text(c.whatsapp_id.clone()), sql_text(c.ig_handle.clone()), sql_text(c.stripe_customer_id.clone()),
+        sql_text(c.lastlink_customer_id.clone()), sql_text(c.lifecycle_stage.clone()), sql_int(c.ltv_cents),
+        sql_text(c.currency.clone()), sql_text(c.enrichment_json.clone()), sql_text(c.tags_csv.clone()),
+        sql_int(c.created_s), sql_int(c.updated_s),
+    ]
+    if is_new {
+        let _ = db.exec_params(
+            "INSERT INTO fw_contacts (id, project_id, canonical_person_id, full_name, email_norm, phone_e164, whatsapp_id, ig_handle, stripe_customer_id, lastlink_customer_id, lifecycle_stage, ltv_cents, currency, enrichment_json, tags_csv, created_s, updated_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            p.view_of(),
+        )?
+    } else {
+        let _ = db.exec_params(
+            "UPDATE fw_contacts SET canonical_person_id=?3, full_name=?4, email_norm=?5, phone_e164=?6, whatsapp_id=?7, ig_handle=?8, stripe_customer_id=?9, lastlink_customer_id=?10, currency=?13, enrichment_json=?14, tags_csv=?15, updated_s=?17 WHERE project_id=?2 AND id=?1",
+            p.view_of(),
+        )?
+    }
+    sync_contact_identities(mut db, c)?
+}
+
+pub fn upsert_contact(
+    mut db: bsqlite.Database,
+    inp: CrmContactInput,
+    now_s: i64,
+) -> CrmContact needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = inp.project_id.trim()
+    validate_crm_project(proj)?
+    let email = crm_norm_email(inp.email)
+    let phone = crm_norm_phone(inp.phone)
+    let wa = crm_norm_phone(inp.whatsapp_id)
+    let ig = crm_norm_handle(inp.ig_handle)
+    let stripe = crm_norm_id(inp.stripe_customer_id)
+    let lastlink = crm_norm_id(inp.lastlink_customer_id)
+    let full_name = crm_clean_text(inp.full_name, 160u64)
+    if email.is_empty() && phone.is_empty() && wa.is_empty() && ig.is_empty() && stripe.is_empty() && lastlink.is_empty() && full_name.is_empty() {
+        fail crm_err("at least one identity or full_name is required")
+    }
+    let existing = find_existing_contact_id(mut db, proj.clone(), email.clone(), phone.clone(), wa.clone(), ig.clone(), stripe.clone(), lastlink.clone())?
+    let (contact, is_new) = match existing {
+        .Some(cid) => (merge_contact_fields(get_contact(mut db, proj.clone(), cid)?, inp, now_s), false)
+        .None => {
+            let cur_str = crm_clean_text(inp.currency, 8u64)
+            let enrich = crm_clean_text(inp.enrichment_json, 8192u64)
+            let fresh = CrmContact {
+                id: make_id("cnt"),
+                project_id: proj.clone(),
+                canonical_person_id: crm_norm_id(inp.canonical_person_id),
+                full_name: full_name,
+                email_norm: email,
+                phone_e164: phone,
+                whatsapp_id: wa,
+                ig_handle: ig,
+                stripe_customer_id: stripe,
+                lastlink_customer_id: lastlink,
+                lifecycle_stage: "lead",
+                ltv_cents: 0i64,
+                currency: if cur_str.is_empty() { "USD" } else { cur_str },
+                enrichment_json: if enrich.is_empty() { "{}" } else { enrich },
+                tags_csv: crm_merge_tags_csv("", inp.tags_csv),
+                created_s: now_s,
+                updated_s: now_s,
+            }
+            (fresh, true)
+        }
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res = try persist_contact_upsert(mut db, contact.clone(), is_new)
+    if res is .Err(e) {
+        let _ = try db.exec("ROLLBACK")
+        fail e
+    }
+    let _ = db.exec("COMMIT")?
+    contact
+}
+
+pub fn set_lifecycle_stage(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    next_stage_raw: str,
+    now_s: i64,
+) -> CrmContact needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let cur = get_contact(mut db, project_id, contact_id)?
+    let from_st = parse_lifecycle_stage(cur.lifecycle_stage)?
+    let to_st = parse_lifecycle_stage(next_stage_raw)?
+    if !can_transition_stage(from_st, to_st) {
+        fail crm_err_code(409u16, "invalid lifecycle transition: ${cur.lifecycle_stage} -> ${lifecycle_stage_str(to_st)}")
+    }
+    let next_str = lifecycle_stage_str(to_st)
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(next_str.clone()), sql_int(now_s), sql_text(cur.project_id.clone()), sql_text(cur.id.clone())]
+    let _ = db.exec_params("UPDATE fw_contacts SET lifecycle_stage = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4", p.view_of())?
+    let _ = crm_append_timeline(mut db, cur.project_id.clone(), cur.id.clone(), "stage_change", "${cur.lifecycle_stage}->${next_str}", "{}", now_s)?
+    let updated = cur.clone()
+    updated.lifecycle_stage = next_str
+    updated.updated_s = now_s
+    updated
+}
+
+pub fn enrich_contact(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    enrichment_json: str,
+    add_tags_csv: str,
+    now_s: i64,
+) -> CrmContact needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let cur = get_contact(mut db, project_id, contact_id)?
+    let clean_e = crm_clean_text(enrichment_json, 8192u64)
+    let final_e = if clean_e.is_empty() { cur.enrichment_json.clone() } else { clean_e }
+    let merged_tags = crm_merge_tags_csv(cur.tags_csv, add_tags_csv)
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(final_e.clone()), sql_text(merged_tags.clone()), sql_int(now_s),
+        sql_text(cur.project_id.clone()), sql_text(cur.id.clone()),
+    ]
+    let _ = db.exec_params(
+        "UPDATE fw_contacts SET enrichment_json = ?1, tags_csv = ?2, updated_s = ?3 WHERE project_id = ?4 AND id = ?5",
+        p.view_of(),
+    )?
+    let updated = cur.clone()
+    updated.enrichment_json = final_e
+    updated.tags_csv = merged_tags
+    updated.updated_s = now_s
+    updated
+}
+
+pub fn add_suppression(
+    mut db: bsqlite.Database,
+    project_id: str,
+    channel_raw: str,
+    address_raw: str,
+    reason: str,
+    now_s: i64,
+) -> CrmSuppression needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let ch = crm_validate_channel(channel_raw)?
+    let addr = if ch == "email" { crm_norm_email(address_raw) }
+        else if ch == "whatsapp" || ch == "sms" { crm_norm_phone(address_raw) }
+        else if ch == "ig_dm" { crm_norm_handle(address_raw) }
+        else { crm_norm_id(address_raw) }
+    if addr.is_empty() { fail crm_err("suppression address is required") }
+    let clean_reason = crm_clean_text(reason, 160u64)
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(proj.clone()), sql_text(ch.clone()), sql_text(addr.clone()),
+        sql_text(clean_reason.clone()), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO fw_suppressions (project_id, channel, address_norm, reason, created_s) VALUES (?1, ?2, ?3, ?4, ?5)",
+        p.view_of(),
+    )?
+    CrmSuppression { project_id: proj, channel: ch, address_norm: addr, reason: clean_reason, created_s: now_s }
+}
+
+priv fn validate_consent_status(raw: str) -> str fails { CrmError } {
+    let s = ascii_lower(raw.trim())
+    if s == "opted_in" || s == "opted_out" || s == "revoked" || s == "pending" { return s }
+    fail crm_err("invalid consent status: ${raw} (expected opted_in|opted_out|revoked|pending)")
+}
+
+pub fn record_consent(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    channel_raw: str,
+    status_raw: str,
+    source: str,
+    proof_hash_in: str,
+    now_s: i64,
+) -> CrmConsent needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let ch = crm_validate_channel(channel_raw)?
+    let st = validate_consent_status(status_raw)?
+    let clean_src = crm_clean_text(source, 160u64)
+    let clean_proof = crm_clean_text(proof_hash_in, 128u64)
+    let proof = if clean_proof.is_empty() {
+        sha256_hex("${c.project_id}|${c.id}|${ch}|${st}|${clean_src}|${now_s}")
+    } else {
+        clean_proof
+    }
+    let cid = make_id("cns")
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(cid.clone()), sql_text(c.project_id.clone()), sql_text(c.id.clone()),
+        sql_text(ch.clone()), sql_text(st.clone()), sql_text(clean_src.clone()),
+        sql_text(proof.clone()), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_consents (id, project_id, contact_id, channel, status, source, proof_hash, updated_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(project_id, contact_id, channel) DO UPDATE SET status=excluded.status, source=excluded.source, proof_hash=excluded.proof_hash, updated_s=excluded.updated_s",
+        p.view_of(),
+    )?
+    if st == "opted_out" || st == "revoked" {
+        let addr = contact_channel_address(c.clone(), ch.clone())
+        if !addr.is_empty() {
+            let _ = add_suppression(mut db, c.project_id.clone(), ch.clone(), addr, "consent_${st}", now_s)?
+        }
+    }
+    CrmConsent {
+        id: cid, project_id: c.project_id, contact_id: c.id, channel: ch,
+        status: st, source: clean_src, proof_hash: proof, updated_s: now_s,
+    }
+}
+
+pub fn is_address_suppressed(
+    mut db: bsqlite.Database,
+    project_id: str,
+    channel: str,
+    addr: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if addr.is_empty() { return false }
+    let hashed = "sha256:${sha256_hex(addr)}"
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(channel), sql_text(addr), sql_text(hashed)]
+    let rs = db.query_params(
+        "SELECT 1 FROM fw_suppressions WHERE project_id = ?1 AND channel = ?2 AND (address_norm = ?3 OR address_norm = ?4) LIMIT 1",
+        p.view_of(),
+    )?
+    !rs.rows.is_empty()
+}
+
+pub fn is_contactable(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+    channel_raw: str,
+) -> CrmContactableResult needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let ch = crm_validate_channel(channel_raw)?
+    let addr = contact_channel_address(c.clone(), ch.clone())
+    let suppressed = is_address_suppressed(mut db, c.project_id.clone(), ch.clone(), addr.clone())?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(c.id.clone()), sql_text(ch.clone())]
+    let rs = db.query_params(
+        "SELECT status FROM fw_consents WHERE project_id = ?1 AND contact_id = ?2 AND channel = ?3 LIMIT 1",
+        p.view_of(),
+    )?
+    let c_status = if rs.rows.is_empty() { "none" } else { row_str(rs.rows[0u64], 0u64) }
+    if addr.is_empty() {
+        return CrmContactableResult {
+            contact_id: c.id, project_id: c.project_id, channel: ch,
+            contactable: false, consent_status: c_status, suppressed: suppressed, reason: "missing_channel_address",
+        }
+    }
+    if suppressed {
+        return CrmContactableResult {
+            contact_id: c.id, project_id: c.project_id, channel: ch,
+            contactable: false, consent_status: c_status, suppressed: true, reason: "suppressed",
+        }
+    }
+    let ok = c_status == "opted_in"
+    CrmContactableResult {
+        contact_id: c.id, project_id: c.project_id, channel: ch,
+        contactable: ok, consent_status: c_status.clone(), suppressed: false,
+        reason: if ok { "ok" } else { "consent_${c_status}" },
+    }
+}
