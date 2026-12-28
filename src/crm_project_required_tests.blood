@@ -1,0 +1,378 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// cl-1671: Require explicit project_id on every CRM HTTP & MCP write
+// ---------------------------------------------------------------------------
+
+priv fn assert_http_project_required(res: HttpResponse) {
+    assert res.status == 400u16
+    assert !json_get_bool(res.body, "ok", true)
+    assert json_get_str(res.body, "error_code", "") == "project_required"
+    assert json_get_str(res.body, "error", "") == "project_id is required for CRM writes"
+    assert json_get_str(res.body, "hint", "").contains("X-Freewill-Project")
+}
+
+priv fn assert_mcp_project_required(raw_rpc: str) {
+    let (ok, txt) = mcp_extract_result(raw_rpc)
+    assert !ok
+    assert !json_get_bool(txt, "ok", true)
+    assert json_get_str(txt, "error_code", "") == "project_required"
+    assert json_get_str(txt, "error", "") == "project_id is required for CRM writes"
+    assert !json_get_str(txt, "hint", "").is_empty()
+}
+
+priv fn crm_row_count(mut crm: bsqlite.Database, table: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = crm.query("SELECT COUNT(*) FROM ${table}")?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+test "crm http: all 45 write endpoints reject omitted, empty, and whitespace project_id with 400 project_required" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cache = ServerCache {}
+        let now_val = now_ms()
+
+        let write_paths: Vec<str> = [
+            "/api/crm/contacts",
+            "/api/crm/contacts/stage",
+            "/api/crm/contacts/enrich",
+            "/api/crm/consents",
+            "/api/crm/messages",
+            "/api/crm/segments",
+            "/api/crm/campaigns",
+            "/api/crm/campaigns/queue",
+            "/api/crm/campaigns/approve",
+            "/api/crm/campaigns/feedback",
+            "/api/crm/attributions",
+            "/api/crm/revenue",
+            "/api/crm/capi",
+            "/api/crm/gdpr/export",
+            "/api/crm/gdpr/forget",
+            "/api/crm/feedback",
+            "/api/crm/feedback/vote",
+            "/api/crm/referrals",
+            "/api/crm/referrals/redeem",
+            "/api/crm/content-queue",
+            "/api/crm/accounts",
+            "/api/crm/accounts/link",
+            "/api/crm/accounts/unlink",
+            "/api/crm/owners",
+            "/api/crm/owners/unassign",
+            "/api/crm/fields/defs",
+            "/api/crm/fields",
+            "/api/crm/pipelines",
+            "/api/crm/deals",
+            "/api/crm/deals/stage",
+            "/api/crm/deals/win",
+            "/api/crm/deals/lose",
+            "/api/crm/deals/reopen",
+            "/api/crm/deals/update",
+            "/api/crm/leads/convert",
+            "/api/crm/tickets",
+            "/api/crm/tickets/update",
+            "/api/crm/tickets/approve",
+            "/api/crm/tickets/reply",
+            "/api/crm/tickets/csat",
+            "/api/crm/tickets/feedback",
+            "/api/crm/macros",
+            "/api/crm/macros/apply",
+            "/api/crm/sla/policies",
+            "/api/crm/sla/scan",
+        ]
+        assert write_paths.len() == 45u64
+
+        for path in write_paths {
+            let r_omit = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+                method: "POST", path: path.clone(), query: "", body: "{\"full_name\":\"x\"}",
+            }, now_val)
+            assert_http_project_required(r_omit)
+
+            let r_empty = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+                method: "POST", path: path.clone(), query: "", body: "{\"project_id\":\"\",\"full_name\":\"x\"}",
+            }, now_val)
+            assert_http_project_required(r_empty)
+
+            let r_blank = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+                method: "POST", path: path.clone(), query: "project_id=+%20+", project_header: "   ",
+                body: "{\"project_id\":\"   \t  \",\"full_name\":\"x\"}",
+            }, now_val)
+            assert_http_project_required(r_blank)
+        }
+
+        // Non-string project_id in JSON also fails closed with project_required
+        let r_num = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/contacts", query: "", body: "{\"project_id\":123,\"full_name\":\"x\"}",
+        }, now_val)
+        assert_http_project_required(r_num)
+
+        // Zero rows were silently written to project freewill across core tables
+        assert crm_row_count(mut crm, "fw_contacts")? == 0i64
+        assert crm_row_count(mut crm, "fw_accounts")? == 0i64
+        assert crm_row_count(mut crm, "fw_deals")? == 0i64
+        assert crm_row_count(mut crm, "fw_tickets")? == 0i64
+        assert crm_row_count(mut crm, "fw_pipelines")? == 0i64
+        assert crm_row_count(mut crm, "fw_macros")? == 0i64
+    }
+}
+
+test "crm http: explicit project_id via body, header, or query succeeds; conflicts 403; unknown 404; reads unbroken" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cache = ServerCache {}
+        let now_val = now_ms()
+
+        // Body project_id
+        let r_body = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/contacts", query: "",
+            body: "{\"project_id\":\"eddy\",\"full_name\":\"Body User\",\"email\":\"body@example.com\"}",
+        }, now_val)
+        assert r_body.status == 200u16
+        assert std.json.Cursor.new(r_body.body).field("contact")?.field("project_id")?.as_str()? == "eddy"
+        let cid = std.json.Cursor.new(r_body.body).field("contact")?.field("id")?.as_str()?
+
+        // X-Freewill-Project header (body omits project_id)
+        let r_hdr = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/accounts", query: "", project_header: "eddy",
+            body: "{\"name\":\"Acme Header\",\"domain\":\"acme-hdr.example\"}",
+        }, now_val)
+        assert r_hdr.status == 200u16
+        assert std.json.Cursor.new(r_hdr.body).field("account")?.field("project_id")?.as_str()? == "eddy"
+
+        // Whitespace header falls through to body project_id
+        let r_ws_hdr = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/deals", query: "", project_header: "   ",
+            body: "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\",\"title\":\"Deal One\"}",
+        }, now_val)
+        assert r_ws_hdr.status == 200u16
+        assert json_get_str(r_ws_hdr.body, "project_id", "") == "eddy"
+
+        // Query param project_id
+        let r_q = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/tickets", query: "project_id=eddy",
+            body: "{\"contact_id\":\"${cid}\",\"channel\":\"email\",\"body_text\":\"Help please\"}",
+        }, now_val)
+        assert r_q.status == 200u16
+        assert json_get_str(r_q.body, "project_id", "") == "eddy"
+
+        // Conflicts return 403
+        let c1 = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/contacts", query: "", project_header: "eddy",
+            body: "{\"project_id\":\"stucky\",\"full_name\":\"X\"}",
+        }, now_val)
+        assert c1.status == 403u16
+        let c2 = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/contacts", query: "project_id=eddy",
+            body: "{\"project_id\":\"stucky\",\"full_name\":\"X\"}",
+        }, now_val)
+        assert c2.status == 403u16
+        let c3 = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/contacts", query: "", project_header: "eddy",
+            body: "{\"\\u0070roject_id\":\"stucky\",\"full_name\":\"X\"}",
+        }, now_val)
+        assert c3.status == 403u16
+        let c4 = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/contacts", query: "project%5Fid=stucky", project_header: "eddy",
+            body: "{\"full_name\":\"X\"}",
+        }, now_val)
+        assert c4.status == 403u16
+
+        // Invalid non-empty project_id returns 400 invalid project_id (not silently defaulted)
+        let r_bad = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/contacts", query: "",
+            body: "{\"project_id\":\"bad project!\",\"full_name\":\"X\"}",
+        }, now_val)
+        assert r_bad.status == 400u16 && r_bad.body.contains("invalid project_id")
+
+        // Unknown routes still return 404 even when project_id is omitted
+        let r_404 = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/nonexistent", query: "", body: "{}",
+        }, now_val)
+        assert r_404.status == 404u16
+        let r_del = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "DELETE", path: "/api/crm/accounts", query: "", body: "",
+        }, now_val)
+        assert r_del.status == 404u16
+
+        // Legitimate read endpoints (GET + POST /api/crm/segments/eval) keep working without project_id
+        let rd_acc = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "GET", path: "/api/crm/accounts", query: "", body: "",
+        }, now_val)
+        assert rd_acc.status == 200u16
+        let rd_deals = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "GET", path: "/api/crm/deals", query: "", body: "",
+        }, now_val)
+        assert rd_deals.status == 200u16
+        let rd_tkt = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "GET", path: "/api/crm/tickets", query: "", body: "",
+        }, now_val)
+        assert rd_tkt.status == 200u16
+        let rd_seg = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/segments/eval", query: "", body: "{}",
+        }, now_val)
+        assert rd_seg.status == 200u16
+
+        // Direct sub-router defense-in-depth rejects empty proj on POST writes
+        let sub_a = route_crm_accounts(mut ops, mut crm, "", HttpRequest { method: "POST", path: "/api/crm/accounts", query: "", body: "{}" }, .None, now_val / 1000i64)
+        assert sub_a is .Some(_)
+        if sub_a is .Some(ra) { assert_http_project_required(ra) }
+        let sub_s = route_crm_sales(mut ops, mut crm, "  ", HttpRequest { method: "POST", path: "/api/crm/deals", query: "", body: "{}" }, .None, now_val / 1000i64)
+        assert sub_s is .Some(_)
+        if sub_s is .Some(rs) { assert_http_project_required(rs) }
+        let sub_sup = route_crm_support(mut ops, mut crm, "", HttpRequest { method: "POST", path: "/api/crm/tickets", query: "", body: "{}" }, .None, now_val / 1000i64)
+        assert sub_sup is .Some(_)
+        if sub_sup is .Some(rt) { assert_http_project_required(rt) }
+    }
+}
+
+test "crm stdio mcp: all 24 write tools reject missing/blank project_id with project_required; reads remain working" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let server = build_freewill_mcp_server()
+
+        let write_tools: Vec<str> = [
+            "freewill.crm_upsert_contact",
+            "freewill.crm_record_consent",
+            "freewill.crm_ingest_message",
+            "freewill.crm_queue_campaign",
+            "freewill.crm_record_revenue",
+            "freewill.crm_gdpr_forget",
+            "freewill.crm_queue_content",
+            "freewill.crm_account_upsert",
+            "freewill.crm_account_link",
+            "freewill.crm_owner_assign",
+            "freewill.crm_field_define",
+            "freewill.crm_field_set",
+            "freewill.crm_pipeline_list",
+            "freewill.crm_deal_create",
+            "freewill.crm_deal_move",
+            "freewill.crm_deal_update",
+            "freewill.crm_lead_convert",
+            "freewill.crm_ticket_open",
+            "freewill.crm_ticket_update",
+            "freewill.crm_ticket_reply",
+            "freewill.crm_ticket_sla_scan",
+            "freewill.crm_macro_apply",
+            "freewill.crm_ticket_csat",
+            "freewill.crm_ticket_feedback",
+        ]
+        assert write_tools.len() == 24u64
+
+        let id: i64 = 1i64
+        for tool in write_tools {
+            let .Some(r_omit) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(id, tool.clone(), "{\"full_name\":\"x\"}")) else { assert false; return }
+            assert_mcp_project_required(r_omit)
+            id += 1i64
+
+            let .Some(r_blank) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(id, tool.clone(), "{\"project_id\":\"   \"}")) else { assert false; return }
+            assert_mcp_project_required(r_blank)
+            id += 1i64
+        }
+
+        // Zero rows silently created in freewill
+        assert crm_row_count(mut crm, "fw_contacts")? == 0i64
+        assert crm_row_count(mut crm, "fw_accounts")? == 0i64
+        assert crm_row_count(mut crm, "fw_pipelines")? == 0i64
+        assert crm_row_count(mut crm, "fw_deals")? == 0i64
+        assert crm_row_count(mut crm, "fw_tickets")? == 0i64
+
+        // Explicit project_id succeeds via stdio MCP
+        let .Some(r_ok) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(100i64, "freewill.crm_upsert_contact", "{\"project_id\":\"eddy\",\"full_name\":\"Explicit MCP\",\"email\":\"exp@example.com\"}")) else { assert false; return }
+        let (ok_c, txt_c) = mcp_extract_result(r_ok)
+        assert ok_c && json_get_str(txt_c, "project_id", "") == "eddy"
+
+        // Read-only MCP tools (including crm_ticket_csat summary=true) keep working without project_id
+        let .Some(r_rd1) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(101i64, "freewill.crm_account_get", "{}")) else { assert false; return }
+        let (ok_r1, _) = mcp_extract_result(r_rd1)
+        assert ok_r1
+        let .Some(r_rd2) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(102i64, "freewill.crm_ticket_list", "{}")) else { assert false; return }
+        let (ok_r2, _) = mcp_extract_result(r_rd2)
+        assert ok_r2
+        let .Some(r_rd3) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(103i64, "freewill.crm_ticket_csat", "{\"summary\":true}")) else { assert false; return }
+        let (ok_r3, _) = mcp_extract_result(r_rd3)
+        assert ok_r3
+        let .Some(r_rd4) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(104i64, "freewill.crm_deal_list", "{}")) else { assert false; return }
+        let (ok_r4, _) = mcp_extract_result(r_rd4)
+        assert ok_r4
+    }
+}
+
+priv fn proj_bench_median(mut xs: Vec<f64>) -> f64 {
+    for i in 1u64..xs.len() {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            let t = xs[j]
+            xs[j] = xs[j - 1u64]
+            xs[j - 1u64] = t
+            j -= 1u64
+        }
+    }
+    xs[xs.len() / 2u64]
+}
+
+@tag("bench")
+test "crm project_required bench: 5-run median HTTP + MCP write validation & dispatch" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cache = ServerCache {}
+        let now_val = now_ms()
+        let now_s = now_val / 1000i64
+
+        // Real-size payload (~1.5 KiB body with enrichment + tags + query params)
+        let pad = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0"
+        let big_rej_body = "{\"full_name\":\"Bench User\",\"email\":\"bench@example.com\",\"phone\":\"+15551234567\",\"tags_csv\":\"vip,trial,launch,beta,enterprise\",\"enrichment_json\":\"{\\\"bio\\\":\\\"${pad}${pad}${pad}${pad}${pad}${pad}${pad}${pad}${pad}${pad}\\\"}\"}"
+        let big_ok_body = "{\"full_name\":\"Bench User\",\"email\":\"bench@example.com\",\"phone\":\"+15551234567\",\"tags_csv\":\"vip,trial,launch,beta,enterprise\",\"enrichment_json\":\"{\\\"bio\\\":\\\"${pad}${pad}${pad}${pad}${pad}${pad}${pad}${pad}${pad}${pad}\\\"}\",\"project_id\":\"eddy\"}"
+        let big_query = "utm_source=google&utm_medium=cpc&utm_campaign=q4_launch&ref=partner_12345&session=sess_9876543210"
+
+        let http_rej_runs: Vec<f64> = []
+        let http_ok_runs: Vec<f64> = []
+        let mcp_rej_runs: Vec<f64> = []
+
+        for _ in 0i64..7i64 {
+            let t0 = std.sys.Clock.wall().ns
+            for _ in 0i64..2000i64 {
+                let r = route_crm_api(mut ops, mut crm, HttpRequest {
+                    method: "POST", path: "/api/crm/tickets/feedback", query: big_query.clone(), body: big_rej_body.clone(),
+                }, now_val)
+                assert r is .Some(_)
+            }
+            let ns0 = std.num.max(1i64, std.sys.Clock.wall().ns - t0)
+            http_rej_runs.push(ns0.to_f64() / 2_000_000.0)
+
+            let t1 = std.sys.Clock.wall().ns
+            for _ in 0i64..2000i64 {
+                let r = route_crm_api(mut ops, mut crm, HttpRequest {
+                    method: "POST", path: "/api/crm/sla/scan", query: big_query.clone(), project_header: "eddy", body: big_ok_body.clone(),
+                }, now_val)
+                assert r is .Some(_)
+            }
+            let ns1 = std.num.max(1i64, std.sys.Clock.wall().ns - t1)
+            http_ok_runs.push(ns1.to_f64() / 2_000_000.0)
+
+            let t2 = std.sys.Clock.wall().ns
+            for _ in 0i64..2000i64 {
+                let r = dispatch_mcp_crm(mut ops, mut crm, "freewill.crm_ticket_feedback", mcp_args_cursor(big_rej_body.clone()), now_s * 1000i64)
+                assert r is .Some(_)
+            }
+            let ns2 = std.num.max(1i64, std.sys.Clock.wall().ns - t2)
+            mcp_rej_runs.push(ns2.to_f64() / 2_000_000.0)
+        }
+
+        let m_http_rej = round4(proj_bench_median(mut http_rej_runs))
+        let m_http_ok = round4(proj_bench_median(mut http_ok_runs))
+        let m_mcp_rej = round4(proj_bench_median(mut mcp_rej_runs))
+        std.sys.Stdio.eprintln("BENCH_PROJ_REQ http_rej_us=${m_http_rej} http_ok_us=${m_http_ok} mcp_rej_us=${m_mcp_rej}")
+        assert m_http_rej > 0.0 && m_http_ok > 0.0 && m_mcp_rej > 0.0
+    }
+}

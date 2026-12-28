@@ -577,6 +577,7 @@ pub fn route_crm_accounts(
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let accounts = req.path.starts_with("/api/crm/accounts")
     if !accounts && !req.path.starts_with("/api/crm/owners") && !req.path.starts_with("/api/crm/fields") { return .None }
+    if req.method == "POST" && proj.trim().is_empty() && crm_is_http_write_path(req.path) { return .Some(crm_http_project_required()) }
     try {
         let body = if accounts { accounts_http(mut crm_db, proj, req, c, now_s)? } else { owners_fields_http(mut crm_db, proj, req, c, now_s)? }
         match body {
@@ -596,10 +597,20 @@ pub fn push_tools_crm_accounts(mut tools: Vec<bloodkit.mcp.McpTool>) {
     add_mcp_tool(mut tools, "freewill.crm_field_set", "Set (or clear with empty value) a strictly validated custom field value on a record and return its fields", r#"{"type":"object","properties":{"project_id":{"type":"string"},"record_kind":{"type":"string"},"record_id":{"type":"string"},"key":{"type":"string"},"value":{"type":"string"}},"required":["project_id","record_kind","record_id","key"]}"#, false)
 }
 
+priv fn accounts_mcp_is_write(name: str) -> bool {
+    match name {
+        "freewill.crm_account_upsert"
+        | "freewill.crm_account_link"
+        | "freewill.crm_owner_assign"
+        | "freewill.crm_field_define"
+        | "freewill.crm_field_set" => true
+        _ => false
+    }
+}
+
 priv fn accounts_mcp(
-    mut crm_db: bsqlite.Database, name: str, a: Option<std.json.Cursor>, now_s: i64,
+    mut crm_db: bsqlite.Database, name: str, proj: str, a: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
-    let proj = d_str(a, "project_id", "freewill")
     if name == "freewill.crm_account_upsert" { return .Some(std.json.encode(upsert_account(mut crm_db, account_input_from(proj, a), now_s)?)) }
     if name == "freewill.crm_account_get" {
         return .Some(account_get_json(
@@ -622,8 +633,11 @@ pub fn dispatch_mcp_crm_accounts(
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let ours = name.starts_with("freewill.crm_account") || name.starts_with("freewill.crm_owner") || name.starts_with("freewill.crm_field")
     if !ours { return .None }
+    let explicit_proj = crm_mcp_explicit_project(args)
+    if accounts_mcp_is_write(name) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
+    let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
     try {
-        match accounts_mcp(mut crm_db, name, args, now_s)? {
+        match accounts_mcp(mut crm_db, name, proj, args, now_s)? {
             .Some(body) => .Some((true, body))
             .None => .None
         }

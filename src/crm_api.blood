@@ -36,16 +36,95 @@ pub struct CrmBenchResult {
     pub feedback_us: f64 = 0.0
 }
 
-priv fn crm_cursor(body: str) -> Option<std.json.Cursor> {
-    if body.trim().is_empty() { .None } else { .Some(std.json.Cursor.new(body)) }
+const CRM_HTTP_PROJECT_REQUIRED_JSON: str = "{\"ok\":false,\"error_code\":\"project_required\",\"error\":\"project_id is required for CRM writes\",\"hint\":\"Pass project_id in the JSON body or X-Freewill-Project header.\"}"
+const CRM_MCP_PROJECT_REQUIRED_JSON: str = "{\"ok\":false,\"error_code\":\"project_required\",\"error\":\"project_id is required for CRM writes\",\"hint\":\"Pass a non-empty project_id argument to this CRM MCP tool.\"}"
+
+pub fn crm_http_project_required() -> HttpResponse {
+    http_json(400u16, "Bad Request", CRM_HTTP_PROJECT_REQUIRED_JSON)
 }
 
-priv fn crm_proj_from_req(req: HttpRequest, c: Option<std.json.Cursor>) -> str {
-    let hdr = req.project_header.trim()
-    if !hdr.is_empty() { return hdr }
-    let q = query_param(req.query, "project_id").trim()
-    if !q.is_empty() { return q }
-    d_str(c, "project_id", "freewill")
+pub fn crm_mcp_project_required() -> (bool, str) {
+    (false, CRM_MCP_PROJECT_REQUIRED_JSON)
+}
+
+pub fn crm_mcp_explicit_project(args: Option<std.json.Cursor>) -> str {
+    d_str(args, "project_id", "").trim()
+}
+
+pub fn crm_is_http_write_path(path: str) -> bool {
+    match path {
+        "/api/crm/contacts"
+        | "/api/crm/contacts/stage"
+        | "/api/crm/contacts/enrich"
+        | "/api/crm/consents"
+        | "/api/crm/messages"
+        | "/api/crm/segments"
+        | "/api/crm/campaigns"
+        | "/api/crm/campaigns/queue"
+        | "/api/crm/campaigns/approve"
+        | "/api/crm/campaigns/feedback"
+        | "/api/crm/attributions"
+        | "/api/crm/revenue"
+        | "/api/crm/capi"
+        | "/api/crm/gdpr/export"
+        | "/api/crm/gdpr/forget"
+        | "/api/crm/feedback"
+        | "/api/crm/feedback/vote"
+        | "/api/crm/referrals"
+        | "/api/crm/referrals/redeem"
+        | "/api/crm/content-queue"
+        | "/api/crm/accounts"
+        | "/api/crm/accounts/link"
+        | "/api/crm/accounts/unlink"
+        | "/api/crm/owners"
+        | "/api/crm/owners/unassign"
+        | "/api/crm/fields/defs"
+        | "/api/crm/fields"
+        | "/api/crm/pipelines"
+        | "/api/crm/deals"
+        | "/api/crm/deals/stage"
+        | "/api/crm/deals/win"
+        | "/api/crm/deals/lose"
+        | "/api/crm/deals/reopen"
+        | "/api/crm/deals/update"
+        | "/api/crm/leads/convert"
+        | "/api/crm/tickets"
+        | "/api/crm/tickets/update"
+        | "/api/crm/tickets/approve"
+        | "/api/crm/tickets/reply"
+        | "/api/crm/tickets/csat"
+        | "/api/crm/tickets/feedback"
+        | "/api/crm/macros"
+        | "/api/crm/macros/apply"
+        | "/api/crm/sla/policies"
+        | "/api/crm/sla/scan" => true
+        _ => false
+    }
+}
+
+priv fn crm_cursor(body: str) -> Option<std.json.Cursor> {
+    if body.is_empty() { .None } else { .Some(std.json.Cursor.new(body)) }
+}
+
+priv enum CrmHttpProj {
+    Conflict,
+    Explicit(str),
+}
+
+priv fn crm_resolve_http_project(project_header: str, query: str, c: Option<std.json.Cursor>) -> CrmHttpProj {
+    let hdr = project_header.trim()
+    let has_q = !query.is_empty() && (query.contains("project_id") || query.contains("%"))
+    let q = if has_q { query_param(query, "project_id").trim() } else { "" }
+    let b = d_str(c, "project_id", "").trim()
+    if !hdr.is_empty() {
+        if (!q.is_empty() && q != hdr) || (!b.is_empty() && b != hdr) { return .Conflict }
+        return .Explicit(hdr)
+    }
+    if !q.is_empty() {
+        if !b.is_empty() && q != b { return .Conflict }
+        return .Explicit(q)
+    }
+    .Explicit(b)
 }
 
 priv fn crm_contact_input_from_cursor(proj: str, c: Option<std.json.Cursor>) -> CrmContactInput {
@@ -91,10 +170,8 @@ priv fn handle_crm_contact_get(
 }
 
 priv fn route_crm_contacts(
-    mut crm_db: bsqlite.Database, req: HttpRequest, now_s: i64,
+    mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let c = crm_cursor(req.body)
-    let proj = crm_proj_from_req(req, c)
     if req.path == "/api/crm/contacts" {
         if req.method == "GET" { return .Some(handle_crm_contact_get(mut crm_db, proj, req.query)) }
         if req.method == "POST" {
@@ -282,18 +359,44 @@ priv fn route_crm_feedback_ref_content(
     .None
 }
 
-priv fn crm_check_project_header_conflict(req: HttpRequest, c: Option<std.json.Cursor>) -> Option<HttpResponse> {
-    let hdr = req.project_header.trim()
-    if hdr.is_empty() { return .None }
-    let q = query_param(req.query, "project_id").trim()
-    if !q.is_empty() && q != hdr {
-        return .Some(http_error(403u16, "Forbidden: cross-project access denied"))
+priv fn crm_dispatch_http(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    proj: str,
+    req: HttpRequest,
+    c: Option<std.json.Cursor>,
+    now_ms_val: i64,
+    now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let p = req.path
+    if p.len() <= 9u64 { return .None }
+    match p.byte(9u64) {
+        'a' => if p.starts_with("/api/crm/accounts") { route_crm_accounts(mut ops_db, mut crm_db, proj, req, c, now_s) } else { route_crm_attr_gdpr(mut crm_db, proj, req, c, now_s) }
+        'c' => if p.starts_with("/api/crm/campaigns") {
+            route_crm_campaigns(mut ops_db, mut crm_db, proj, req, c, now_ms_val, now_s)
+        } else if p == "/api/crm/capi" {
+            route_crm_attr_gdpr(mut crm_db, proj, req, c, now_s)
+        } else if p == "/api/crm/content-queue" {
+            route_crm_feedback_ref_content(mut ops_db, mut crm_db, proj, req, c, now_s)
+        } else {
+            route_crm_contacts(mut crm_db, proj, req, c, now_s)
+        }
+        'd' | 'l' | 'p' => route_crm_sales(mut ops_db, mut crm_db, proj, req, c, now_s)
+        'f' => if p.starts_with("/api/crm/fields") {
+            route_crm_accounts(mut ops_db, mut crm_db, proj, req, c, now_s)
+        } else if p == "/api/crm/forecast" {
+            route_crm_sales(mut ops_db, mut crm_db, proj, req, c, now_s)
+        } else {
+            route_crm_feedback_ref_content(mut ops_db, mut crm_db, proj, req, c, now_s)
+        }
+        'g' => route_crm_attr_gdpr(mut crm_db, proj, req, c, now_s)
+        'm' => if p.starts_with("/api/crm/macros") { route_crm_support(mut ops_db, mut crm_db, proj, req, c, now_s) } else { route_crm_inbox_segments(mut crm_db, proj, req, c, now_s) }
+        'o' => route_crm_accounts(mut ops_db, mut crm_db, proj, req, c, now_s)
+        'r' => if p == "/api/crm/revenue" { route_crm_attr_gdpr(mut crm_db, proj, req, c, now_s) } else { route_crm_feedback_ref_content(mut ops_db, mut crm_db, proj, req, c, now_s) }
+        's' => if p.starts_with("/api/crm/sla") { route_crm_support(mut ops_db, mut crm_db, proj, req, c, now_s) } else { route_crm_inbox_segments(mut crm_db, proj, req, c, now_s) }
+        't' => if p.starts_with("/api/crm/tickets") { route_crm_support(mut ops_db, mut crm_db, proj, req, c, now_s) } else { route_crm_inbox_segments(mut crm_db, proj, req, c, now_s) }
+        _ => .None
     }
-    let b = d_str(c, "project_id", "").trim()
-    if !b.is_empty() && b != hdr {
-        return .Some(http_error(403u16, "Forbidden: cross-project access denied"))
-    }
-    .None
 }
 
 pub fn route_crm_api(
@@ -305,16 +408,21 @@ pub fn route_crm_api(
     if !req.path.starts_with("/api/crm/") { return .None }
     let now_s = now_ms_val / 1000i64
     let c = crm_cursor(req.body)
-    if crm_check_project_header_conflict(req.clone(), c) is .Some(denied) { return .Some(denied) }
-    let proj = crm_proj_from_req(req, c)
-    if route_crm_contacts(mut crm_db, req.clone(), now_s) is .Some(res) { return .Some(res) }
-    if route_crm_inbox_segments(mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
-    if route_crm_campaigns(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_ms_val, now_s) is .Some(res) { return .Some(res) }
-    if route_crm_attr_gdpr(mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
-    if route_crm_feedback_ref_content(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
-    if route_crm_accounts(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
-    if route_crm_sales(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(res) { return .Some(res) }
-    route_crm_support(mut ops_db, mut crm_db, proj, req, c, now_s)
+    let explicit_proj = match crm_resolve_http_project(req.project_header, req.query, c) {
+        .Conflict => return .Some(http_error(403u16, "Forbidden: cross-project access denied"))
+        .Explicit(p) => p
+    }
+    if req.method == "POST" && explicit_proj.is_empty() && crm_is_http_write_path(req.path) {
+        return .Some(crm_http_project_required())
+    }
+    let proj = if !explicit_proj.is_empty() {
+        explicit_proj
+    } else if req.method == "GET" || req.path == "/api/crm/segments/eval" {
+        "freewill"
+    } else {
+        ""
+    }
+    crm_dispatch_http(mut ops_db, mut crm_db, proj, req, c, now_ms_val, now_s)
 }
 
 // ---------------------------------------------------------------------------
@@ -338,52 +446,91 @@ pub fn push_tools_crm(mut tools: Vec<bloodkit.mcp.McpTool>) {
     add_mcp_tool(mut tools, "freewill.crm_queue_content", "Queue outbound channel content into pending_approval with Four-Stops gate", r#"{"type":"object","properties":{"project_id":{"type":"string"},"channel":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"scheduled_s":{"type":"integer"}},"required":["project_id","channel","title"]}"#, true)
 }
 
-priv fn mcp_crm_contacts_dispatch(
-    mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
-) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let proj = d_str(args, "project_id", "freewill")
+priv fn mcp_crm_core_is_write(name: str) -> bool {
+    match name {
+        "freewill.crm_upsert_contact"
+        | "freewill.crm_record_consent"
+        | "freewill.crm_ingest_message"
+        | "freewill.crm_queue_campaign"
+        | "freewill.crm_record_revenue"
+        | "freewill.crm_gdpr_forget"
+        | "freewill.crm_queue_content" => true
+        _ => false
+    }
+}
+
+priv fn mcp_crm_contacts_call(
+    mut crm_db: bsqlite.Database, name: str, proj: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
     if name == "freewill.crm_upsert_contact" {
-        return .Some(try {
-            (true, std.json.encode(upsert_contact(mut crm_db, crm_contact_input_from_cursor(proj, args), now_s)?))
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+        return .Some(std.json.encode(upsert_contact(mut crm_db, crm_contact_input_from_cursor(proj, args), now_s)?))
     }
     if name == "freewill.crm_lookup_contact" {
-        return .Some(try {
-            let cid = d_str2(args, "contact_id", "id", "")
-            if !cid.trim().is_empty() {
-                (true, std.json.encode(get_contact(mut crm_db, proj, cid)?))
-            } else {
-                match resolve_contact_by_identity(mut crm_db, proj, d_str(args, "kind", ""), d_str(args, "value", ""))? {
-                    .Some(ct) => (true, std.json.encode(ct))
-                    .None => (false, "contact not found")
-                }
-            }
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+        let cid = d_str2(args, "contact_id", "id", "")
+        if !cid.trim().is_empty() { return .Some(std.json.encode(get_contact(mut crm_db, proj, cid)?)) }
+        return match resolve_contact_by_identity(mut crm_db, proj, d_str(args, "kind", ""), d_str(args, "value", ""))? {
+            .Some(ct) => .Some(std.json.encode(ct))
+            .None => fail crm_err("contact not found")
+        }
     }
     if name == "freewill.crm_record_consent" {
-        return .Some(try {
-            let cn = record_consent(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "channel", ""), d_str(args, "status", ""), d_str(args, "source", ""), d_str(args, "proof_hash", ""), now_s)?
-            (true, std.json.encode(cn))
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+        return .Some(std.json.encode(record_consent(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "channel", ""), d_str(args, "status", ""), d_str(args, "source", ""), d_str(args, "proof_hash", ""), now_s)?))
     }
     if name == "freewill.crm_ingest_message" {
-        return .Some(try {
-            let m = ingest_channel_message(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "channel", ""), d_str(args, "direction", "inbound"), d_str2(args, "body_text", "body", ""), d_str(args, "external_thread_id", ""), d_str(args, "external_id", ""), now_s)?
-            (true, std.json.encode(m))
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+        return .Some(std.json.encode(ingest_channel_message(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "channel", ""), d_str(args, "direction", "inbound"), d_str2(args, "body_text", "body", ""), d_str(args, "external_thread_id", ""), d_str(args, "external_id", ""), now_s)?))
     }
     if name == "freewill.crm_eval_segment" {
-        return .Some(try {
-            let sid = d_str(args, "segment_id", "")
-            let rows = if !sid.trim().is_empty() {
-                evaluate_segment(mut crm_db, proj, sid)?
-            } else {
-                evaluate_segment_filters(mut crm_db, proj, d_str(args, "stage_filter", ""), d_str(args, "tag_filter", ""), d_str(args, "channel_filter", ""), d_i64(args, "min_ltv_cents", 0i64))?
-            }
-            (true, std.json.encode(CrmContactsListResp { ok: true, contacts: rows, count: rows.len().to_i64() }))
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+        let sid = d_str(args, "segment_id", "")
+        let rows = if !sid.trim().is_empty() {
+            evaluate_segment(mut crm_db, proj, sid)?
+        } else {
+            evaluate_segment_filters(mut crm_db, proj, d_str(args, "stage_filter", ""), d_str(args, "tag_filter", ""), d_str(args, "channel_filter", ""), d_i64(args, "min_ltv_cents", 0i64))?
+        }
+        return .Some(std.json.encode(CrmContactsListResp { ok: true, contacts: rows, count: rows.len().to_i64() }))
     }
     .None
+}
+
+priv fn mcp_crm_growth_call(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, proj: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    if name == "freewill.crm_queue_campaign" {
+        return .Some(std.json.encode(queue_campaign_send(mut ops_db, mut crm_db, proj, d_str2(args, "campaign_id", "id", ""), d_bool(args, "is_cold_outbound", false), now_s)?))
+    }
+    if name == "freewill.crm_record_revenue" {
+        return .Some(std.json.encode(record_revenue_event(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "provider", "stripe"), d_str(args, "external_event_id", ""), d_i64(args, "amount_cents", 0i64), d_str(args, "currency", "USD"), d_str(args, "status", "paid"), now_s)?))
+    }
+    if name == "freewill.crm_gdpr_forget" {
+        return .Some(std.json.encode(forget_contact(mut crm_db, proj, d_str2(args, "contact_id", "id", ""), now_s)?))
+    }
+    if name == "freewill.crm_top_feedback" {
+        let items = top_feedback_by_ltv(mut crm_db, proj, d_i64(args, "limit", 20i64))?
+        return .Some(std.json.encode(CrmFeedbackTopResp { ok: true, items: items }))
+    }
+    if name == "freewill.crm_queue_content" {
+        return .Some(std.json.encode(queue_content(mut ops_db, mut crm_db, proj, d_str(args, "channel", ""), d_str(args, "title", ""), d_str(args, "body", ""), d_i64(args, "scheduled_s", now_s), now_s)?))
+    }
+    .None
+}
+
+priv fn dispatch_mcp_crm_core(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    name: str,
+    args: Option<std.json.Cursor>,
+    now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let explicit_proj = crm_mcp_explicit_project(args)
+    if mcp_crm_core_is_write(name) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
+    let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
+    if name == "freewill.crm_gdpr_export" { return .Some(mcp_gdpr_export(mut crm_db, proj, args, now_s)) }
+    try {
+        if mcp_crm_contacts_call(mut crm_db, name, proj.clone(), args, now_s)? is .Some(body) { return .Some((true, body)) }
+        match mcp_crm_growth_call(mut ops_db, mut crm_db, name, proj, args, now_s)? {
+            .Some(body) => .Some((true, body))
+            .None => .None
+        }
+    } catch { CrmError { message, .. } => .Some((false, message)), e => .Some((false, "${e}")) }
 }
 
 pub fn dispatch_mcp_crm(
@@ -393,44 +540,17 @@ pub fn dispatch_mcp_crm(
     args: Option<std.json.Cursor>,
     ts_ms: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if !name.starts_with("freewill.crm_") { return .None }
+    if !name.starts_with("freewill.crm_") || name.len() <= 13u64 { return .None }
     let now_s = ts_ms / 1000i64
-    if mcp_crm_contacts_dispatch(mut crm_db, name, args, now_s) is .Some(r) { return .Some(r) }
-    if dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, name, args, now_s) is .Some(r) { return .Some(r) }
-    if dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s) is .Some(r) { return .Some(r) }
-    if dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s) is .Some(r) { return .Some(r) }
-    let proj = d_str(args, "project_id", "freewill")
-    if name == "freewill.crm_queue_campaign" {
-        return .Some(try {
-            (true, std.json.encode(queue_campaign_send(mut ops_db, mut crm_db, proj, d_str2(args, "campaign_id", "id", ""), d_bool(args, "is_cold_outbound", false), now_s)?))
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    match name.byte(13u64) {
+        'a' | 'o' => dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, name, args, now_s)
+        'd' | 'p' => dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s)
+        'f' => if name == "freewill.crm_forecast" { dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, name, args, now_s) }
+        'l' => if name.starts_with("freewill.crm_lead") { dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s) }
+        'm' => dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s)
+        't' => if name.starts_with("freewill.crm_ticket") { dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s) }
+        _ => dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s)
     }
-    if name == "freewill.crm_record_revenue" {
-        return .Some(try {
-            (true, std.json.encode(record_revenue_event(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "provider", "stripe"), d_str(args, "external_event_id", ""), d_i64(args, "amount_cents", 0i64), d_str(args, "currency", "USD"), d_str(args, "status", "paid"), now_s)?))
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
-    }
-    if name == "freewill.crm_gdpr_export" {
-        return .Some(mcp_gdpr_export(mut crm_db, proj, args, now_s))
-    }
-    if name == "freewill.crm_gdpr_forget" {
-        return .Some(try {
-            (true, std.json.encode(forget_contact(mut crm_db, proj, d_str2(args, "contact_id", "id", ""), now_s)?))
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
-    }
-    if name == "freewill.crm_top_feedback" {
-        return .Some(try {
-            let items = top_feedback_by_ltv(mut crm_db, proj, d_i64(args, "limit", 20i64))?
-            (true, std.json.encode(CrmFeedbackTopResp { ok: true, items: items }))
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
-    }
-    if name == "freewill.crm_queue_content" {
-        return .Some(try {
-            let item = queue_content(mut ops_db, mut crm_db, proj, d_str(args, "channel", ""), d_str(args, "title", ""), d_str(args, "body", ""), d_i64(args, "scheduled_s", now_s), now_s)?
-            (true, std.json.encode(item))
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
-    }
-    .None
 }
 
 // ---------------------------------------------------------------------------

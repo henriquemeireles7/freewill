@@ -570,10 +570,13 @@ pub fn route_crm_support(
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let p = req.path
     if !p.starts_with("/api/crm/tickets") && !p.starts_with("/api/crm/macros") && !p.starts_with("/api/crm/sla") { return .None }
-    if route_ticket_reads(mut crm_db, proj.clone(), req.clone(), now_s) is .Some(r) { return .Some(r) }
-    if route_ticket_writes(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(r) { return .Some(r) }
-    if route_macros(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(r) { return .Some(r) }
-    route_sla(mut crm_db, proj, req, c, now_s)
+    if req.method == "POST" && proj.trim().is_empty() && crm_is_http_write_path(p) { return .Some(crm_http_project_required()) }
+    match p.byte(9u64) {
+        't' => if req.method == "GET" { route_ticket_reads(mut crm_db, proj, req, now_s) } else { route_ticket_writes(mut ops_db, mut crm_db, proj, req, c, now_s) }
+        'm' => route_macros(mut ops_db, mut crm_db, proj, req, c, now_s)
+        's' => route_sla(mut crm_db, proj, req, c, now_s)
+        _ => .None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -661,6 +664,19 @@ priv fn mcp_ticket_extras(
     .None
 }
 
+priv fn support_mcp_is_write(name: str, args: Option<std.json.Cursor>) -> bool {
+    match name {
+        "freewill.crm_ticket_open"
+        | "freewill.crm_ticket_update"
+        | "freewill.crm_ticket_reply"
+        | "freewill.crm_ticket_sla_scan"
+        | "freewill.crm_macro_apply"
+        | "freewill.crm_ticket_feedback" => true
+        "freewill.crm_ticket_csat" => !d_bool(args, "summary", false)
+        _ => false
+    }
+}
+
 pub fn dispatch_mcp_crm_support(
     mut ops_db: bsqlite.Database,
     mut crm_db: bsqlite.Database,
@@ -669,7 +685,9 @@ pub fn dispatch_mcp_crm_support(
     now_s: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !name.starts_with("freewill.crm_ticket") && !name.starts_with("freewill.crm_macro") { return .None }
-    let proj = d_str(args, "project_id", "freewill")
+    let explicit_proj = crm_mcp_explicit_project(args)
+    if support_mcp_is_write(name, args) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
+    let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
     if mcp_ticket_core(mut ops_db, mut crm_db, proj.clone(), name.clone(), args, now_s) is .Some(r) { return .Some(r) }
     mcp_ticket_extras(mut ops_db, mut crm_db, proj, name, args, now_s)
 }

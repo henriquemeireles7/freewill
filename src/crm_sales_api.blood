@@ -289,6 +289,7 @@ pub fn route_crm_sales(
     let p = req.path
     let mine = p.starts_with("/api/crm/deals") || p.starts_with("/api/crm/pipelines") || p.starts_with("/api/crm/leads") || p.starts_with("/api/crm/forecast")
     if !mine { return .None }
+    if req.method == "POST" && proj.trim().is_empty() && crm_is_http_write_path(p) { return .Some(crm_http_project_required()) }
     try {
         let body: Option<str> = if req.method == "GET" {
             sales_read_body(mut crm_db, proj, req, c, now_s)?
@@ -338,10 +339,20 @@ priv fn mcp_deal_list(mut db: bsqlite.Database, proj: str, args: Option<std.json
     std.json.encode(CrmDealsResp { items: list_deals(mut db, proj, f)? })
 }
 
+priv fn sales_mcp_is_write(name: str) -> bool {
+    match name {
+        "freewill.crm_pipeline_list"
+        | "freewill.crm_deal_create"
+        | "freewill.crm_deal_move"
+        | "freewill.crm_deal_update"
+        | "freewill.crm_lead_convert" => true
+        _ => false
+    }
+}
+
 priv fn mcp_sales_call(
-    mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
+    mut db: bsqlite.Database, name: str, proj: str, args: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
-    let proj = d_str(args, "project_id", "freewill")
     if name == "freewill.crm_pipeline_list" { return .Some(std.json.encode(CrmPipelinesResp { items: list_pipelines(mut db, proj, now_s)? })) }
     if name == "freewill.crm_deal_create" { return .Some(std.json.encode(create_deal(mut db, deal_input_from(proj, args), now_s)?)) }
     if name == "freewill.crm_deal_move" { return .Some(std.json.encode(mcp_deal_move(mut db, proj, args, now_s)?)) }
@@ -363,8 +374,11 @@ pub fn dispatch_mcp_crm_sales(
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let mine = name.starts_with("freewill.crm_deal") || name.starts_with("freewill.crm_pipeline") || name.starts_with("freewill.crm_lead") || name.starts_with("freewill.crm_forecast")
     if !mine { return .None }
+    let explicit_proj = crm_mcp_explicit_project(args)
+    if sales_mcp_is_write(name) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
+    let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
     try {
-        match mcp_sales_call(mut crm_db, name, args, now_s)? {
+        match mcp_sales_call(mut crm_db, name, proj, args, now_s)? {
             .Some(body) => .Some((true, body))
             .None => .None
         }
