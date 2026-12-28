@@ -1,0 +1,262 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Bloodkit v0.2.0 & Clot v0.11.0 Bridge:
+// - Hybrid decision & context recall (bloodkit.search) + evals + stale guard
+// - Conflict-free 3-way policy/draft JSON merge (clot.lib.structured)
+// - Durable SQLite WAL orchestration job queue (bloodkit.queue)
+// ---------------------------------------------------------------------------
+
+pub const KIT_DEFAULT_NS: str = "decisions"
+pub const KIT_DEFAULT_QUEUE: str = "orchestration"
+
+priv fn kit_protected_prefixes() -> Vec<str> {
+    ["system/", "policy/"]
+}
+
+priv fn norm_kit_ns(project_id: str) -> str {
+    let t = project_id.trim()
+    if t.is_empty() { KIT_DEFAULT_NS } else { t }
+}
+
+priv fn norm_kit_queue(queue: str) -> str {
+    let t = queue.trim()
+    if t.is_empty() { KIT_DEFAULT_QUEUE } else { t }
+}
+
+/// Initializes both `bloodkit.search` and `bloodkit.queue` tables on a Freewill SQLite DB.
+pub fn init_kit_bridge(mut db: bsqlite.Database) -> Result<bool, str> needs { std.sys.Fs } {
+    let _ = bloodkit.search.init_search_store(mut db)?
+    bloodkit.queue.init_queue(mut db)
+}
+
+/// Returns true if `doc_id` is protected (`system/`, `policy/`).
+pub fn is_protected_context_id(doc_id: str) -> bool {
+    let prefixes = kit_protected_prefixes()
+    bloodkit.search.is_protected_doc_id(doc_id, prefixes.view_of())
+}
+
+/// Indexes or updates a decision/context document with protected-prefix enforcement.
+pub fn index_decision_context(
+    mut db: bsqlite.Database,
+    project_id: str,
+    doc_id: str,
+    title: str,
+    content: str,
+    metadata_json: str,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let prefixes = kit_protected_prefixes()
+    bloodkit.search.upsert_doc(
+        mut db,
+        norm_kit_ns(project_id),
+        doc_id,
+        title,
+        content,
+        metadata_json,
+        now_ms,
+        prefixes.view_of(),
+    )
+}
+
+/// Attaches a validated packed little-endian `f32` vector to an indexed decision/context doc.
+pub fn index_decision_vector(
+    mut db: bsqlite.Database,
+    doc_id: str,
+    vec_f32_le: [u8],
+    expected_dims: u64,
+    content_hash: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    bloodkit.search.upsert_vector(mut db, doc_id, vec_f32_le, expected_dims, content_hash, now_ms)
+}
+
+/// Lists stale or missing embeddings in `project_id` so re-indexing stays deterministic.
+pub fn stale_decision_embeddings(
+    mut db: bsqlite.Database,
+    project_id: str,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    bloodkit.search.list_stale_embeddings(mut db, norm_kit_ns(project_id))
+}
+
+/// Runs hybrid FTS5/BM25 + exact SIMD `f32x4` cosine decision/context recall.
+pub fn recall_decision_context(
+    mut db: bsqlite.Database,
+    project_id: str,
+    query: str,
+    query_vec_le: [u8],
+    limit: u64,
+) -> Result<Vec<bloodkit.search.HybridHit>, str> needs { std.sys.Fs } {
+    bloodkit.search.search_hybrid(mut db, norm_kit_ns(project_id), query, query_vec_le, limit)
+}
+
+/// Runs `bloodkit.search.run_eval_suite` quality gate (Recall@K, MRR@K, NDCG@K).
+pub fn eval_decision_recall(
+    mut db: bsqlite.Database,
+    project_id: str,
+    cases: [bloodkit.search.SearchEvalCase],
+) -> Result<clot.lib.search.EvalMetrics, str> needs { std.sys.Fs } {
+    bloodkit.search.run_eval_suite(mut db, norm_kit_ns(project_id), cases)
+}
+
+/// Performs deterministic 3-way shallow JSON merge for concurrent policy or decision draft edits.
+pub fn merge_policy_json_3way(
+    base_json: str,
+    ours_json: str,
+    theirs_json: str,
+) -> clot.lib.structured.JsonMergeResult {
+    clot.lib.structured.json_merge_3way(base_json, ours_json, theirs_json)
+}
+
+// ---------------------------------------------------------------------------
+// Durable SQLite WAL Orchestration Job Queue (bloodkit.queue)
+// ---------------------------------------------------------------------------
+
+/// Enqueues a durable orchestration job with idempotency-key deduplication.
+pub fn enqueue_orchestration_job(
+    mut db: bsqlite.Database,
+    spec: bloodkit.queue.JobSpec,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let q = norm_kit_queue(spec.queue)
+    let normalized = bloodkit.queue.JobSpec {
+        id: spec.id.clone(),
+        queue: q,
+        kind: spec.kind.clone(),
+        payload_json: spec.payload_json.clone(),
+        idempotency_key: spec.idempotency_key.clone(),
+        priority: spec.priority,
+        max_attempts: spec.max_attempts,
+        run_after_ms: spec.run_after_ms,
+    }
+    bloodkit.queue.enqueue(mut db, normalized, now_ms)
+}
+
+/// Atomically leases the next highest-priority runnable orchestration job.
+pub fn lease_orchestration_job(
+    mut db: bsqlite.Database,
+    queue: str,
+    worker_id: str,
+    lease_ms: i64,
+    now_ms: i64,
+) -> Result<Option<bloodkit.queue.JobRecord>, str> needs { std.sys.Fs } {
+    bloodkit.queue.lease_next(mut db, norm_kit_queue(queue), worker_id, lease_ms, now_ms)
+}
+
+/// Extends an active lease fenced by `worker_id`.
+pub fn heartbeat_orchestration_job(
+    mut db: bsqlite.Database,
+    job_id: str,
+    worker_id: str,
+    extend_ms: i64,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    bloodkit.queue.heartbeat(mut db, job_id, worker_id, extend_ms, now_ms)
+}
+
+/// Marks a leased job done, fenced by `worker_id` so stale workers cannot overwrite results.
+pub fn ack_orchestration_job(
+    mut db: bsqlite.Database,
+    job_id: str,
+    worker_id: str,
+    result_json: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    bloodkit.queue.ack_done(mut db, job_id, worker_id, result_json, now_ms)
+}
+
+/// Fails a leased job with exponential backoff or dead-letters it at `max_attempts`.
+pub fn fail_orchestration_job(
+    mut db: bsqlite.Database,
+    job_id: str,
+    worker_id: str,
+    error_msg: str,
+    base_backoff_ms: i64,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    bloodkit.queue.fail_job(mut db, job_id, worker_id, error_msg, base_backoff_ms, now_ms)
+}
+
+/// Reclaims expired leases back to `queued` (or `dead` if attempts exhausted).
+pub fn reclaim_expired_orchestration_jobs(
+    mut db: bsqlite.Database,
+    queue: str,
+    now_ms: i64,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    bloodkit.queue.reclaim_expired(mut db, norm_kit_queue(queue), now_ms)
+}
+
+/// Lists dead-lettered orchestration jobs newest-first.
+pub fn list_dead_orchestration_jobs(
+    mut db: bsqlite.Database,
+    queue: str,
+    limit: i64,
+) -> Result<Vec<bloodkit.queue.JobRecord>, str> needs { std.sys.Fs } {
+    bloodkit.queue.list_dead_letters(mut db, norm_kit_queue(queue), limit)
+}
+
+/// Resets a dead-lettered job back to `queued` with `attempts = 0`.
+pub fn retry_dead_orchestration_job(
+    mut db: bsqlite.Database,
+    job_id: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    bloodkit.queue.retry_dead_letter(mut db, job_id, now_ms)
+}
+
+/// Returns per-status counts (`queued`, `leased`, `done`, `dead`, `total`) for `queue`.
+pub fn orchestration_queue_stats(
+    mut db: bsqlite.Database,
+    queue: str,
+) -> Result<bloodkit.queue.QueueStats, str> needs { std.sys.Fs } {
+    bloodkit.queue.queue_stats(mut db, norm_kit_queue(queue))
+}
+
+priv fn self_check_kit_search(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    if !is_protected_context_id("system/check") { return false }
+    let .Ok(hash) = index_decision_context(mut db, "doctor", "doc/1", "Check", "Hybrid search check", "{}", 1i64) else {
+        return false
+    }
+    let vals: Vec<f64> = [1.0, 0.0, 0.0, 0.0]
+    let vec = clot.lib.search.pack_f32_le(vals.view_of())
+    if !(index_decision_vector(mut db, "doc/1", vec.view_of(), 4u64, hash, 2i64) is .Ok(true)) { return false }
+    let .Ok(stale) = stale_decision_embeddings(mut db, "doctor") else { return false }
+    if !stale.is_empty() { return false }
+    let .Ok(hits) = recall_decision_context(mut db, "doctor", "Hybrid", vec.view_of(), 1u64) else { return false }
+    if hits.is_empty() { return false }
+    let rel: Vec<str> = ["doc/1"]
+    let cases: Vec<bloodkit.search.SearchEvalCase> = [
+        bloodkit.search.SearchEvalCase { id: "d", query: "Hybrid", query_vec_le: vec, relevant_ids: rel, k: 1u64 },
+    ]
+    eval_decision_recall(mut db, "doctor", cases.view_of()) is .Ok(_)
+}
+
+priv fn self_check_kit_queue(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let spec = bloodkit.queue.JobSpec {
+        id: "chk_q1",
+        queue: "doctor",
+        kind: "ping",
+        payload_json: "{}",
+        idempotency_key: "chk_q1",
+        priority: 1i64,
+        max_attempts: 1i64,
+        run_after_ms: 0i64,
+    }
+    if !(enqueue_orchestration_job(mut db, spec, 1i64) is .Ok(_)) { return false }
+    let .Ok(.Some(rec)) = lease_orchestration_job(mut db, "doctor", "w0", 100i64, 2i64) else { return false }
+    let _hb = heartbeat_orchestration_job(mut db, rec.id, "w0", 100i64, 3i64)
+    let _fl = fail_orchestration_job(mut db, rec.id, "w0", "err", 10i64, 4i64)
+    let _rc = reclaim_expired_orchestration_jobs(mut db, "doctor", 500i64)
+    let _dl = list_dead_orchestration_jobs(mut db, "doctor", 5i64)
+    let _rt = retry_dead_orchestration_job(mut db, rec.id, 600i64)
+    let .Ok(.Some(r2)) = lease_orchestration_job(mut db, "doctor", "w1", 100i64, 601i64) else { return false }
+    if !(ack_orchestration_job(mut db, r2.id, "w1", "{}", 602i64) is .Ok(true)) { return false }
+    orchestration_queue_stats(mut db, "doctor") is .Ok(_)
+}
+
+/// Live doctor self-check exercising bloodkit.search, bloodkit.queue, and clot.lib.structured.
+pub fn self_check_kit_bridge(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    if !(init_kit_bridge(mut db) is .Ok(true)) { return false }
+    let m = merge_policy_json_3way(r#"{"a":1}"#, r#"{"a":1,"b":2}"#, r#"{"a":1,"c":3}"#)
+    m.ok && self_check_kit_search(mut db) && self_check_kit_queue(mut db)
+}

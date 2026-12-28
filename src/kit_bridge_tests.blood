@@ -1,0 +1,156 @@
+namespace freewill
+
+priv fn kb_vec4(a: f64, b: f64, c: f64, d: f64) -> Vec<u8> {
+    let vals: Vec<f64> = [a, b, c, d]
+    clot.lib.search.pack_f32_le(vals.view_of())
+}
+
+test "kit_bridge: hybrid decision recall, stale-embedding guard, protected prefix, and eval gate" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        assert init_kit_bridge(mut db) is .Ok(true)
+
+        assert is_protected_context_id("system/four-stops")
+        assert is_protected_context_id("policy/billing")
+        assert !is_protected_context_id("dec/pricing-v2")
+        assert index_decision_context(mut db, "eddy", "system/four-stops", "Blocked", "Nope", "{}", 10i64) is .Err(_)
+
+        let .Ok(h1) = index_decision_context(mut db, "eddy", "dec/pricing-v2", "Annual Pricing Split", "Offer annual plan with 2 months free and transparent cancel link", "{}", 100i64) else {
+            assert false; return
+        }
+        let .Ok(h2) = index_decision_context(mut db, "eddy", "dec/onboarding-v1", "Onboarding Checklist", "Keep signup to 2 screens with instant preview before paywall", "{}", 101i64) else {
+            assert false; return
+        }
+
+        let .Ok(stale0) = stale_decision_embeddings(mut db, "eddy") else { assert false; return }
+        assert stale0.len() == 2u64
+
+        let v1 = kb_vec4(1.0, 0.0, 0.0, 0.0)
+        let v2 = kb_vec4(0.0, 1.0, 0.0, 0.0)
+        assert index_decision_vector(mut db, "dec/pricing-v2", v1.view_of(), 4u64, h1, 110i64) is .Ok(true)
+        assert index_decision_vector(mut db, "dec/onboarding-v1", v2.view_of(), 4u64, h2, 111i64) is .Ok(true)
+        let .Ok(stale1) = stale_decision_embeddings(mut db, "eddy") else { assert false; return }
+        assert stale1.is_empty()
+
+        let .Ok(hits) = recall_decision_context(mut db, "eddy", "annual plan cancel", v1.view_of(), 5u64) else {
+            assert false; return
+        }
+        assert hits.len() == 2u64
+        assert hits[0u64].id == "dec/pricing-v2"
+
+        let rel1: Vec<str> = ["dec/pricing-v2"]
+        let rel2: Vec<str> = ["dec/onboarding-v1"]
+        let cases: Vec<bloodkit.search.SearchEvalCase> = [
+            bloodkit.search.SearchEvalCase { id: "e1", query: "annual plan", query_vec_le: v1, relevant_ids: rel1, k: 2u64 },
+            bloodkit.search.SearchEvalCase { id: "e2", query: "instant preview", query_vec_le: v2, relevant_ids: rel2, k: 2u64 },
+        ]
+        let .Ok(ev) = eval_decision_recall(mut db, "eddy", cases.view_of()) else { assert false; return }
+        assert ev.recall >= 0.99 && ev.mrr >= 0.99 && ev.ndcg >= 0.99
+
+        // Drift detection catches edited decision doc until re-embedded.
+        let .Ok(h1_edit) = index_decision_context(mut db, "eddy", "dec/pricing-v2", "Annual Pricing Split v3", "Add quarterly tier option", "{}", 200i64) else {
+            assert false; return
+        }
+        assert h1_edit != h1
+        let .Ok(stale2) = stale_decision_embeddings(mut db, "eddy") else { assert false; return }
+        assert stale2.len() == 1u64 && stale2[0u64] == "dec/pricing-v2"
+    }
+}
+
+test "kit_bridge: 3-way policy/draft JSON merge handles concurrent edits and conflicts" {
+    let base = r#"{"owner":"cpo","budget_usd":500,"status":"draft"}"#
+    let ours = r#"{"owner":"cpo","budget_usd":500,"status":"approved","reviewer":"ceo"}"#
+    let theirs = r#"{"owner":"cgo","budget_usd":500,"status":"draft"}"#
+
+    let merged = merge_policy_json_3way(base, ours, theirs)
+    assert merged.ok
+    assert merged.conflicts.is_empty()
+    assert merged.merged.contains(r#""owner":"cgo""#)
+    assert merged.merged.contains(r#""status":"approved""#)
+    assert merged.merged.contains(r#""reviewer":"ceo""#)
+
+    let conflict = merge_policy_json_3way(base, ours, r#"{"owner":"cpo","budget_usd":500,"status":"rejected"}"#)
+    assert !conflict.ok
+    assert conflict.conflicts.len() == 1u64
+    assert conflict.conflicts[0u64] == "status"
+}
+
+test "kit_bridge: durable SQLite WAL queue idempotency, lease fencing, and dead-letter recovery" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        assert init_kit_bridge(mut db) is .Ok(true)
+
+        let spec1 = bloodkit.queue.JobSpec {
+            id: "job_low",
+            queue: "workflows",
+            kind: "digest",
+            payload_json: r#"{"scope":"daily"}"#,
+            idempotency_key: "idem-digest-1",
+            priority: 1i64,
+            max_attempts: 2i64,
+            run_after_ms: 0i64,
+        }
+        let spec_dup = bloodkit.queue.JobSpec {
+            id: "job_low_dup",
+            queue: "workflows",
+            kind: "digest",
+            payload_json: r#"{"scope":"daily"}"#,
+            idempotency_key: "idem-digest-1",
+            priority: 1i64,
+            max_attempts: 2i64,
+            run_after_ms: 0i64,
+        }
+        let spec_hi = bloodkit.queue.JobSpec {
+            id: "job_hi",
+            queue: "workflows",
+            kind: "alert",
+            payload_json: r#"{"sev":"p0"}"#,
+            idempotency_key: "idem-alert-1",
+            priority: 10i64,
+            max_attempts: 2i64,
+            run_after_ms: 0i64,
+        }
+        assert enqueue_orchestration_job(mut db, spec1, 1000i64) is .Ok("job_low")
+        // Same idempotency_key deduplicates to original job ID.
+        assert enqueue_orchestration_job(mut db, spec_dup, 1001i64) is .Ok("job_low")
+        assert enqueue_orchestration_job(mut db, spec_hi, 1002i64) is .Ok("job_hi")
+
+        // Priority ordering leases job_hi first.
+        let .Ok(.Some(leased_hi)) = lease_orchestration_job(mut db, "workflows", "worker-a", 500i64, 1010i64) else {
+            assert false; return
+        }
+        assert leased_hi.id == "job_hi" && leased_hi.attempts == 1i64
+
+        // Lease fencing: worker-b cannot heartbeat or ack worker-a's lease.
+        assert heartbeat_orchestration_job(mut db, "job_hi", "worker-b", 500i64, 1100i64) is .Ok(false)
+        assert ack_orchestration_job(mut db, "job_hi", "worker-b", "{}", 1100i64) is .Ok(false)
+        assert heartbeat_orchestration_job(mut db, "job_hi", "worker-a", 500i64, 1100i64) is .Ok(true)
+        assert ack_orchestration_job(mut db, "job_hi", "worker-a", r#"{"ok":true}"#, 1200i64) is .Ok(true)
+
+        // Lease job_low, fail twice to dead-letter, verify DLQ listing and retry recovery.
+        let .Ok(.Some(l1)) = lease_orchestration_job(mut db, "workflows", "worker-a", 500i64, 1300i64) else { assert false; return }
+        assert l1.id == "job_low" && l1.attempts == 1i64
+        assert fail_orchestration_job(mut db, "job_low", "worker-a", "transient timeout", 100i64, 1350i64) is .Ok("queued")
+
+        // Before backoff elapses (1450ms), nothing is runnable; at 1500ms worker-b leases attempt 2.
+        assert lease_orchestration_job(mut db, "workflows", "worker-b", 500i64, 1400i64) is .Ok(.None)
+        let .Ok(.Some(l2)) = lease_orchestration_job(mut db, "workflows", "worker-b", 500i64, 1500i64) else { assert false; return }
+        assert l2.id == "job_low" && l2.attempts == 2i64
+
+        // Expired lease at attempt 2 == max_attempts transitions to dead on reclaim.
+        assert reclaim_expired_orchestration_jobs(mut db, "workflows", 2500i64) is .Ok(1u64)
+        let .Ok(dead) = list_dead_orchestration_jobs(mut db, "workflows", 10i64) else { assert false; return }
+        assert dead.len() == 1u64 && dead[0u64].id == "job_low"
+
+        // Retry dead-lettered job resets it to queued and lets worker-c complete it.
+        assert retry_dead_orchestration_job(mut db, "job_low", 2600i64) is .Ok(true)
+        let .Ok(.Some(l3)) = lease_orchestration_job(mut db, "workflows", "worker-c", 500i64, 2650i64) else { assert false; return }
+        assert l3.id == "job_low" && l3.attempts == 1i64
+        assert ack_orchestration_job(mut db, "job_low", "worker-c", r#"{"recovered":true}"#, 2700i64) is .Ok(true)
+
+        let .Ok(st) = orchestration_queue_stats(mut db, "workflows") else { assert false; return }
+        assert st.done == 2u64 && st.dead == 0u64 && st.queued == 0u64 && st.leased == 0u64 && st.total == 2u64
+    }
+}

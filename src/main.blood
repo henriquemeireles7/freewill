@@ -15,7 +15,8 @@ priv fn self_check_sqlite() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.R
                 let v = if rs.rows.is_empty() { 0.0 } else { row_f64(rs.rows[0u64], 0u64) }
                 let _p = build_pulse(mut db, now_ms())?
                 let _b = sql_bool(true)
-                f64_abs(v - 1.5) < 1.0e-6
+                let kit_ok = self_check_kit_bridge(mut db)
+                kit_ok && f64_abs(v - 1.5) < 1.0e-6
             } catch {
                 _ => false
             }

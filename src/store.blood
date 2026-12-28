@@ -444,7 +444,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     let _ = db.exec("PRAGMA user_version = 3")?
 }
 
-pub fn open_db_base(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+pub fn open_db_base(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     if db_path == ":memory:" {
         return bloodkit.sqlite.open_memory_db()?
     }
@@ -470,7 +470,7 @@ pub fn open_db_retry_base(db_path: str) -> bsqlite.Database needs { std.sys.Fs, 
     db
 }
 
-pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let db = open_db_base(db_path)?
     let res = try init_schema(mut db)
     if res is .Err(e) {

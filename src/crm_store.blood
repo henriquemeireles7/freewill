@@ -388,7 +388,7 @@ pub fn init_crm_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
     let _ = db.exec(ddl)?
 }
 
-pub fn open_crm_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+pub fn open_crm_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let db = open_db_base(db_path)?
     let res = try init_crm_schema(mut db)
     if res is .Err(e) {
