@@ -17,7 +17,7 @@
   "wt_pool_size": 4,
   "wt_max_age_min": 60,
   "wt_deps_cache": true,
-  "gate_max_load": 12.0,
+  "gate_max_load": 0.0,
   "ci_autostart": true,
   "skip_dirs": [".git", ".blood", ".cache", "build", "dist", "target"],
   "rules": [],
@@ -37,7 +37,6 @@
     {
       "id": "blood-test",
       "cmd": "blood test",
-      "after": ["blood-check"],
       "inputs": ["src/", "package.blood", "package.lock"],
       "timeout_s": 600,
       "min_tests": 60
@@ -56,7 +55,6 @@
     {
       "id": "build",
       "cmd": "mkdir -p build && blood build -o build/freewill && ./build/freewill doctor --json >/dev/null",
-      "after": ["blood-test"],
       "inputs": ["src/", "package.blood", "package.lock"],
       "timeout_s": 600
     }
@@ -68,6 +66,13 @@
       "min_tests": 60
     }
   ],
+  "merge_queue": {
+    "parallel": 2,
+    "batch_min": 1,
+    "batch_max": 3,
+    "retry_flaky": true,
+    "pending_failure_depth": 1
+  },
   "land_remote": "origin",
   "land_branch": "main",
   "commit_rules": {
