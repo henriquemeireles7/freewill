@@ -1,0 +1,134 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// GDPR / LGPD Export Coverage Tests (Pillar Records, Project Isolation, Bench)
+// ---------------------------------------------------------------------------
+
+// One contact with n account links (first is primary), n deals (created then
+// moved, so two history rows each), n solved + rated tickets, one contact owner
+// and one contact custom field.
+priv fn gdpr_seed(
+    mut ops: bsqlite.Database, mut crm: bsqlite.Database, proj: str, email: str, n: i64, t0: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let cid = upsert_contact(mut crm, CrmContactInput { project_id: proj.clone(), full_name: "Export Person", email: email.clone() }, t0)?.id
+    for i in 0i64..n {
+        let acc = upsert_account(mut crm, CrmAccountInput { project_id: proj.clone(), name: "Acme ${i}", domain: "acme${i}.example.com" }, t0)?
+        let _ = link_contact_account(mut crm, proj.clone(), cid.clone(), acc.id, "buyer", i == 0i64, t0 + i)?
+        let d = create_deal(mut crm, CrmDealInput { project_id: proj.clone(), contact_id: cid.clone(), title: "Deal ${i}", amount_cents: 1000i64 + i }, t0 + i)?
+        let _ = move_deal_stage(mut crm, proj.clone(), d.id, "demo", "", t0 + i + 1i64)?
+        let t = open_ticket(mut crm, CrmTicketInput {
+            project_id: proj.clone(), contact_id: cid.clone(), channel: "email", body_text: "Help with setup ${i}",
+            external_thread_id: "thr_${i}", subject: "Setup question ${i}",
+        }, t0 + i)?
+        let _ = update_ticket(mut ops, mut crm, proj.clone(), t.id.clone(), CrmTicketChange { status: "solved" }, t0 + i + 2i64)?
+        let _ = rate_ticket(mut crm, proj.clone(), t.id, 4i64 + i % 2i64, "Nice ${i}", t0 + i + 3i64)?
+    }
+    let _ = define_custom_field(mut crm, proj.clone(), "contact", "plan_tier", "Plan tier", "text", "", false, t0)?
+    let _ = set_custom_field_value(mut crm, proj.clone(), "contact", cid.clone(), "plan_tier", "gold", t0)?
+    let _ = assign_record_owner(mut crm, proj.clone(), "contact", cid.clone(), "rep.ana", t0)?
+    cid
+}
+
+// Rows in another project that reuse this contact id and deal id: only a
+// missing project_id filter could pull them into the export.
+priv fn gdpr_plant_foreign_rows(
+    mut crm: bsqlite.Database, foreign: str, cid: str, deal_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(foreign.clone()), sql_text(cid)]
+    let _ = crm.exec_params("INSERT INTO fw_contact_accounts (project_id, contact_id, account_id, role, is_primary, created_s) VALUES (?1, ?2, 'acc_leak', 'leak', 0, 1)", p.view_of())?
+    let _ = crm.exec_params("INSERT INTO fw_record_owners (project_id, record_kind, record_id, owner_id, assigned_s) VALUES (?1, 'contact', ?2, 'rep.leak', 1)", p.view_of())?
+    let _ = crm.exec_params("INSERT INTO fw_custom_field_values (project_id, record_kind, record_id, key, value_text) VALUES (?1, 'contact', ?2, 'leak_key', 'leak')", p.view_of())?
+    let _ = crm.exec_params("INSERT INTO fw_deals (id, project_id, pipeline_id, stage_key, contact_id, title) VALUES ('deal_leak', ?1, 'pipe_leak', 'new', ?2, 'Leak deal')", p.view_of())?
+    let _ = crm.exec_params("INSERT INTO fw_tickets (id, project_id, contact_id, subject) VALUES ('tkt_leak', ?1, ?2, 'Leak ticket')", p.view_of())?
+    let hp: Vec<bsqlite.OwnedVal> = [sql_text(foreign), sql_text(deal_id)]
+    let _ = crm.exec_params("INSERT INTO fw_deal_stage_history (project_id, deal_id, from_stage, to_stage, at_s) VALUES (?1, ?2, 'demo', 'leak', 1)", hp.view_of())?
+}
+
+priv fn gdpr_has_sections(json: str) -> bool {
+    json.contains("\"account_links\":[{") && json.contains("\"record_owners\":[{") && json.contains("\"custom_fields\":[{")
+        && json.contains("\"deals\":[{") && json.contains("\"history\":[{") && json.contains("\"tickets\":[{")
+}
+
+test "crm gdpr export lists account links, owners, custom fields, deals and tickets of this project only" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_767_000_000i64
+
+        let cid = gdpr_seed(mut ops, mut crm, "eddy", "export.me@example.com", 1i64, t0)?
+        let _ = gdpr_seed(mut ops, mut crm, "stucky", "other.tenant@example.com", 1i64, t0)?
+        let deal_id = list_deals(mut crm, "eddy", CrmDealFilter { contact_id: cid.clone() })?[0u64].id.clone()
+        gdpr_plant_foreign_rows(mut crm, "stucky", cid.clone(), deal_id.clone())?
+
+        let exp = export_contact(mut crm, "eddy", cid.clone(), t0 + 100i64)?
+        assert exp.account_links.len() == 1u64
+        let link = exp.account_links[0u64]
+        assert link.account_id.starts_with("acc_") && link.account_name == "Acme 0" && link.is_primary && link.role == "buyer"
+        assert exp.record_owners.len() == 1u64
+        assert exp.record_owners[0u64].record_kind == "contact" && exp.record_owners[0u64].record_id == cid && exp.record_owners[0u64].owner_id == "rep.ana"
+        assert exp.custom_fields.len() == 1u64
+        assert exp.custom_fields[0u64].key == "plan_tier" && exp.custom_fields[0u64].value_text == "gold"
+        assert exp.deals.len() == 1u64 && exp.deals[0u64].deal.id == deal_id && exp.deals[0u64].deal.project_id == "eddy"
+        let hist = exp.deals[0u64].history
+        assert hist.len() == 2u64 && hist[0u64].to_stage == "new" && hist[1u64].from_stage == "new" && hist[1u64].to_stage == "demo"
+        assert exp.tickets.len() == 1u64
+        let t = exp.tickets[0u64]
+        assert t.project_id == "eddy" && t.status == "solved" && t.priority == "normal" && t.csat_score == 4i64 && t.csat_comment == "Nice 0"
+
+        // Existing sections are untouched and the JSON only gains keys
+        assert exp.ok && exp.contact.id == cid && exp.receipt.action == "export" && exp.receipt.sha256_proof.len() == 64u64
+        let js = std.json.encode(exp)
+        assert gdpr_has_sections(js) && js.contains("\"revenue_events\":[") && js.contains("\"receipt\":{")
+        assert !js.contains("leak") && !js.contains("\"project_id\":\"stucky\"")
+
+        // HTTP route and MCP tool return the same widened bundle
+        let cache = ServerCache {}
+        let req = HttpRequest { method: "GET", path: "/api/crm/gdpr/export", query: "project_id=eddy&contact_id=${cid}", body: "" }
+        let res = route_http_cached_with_crm(mut ops, mut crm, mut cache, req, now_ms())
+        assert res.status == 200u16 && gdpr_has_sections(res.body) && !res.body.contains("leak")
+        let server = build_freewill_mcp_server()
+        let .Some(raw) = handle_mcp_line_with_crm(mut ops, mut crm, server, mcp_call_req(7i64, "freewill.crm_gdpr_export", "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\"}")) else { assert false; return }
+        let (ok, txt) = mcp_extract_result(raw)
+        assert ok && gdpr_has_sections(txt) && !txt.contains("leak")
+
+        // A contact with no pillar records still exports, with empty sections
+        let bare = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Bare Person", email: "bare@example.com" }, t0)?
+        let bare_exp = export_contact(mut crm, "eddy", bare.id.clone(), t0 + 200i64)?
+        assert bare_exp.account_links.is_empty() && bare_exp.record_owners.is_empty() && bare_exp.custom_fields.is_empty()
+        assert bare_exp.deals.is_empty() && bare_exp.tickets.is_empty()
+
+        // Cross-project export of this contact is a 404, not a leak
+        let cross: Option<CrmGdprExport> = try export_contact(mut crm, "stucky", cid.clone(), t0 + 300i64)
+        assert cross is .None
+    }
+}
+
+@tag("bench")
+test "crm gdpr export bench: contact with 200 links, deals and tickets" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_767_100_000i64
+        let cid = gdpr_seed(mut ops, mut crm, "bench", "bench.export@example.com", 200i64, t0)?
+        let _ = gdpr_seed(mut ops, mut crm, "bench", "bench.bystander@example.com", 200i64, t0)?
+        let first = export_contact(mut crm, "bench", cid.clone(), t0)?
+        assert first.account_links.len() == 200u64 && first.deals.len() == 200u64 && first.tickets.len() == 200u64
+        for de in first.deals {
+            assert de.history.len() == 2u64
+            for h in de.history { assert h.deal_id == de.deal.id }
+            assert de.history[1u64].to_stage == "demo"
+        }
+        let ex_t = std.sys.Clock.wall().ns
+        for _ in 0i64..20i64 { let _ = export_contact(mut crm, "bench", cid.clone(), t0)? }
+        let ex_us = (std.sys.Clock.wall().ns - ex_t) / 20000i64
+        let js_t = std.sys.Clock.wall().ns
+        let bytes: u64 = 0u64
+        for _ in 0i64..20i64 { bytes = std.json.encode(export_contact(mut crm, "bench", cid.clone(), t0)?).len() }
+        let js_us = (std.sys.Clock.wall().ns - js_t) / 20000i64
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("BENCH crm_gdpr_export export_us=${ex_us} export_json_us=${js_us} bytes=${bytes}\n"))
+    }
+}

@@ -119,7 +119,7 @@ Contacts, identities, consent and suppression, companies/accounts, owners, custo
 | `freewill.crm_owner_list` | — | `project_id`, `owner_id` | `record_kind`, `limit` | List records owned by an operator/agent handle, optionally filtered by record_kind |
 | `freewill.crm_field_define` | — | `project_id`, `record_kind`, `key`, `field_type` | `label`, `options_csv`, `required` | Define a typed custom field (text\|number\|bool\|date\|enum) for a record kind; max 100 per kind |
 | `freewill.crm_field_set` | — | `project_id`, `record_kind`, `record_id`, `key` | `value` | Set (or clear with empty value) a strictly validated custom field value on a record and return its fields |
-| `freewill.crm_gdpr_export` | — | `project_id`, `contact_id` | — | Export a complete portable GDPR/LGPD JSON bundle for a contact with SHA-256 audit receipt |
+| `freewill.crm_gdpr_export` | — | `project_id`, `contact_id` | — | Export a complete portable GDPR/LGPD JSON bundle for a contact (incl. `account_links`, `record_owners`, `custom_fields`, `deals` with stage `history`, `tickets`) with SHA-256 audit receipt |
 | `freewill.crm_gdpr_forget` | — | `project_id`, `contact_id` | — | Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt |
 
 Today the export bundle holds the contact, consents, messages, timeline, attributions, revenue events and feedback. Adding account links, owners, custom fields, deals and tickets is in progress (cl-ea1b).

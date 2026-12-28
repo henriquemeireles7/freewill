@@ -557,6 +557,14 @@ pub fn get_account_view(
 // Contact-to-Company Links (One Primary per Contact, Free-Mail Aware Auto-Link)
 // ---------------------------------------------------------------------------
 
+pub fn link_from_row(r: bsqlite.OutRow) -> CrmAccountLink {
+    CrmAccountLink {
+        project_id: row_str(r, 0u64), contact_id: row_str(r, 1u64), account_id: row_str(r, 2u64),
+        account_name: row_str(r, 3u64), role: row_str(r, 4u64), is_primary: row_i64(r, 5u64) == 1i64,
+        created_s: row_i64(r, 6u64),
+    }
+}
+
 pub fn list_contact_accounts(
     mut db: bsqlite.Database, project_id: str, contact_id: str,
 ) -> Vec<CrmAccountLink> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
@@ -567,13 +575,7 @@ pub fn list_contact_accounts(
         p.view_of(),
     )?
     let out: Vec<CrmAccountLink> = []
-    for r in rs.rows {
-        out.push(CrmAccountLink {
-            project_id: row_str(r, 0u64), contact_id: row_str(r, 1u64), account_id: row_str(r, 2u64),
-            account_name: row_str(r, 3u64), role: row_str(r, 4u64), is_primary: row_i64(r, 5u64) == 1i64,
-            created_s: row_i64(r, 6u64),
-        })
-    }
+    for r in rs.rows { out.push(link_from_row(r)) }
     out
 }
 
@@ -747,6 +749,13 @@ pub fn unassign_record_owner(
     }
 }
 
+pub fn owner_from_row(r: bsqlite.OutRow) -> CrmRecordOwner {
+    CrmRecordOwner {
+        project_id: row_str(r, 0u64), record_kind: row_str(r, 1u64), record_id: row_str(r, 2u64),
+        owner_id: row_str(r, 3u64), assigned_s: row_i64(r, 4u64),
+    }
+}
+
 pub fn list_owned_records(
     mut db: bsqlite.Database, project_id: str, owner_raw: str, kind_raw: str, limit: i64,
 ) -> Vec<CrmRecordOwner> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
@@ -761,24 +770,6 @@ pub fn list_owned_records(
         p.view_of(),
     )?
     let out: Vec<CrmRecordOwner> = []
-    for r in rs.rows {
-        out.push(CrmRecordOwner {
-            project_id: row_str(r, 0u64), record_kind: row_str(r, 1u64), record_id: row_str(r, 2u64),
-            owner_id: row_str(r, 3u64), assigned_s: row_i64(r, 4u64),
-        })
-    }
+    for r in rs.rows { out.push(owner_from_row(r)) }
     out
-}
-
-// ---------------------------------------------------------------------------
-// GDPR / LGPD Forget Hook (Runs Inside forget_contact's Transaction)
-// ---------------------------------------------------------------------------
-
-pub fn forget_contact_accounts(
-    mut db: bsqlite.Database, project_id: str, contact_id: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
-    let _ = db.exec_params("DELETE FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-    let _ = db.exec_params("DELETE FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
-    let _ = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
 }

@@ -349,6 +349,46 @@ pub fn set_custom_field_value(
 }
 
 // ---------------------------------------------------------------------------
+// GDPR / LGPD Hooks: Export Lists Exactly the Rows Forget Erases
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CrmContactRecordsExport {
+    pub account_links: Vec<CrmAccountLink> = []
+    pub record_owners: Vec<CrmRecordOwner> = []
+    pub custom_fields: Vec<CrmFieldValue> = []
+}
+
+// LEFT JOIN keeps a link even if its account row is missing, so the export
+// never hides a row that forget_contact_accounts would erase.
+pub fn export_contact_accounts(
+    mut db: bsqlite.Database, project_id: str, contact_id: str,
+) -> CrmContactRecordsExport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(contact_id.clone())]
+    let rl = db.query_params(
+        "SELECT l.project_id, l.contact_id, l.account_id, COALESCE(a.name, ''), l.role, l.is_primary, l.created_s FROM fw_contact_accounts l LEFT JOIN fw_accounts a ON a.project_id = l.project_id AND a.id = l.account_id WHERE l.project_id = ?1 AND l.contact_id = ?2 ORDER BY l.is_primary DESC, l.created_s ASC, l.account_id ASC",
+        p.view_of(),
+    )?
+    let links: Vec<CrmAccountLink> = []
+    for r in rl.rows { links.push(link_from_row(r)) }
+    let ro = db.query_params("SELECT project_id, record_kind, record_id, owner_id, assigned_s FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
+    let owners: Vec<CrmRecordOwner> = []
+    for r in ro.rows { owners.push(owner_from_row(r)) }
+    let fields = load_field_values(mut db, project_id, "contact", contact_id)?
+    CrmContactRecordsExport { account_links: links, record_owners: owners, custom_fields: fields }
+}
+
+// Runs inside forget_contact's transaction.
+pub fn forget_contact_accounts(
+    mut db: bsqlite.Database, project_id: str, contact_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
+    let _ = db.exec_params("DELETE FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let _ = db.exec_params("DELETE FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
+    let _ = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
+}
+
+// ---------------------------------------------------------------------------
 // HTTP Route Groups & MCP Dispatch
 // ---------------------------------------------------------------------------
 

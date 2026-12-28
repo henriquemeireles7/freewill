@@ -67,6 +67,11 @@ pub struct CrmGdprExport {
     pub revenue_events: Vec<CrmRevenueEvent>
     pub feedback: Vec<CrmFeedback>
     pub receipt: CrmGdprReceipt
+    pub account_links: Vec<CrmAccountLink> = []
+    pub record_owners: Vec<CrmRecordOwner> = []
+    pub custom_fields: Vec<CrmFieldValue> = []
+    pub deals: Vec<CrmDealExport> = []
+    pub tickets: Vec<CrmTicket> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -380,14 +385,29 @@ pub fn export_contact(
     now_s: i64,
 ) -> CrmGdprExport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
     let c = get_contact(mut db, project_id, contact_id)?
-    let consents = load_contact_consents(mut db, c.project_id.clone(), c.id.clone())?
-    let messages = load_contact_messages(mut db, c.project_id.clone(), c.id.clone())?
-    let timeline = list_contact_timeline(mut db, c.project_id.clone(), c.id.clone(), 200i64)?
-    let (attrs, revs, fbs) = load_contact_attrs_rev_fb(mut db, c.project_id.clone(), c.id.clone())?
-    let receipt = write_gdpr_receipt(mut db, c.project_id.clone(), c.id.clone(), "export", "${messages.len()}|${revs.len()}", now_s)?
-    CrmGdprExport {
-        ok: true, contact: c, consents: consents, messages: messages, timeline: timeline,
-        attributions: attrs, revenue_events: revs, feedback: fbs, receipt: receipt,
+    // One transaction: every section reads the same snapshot, and the receipt
+    // is written only if the whole export was read.
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<CrmGdprExport, bsqlite.Error> = try {
+        let consents = load_contact_consents(mut db, c.project_id.clone(), c.id.clone())?
+        let messages = load_contact_messages(mut db, c.project_id.clone(), c.id.clone())?
+        let timeline = load_contact_timeline(mut db, c.project_id.clone(), c.id.clone(), 200i64)?
+        let (attrs, revs, fbs) = load_contact_attrs_rev_fb(mut db, c.project_id.clone(), c.id.clone())?
+        // Pillar hooks mirror forget_contact: every row forget erases is listed here.
+        let recs = export_contact_accounts(mut db, c.project_id.clone(), c.id.clone())?
+        let deals = export_contact_deals(mut db, c.project_id.clone(), c.id.clone())?
+        let tickets = export_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?
+        let receipt = write_gdpr_receipt(mut db, c.project_id.clone(), c.id.clone(), "export", "${messages.len()}|${revs.len()}", now_s)?
+        .Ok(CrmGdprExport {
+            ok: true, contact: c.clone(), consents: consents, messages: messages, timeline: timeline,
+            attributions: attrs, revenue_events: revs, feedback: fbs, receipt: receipt,
+            account_links: recs.account_links, record_owners: recs.record_owners, custom_fields: recs.custom_fields,
+            deals: deals, tickets: tickets,
+        })
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(exp) => { let _ = db.exec("COMMIT")?; exp }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
 }
 
