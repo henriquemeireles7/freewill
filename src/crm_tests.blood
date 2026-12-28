@@ -358,3 +358,26 @@ test "crm http api and stdio mcp round-trip including money_gated metadata" {
         assert bad_rev is .None
     }
 }
+
+test "crm forget splits vote cleanup on contact indexes and legacy crm.db gains them idempotently" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_004_000i64
+        let gone = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Gone Voter", email: "gone@example.com" }, now_s)?
+        let stay = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Stay Voter", email: "stay@example.com" }, now_s)?
+        let fb_stay = create_feedback(mut crm, "eddy", stay.id.clone(), "Keep me", "", now_s)?
+        let fb_gone = create_feedback(mut crm, "eddy", gone.id.clone(), "Erase me", "", now_s + 1i64)?
+        let _ = vote_feedback(mut crm, "eddy", fb_stay.id.clone(), gone.id.clone())?
+        let _ = vote_feedback(mut crm, "eddy", fb_gone.id.clone(), stay.id.clone())?
+        let _ = forget_contact(mut crm, "eddy", gone.id.clone(), now_s + 10i64)?
+        let qp: Vec<bsqlite.OwnedVal> = [sql_text(gone.id.clone()), sql_text(fb_gone.id.clone()), sql_text(fb_stay.id.clone())]
+        let rs = crm.query_params("SELECT (SELECT COUNT(*) FROM fw_feedback_votes WHERE contact_id = ?1), (SELECT COUNT(*) FROM fw_feedback_votes WHERE feedback_id = ?2), (SELECT COUNT(*) FROM fw_feedback WHERE id = ?3)", qp.view_of())?
+        assert row_i64(rs.rows[0u64], 0u64) == 0i64 && row_i64(rs.rows[0u64], 1u64) == 0i64 && row_i64(rs.rows[0u64], 2u64) == 1i64
+        let _ = crm.exec("DROP INDEX idx_crm_deliveries_contact; DROP INDEX idx_crm_feedback_contact")?
+        init_crm_schema(mut crm)?
+        init_crm_schema(mut crm)?
+        let ix = crm.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_crm_deliveries_contact','idx_crm_feedback_contact')")?
+        assert row_i64(ix.rows[0u64], 0u64) == 2i64
+    }
+}

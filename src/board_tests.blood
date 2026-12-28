@@ -280,3 +280,17 @@ test "partial requests retain their original read deadline across polls" {
     let expired = idle_expired(peers.view_of(), 5i64 + HTTP_READ_TIMEOUT_MS)
     assert expired.len() == 1u64 && expired[0u64] == 7i32
 }
+
+test "v4 upgrade adds project-recent gen3 and metrics indexes and lands on v5 idempotently" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DROP INDEX idx_fw_gen3_proj_recent; DROP INDEX idx_fw_metrics_proj_recent; PRAGMA user_version = 4")?
+        init_schema(mut db)?
+        init_schema(mut db)?
+        let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_fw_gen3_proj_recent','idx_fw_metrics_proj_recent')")?
+        assert row_i64(rs.rows[0u64], 0u64) == 2i64
+        let uv = db.query("PRAGMA user_version")?
+        assert row_i64(uv.rows[0u64], 0u64) == 5i64
+    }
+}

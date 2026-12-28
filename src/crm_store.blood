@@ -157,6 +157,7 @@ pub fn init_crm_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
 priv fn init_crm_core_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_contacts','fw_identities','fw_consents','fw_suppressions','fw_threads','fw_messages','fw_timeline','fw_segments','fw_campaigns','fw_deliveries','fw_attributions','fw_revenue_events','fw_capi_outbox','fw_gdpr_receipts','fw_feedback','fw_feedback_votes','fw_referrals','fw_content_queue')")?
     if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 18i64 {
+        upgrade_crm_core_indexes(mut db)?
         return
     }
     let ddl = """
@@ -393,6 +394,15 @@ priv fn init_crm_core_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fail
         COMMIT;
     """
     let _ = db.exec(ddl)?
+    upgrade_crm_core_indexes(mut db)?
+}
+
+// Always-run, idempotent: existing crm.db files skip the DDL above, so new indexes live here.
+priv fn upgrade_crm_core_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        CREATE INDEX IF NOT EXISTS idx_crm_deliveries_contact ON fw_deliveries(project_id, contact_id);
+        CREATE INDEX IF NOT EXISTS idx_crm_feedback_contact ON fw_feedback(project_id, contact_id, created_s ASC);
+    """)?
 }
 
 pub fn open_crm_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {

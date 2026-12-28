@@ -32,17 +32,19 @@ priv fn upgrade_read_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fail
         CREATE INDEX IF NOT EXISTS idx_fw_retry_due ON fw_workflow_runs(status,next_retry_ms);
         CREATE INDEX IF NOT EXISTS idx_fw_cron_due ON fw_workflows(trigger_kind,paused,next_run_ms);
         CREATE INDEX IF NOT EXISTS idx_fw_status_recent ON fw_tasks(status,priority DESC,updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_gen3_proj_recent ON fw_gen3_findings(project_id,created_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_metrics_proj_recent ON fw_otel_metrics(project_id,ts_ms DESC);
     """)?
-    let _ = db.exec("PRAGMA user_version = 4")?
+    let _ = db.exec("PRAGMA user_version = 5")?
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let uv = db.query("PRAGMA user_version")?
     let ver = if !uv.rows.is_empty() { row_i64(uv.rows[0u64], 0u64) } else { 0i64 }
-    if ver >= 4i64 {
+    if ver >= 5i64 {
         return
     }
-    if ver == 3i64 {
+    if ver == 3i64 || ver == 4i64 {
         upgrade_read_indexes(mut db)?
         return
     }
