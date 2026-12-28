@@ -432,6 +432,7 @@ pub fn forget_contact(
         scrub_contact_suppressions(mut db, c.clone())?
         forget_contact_accounts(mut db, c.project_id.clone(), c.id.clone())?
         scrub_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?
+        let _ = forget_contact_deals(mut db, c.project_id.clone(), c.id.clone())?
         let _ = db.exec_params("DELETE FROM fw_contacts WHERE project_id = ?1 AND id = ?2", p.view_of())?
         .Ok(write_gdpr_receipt(mut db, c.project_id.clone(), c.id.clone(), "forget", "erased_all_pii", now_s)?)
     } catch { e => .Err(e) }

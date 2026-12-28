@@ -4,24 +4,710 @@ namespace freewill
 // Sales Pipeline: Leads, Deals, Stages, Owners, Next Steps, Win/Loss & Forecast
 // ---------------------------------------------------------------------------
 
+const DEAL_COLS: str = "id, project_id, pipeline_id, stage_key, status, title, contact_id, account_id, owner_id, amount_cents, currency, expected_close_s, next_step, next_step_due_s, lost_reason, won_s, lost_s, revenue_event_id, source, created_s, updated_s, win_probability_pct"
+const DEAL_MAX_AMOUNT_CENTS: i64 = 10000000000000i64
+const FORGOTTEN_TEXT: str = "[forgotten]"
+const SECONDS_PER_DAY: i64 = 86400i64
+
+@derive(Eq, Show)
+pub enum DealStatus {
+    Open,
+    Won,
+    Lost,
+}
+
+pub fn parse_deal_status(raw: str) -> DealStatus fails { CrmError } {
+    match ascii_lower(raw.trim()) {
+        "open" => .Open
+        "won" => .Won
+        "lost" => .Lost
+        _ => fail crm_err("invalid status (expected open|won|lost)")
+    }
+}
+
+pub fn deal_status_str(status: DealStatus) -> str {
+    match status {
+        .Open => "open"
+        .Won => "won"
+        .Lost => "lost"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmPipelineStage {
+    pub key: str = ""
+    pub name: str = ""
+    pub position: i64 = 0i64
+    pub win_probability_pct: i64 = 0i64
+    pub kind: str = "open"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmPipeline {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub is_default: bool = false
+    pub stages: Vec<CrmPipelineStage>
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmDeal {
+    pub id: str
+    pub project_id: str
+    pub pipeline_id: str
+    pub stage_key: str
+    pub status: str = "open"
+    pub title: str = ""
+    pub contact_id: str = ""
+    pub account_id: str = ""
+    pub owner_id: str = ""
+    pub amount_cents: i64 = 0i64
+    pub currency: str = "USD"
+    pub expected_close_s: i64 = 0i64
+    pub next_step: str = ""
+    pub next_step_due_s: i64 = 0i64
+    pub lost_reason: str = ""
+    pub won_s: i64 = 0i64
+    pub lost_s: i64 = 0i64
+    pub revenue_event_id: str = ""
+    pub source: str = ""
+    pub created_s: i64 = 0i64
+    pub updated_s: i64 = 0i64
+    pub win_probability_pct: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub struct CrmDealInput {
+    pub project_id: str = ""
+    pub pipeline_id: str = ""
+    pub stage_key: str = ""
+    pub contact_id: str = ""
+    pub account_id: str = ""
+    pub owner_id: str = ""
+    pub title: str = ""
+    pub amount_cents: i64 = 0i64
+    pub currency: str = "USD"
+    pub next_step: str = ""
+    pub next_step_due_s: i64 = 0i64
+    pub expected_close_s: i64 = 0i64
+    pub source: str = ""
+}
+
+@derive(Eq, Show)
+pub struct CrmDealFilter {
+    pub status: str = ""
+    pub owner_id: str = ""
+    pub pipeline_id: str = ""
+    pub contact_id: str = ""
+    pub limit: i64 = 50i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmDealStageChange {
+    pub deal_id: str
+    pub from_stage: str = ""
+    pub to_stage: str
+    pub at_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmStaleDeal {
+    pub deal: CrmDeal
+    pub reason: str
+    pub days_overdue: i64 = 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Schema (crm.db) & Default Pipeline Seeding
+// ---------------------------------------------------------------------------
+
 pub fn init_crm_sales_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("SELECT 1")?
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_pipelines','fw_pipeline_stages','fw_deals','fw_deal_stage_history')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 4i64 {
+        return
+    }
+    let ddl = """
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS fw_pipelines (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            created_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_pipelines_proj ON fw_pipelines(project_id, is_default DESC, created_s ASC);
+
+        CREATE TABLE IF NOT EXISTS fw_pipeline_stages (
+            pipeline_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            name TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            win_probability_pct INTEGER NOT NULL DEFAULT 0,
+            kind TEXT NOT NULL DEFAULT 'open',
+            PRIMARY KEY (pipeline_id, key)
+        );
+
+        CREATE TABLE IF NOT EXISTS fw_deals (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            pipeline_id TEXT NOT NULL,
+            stage_key TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            title TEXT NOT NULL DEFAULT '',
+            contact_id TEXT NOT NULL DEFAULT '',
+            account_id TEXT NOT NULL DEFAULT '',
+            owner_id TEXT NOT NULL DEFAULT '',
+            amount_cents INTEGER NOT NULL DEFAULT 0,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            expected_close_s INTEGER NOT NULL DEFAULT 0,
+            next_step TEXT NOT NULL DEFAULT '',
+            next_step_due_s INTEGER NOT NULL DEFAULT 0,
+            lost_reason TEXT NOT NULL DEFAULT '',
+            won_s INTEGER NOT NULL DEFAULT 0,
+            lost_s INTEGER NOT NULL DEFAULT 0,
+            revenue_event_id TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT '',
+            created_s INTEGER NOT NULL DEFAULT 0,
+            updated_s INTEGER NOT NULL DEFAULT 0,
+            win_probability_pct INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_deals_status_due ON fw_deals(project_id, status, next_step_due_s);
+        CREATE INDEX IF NOT EXISTS idx_crm_deals_contact ON fw_deals(project_id, contact_id, status);
+        CREATE INDEX IF NOT EXISTS idx_crm_deals_updated ON fw_deals(project_id, updated_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_deal_stage_history (
+            id INTEGER PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            deal_id TEXT NOT NULL,
+            from_stage TEXT NOT NULL DEFAULT '',
+            to_stage TEXT NOT NULL,
+            at_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_deal_hist ON fw_deal_stage_history(project_id, deal_id, at_s);
+        COMMIT;
+    """
+    let _ = db.exec(ddl)?
 }
 
-pub fn route_crm_sales(
-    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    if !req.path.starts_with("/api/crm/deals") { return .None }
+priv fn default_stage_specs() -> Vec<CrmPipelineStage> {
+    [
+        CrmPipelineStage { key: "new", name: "New", position: 0i64, win_probability_pct: 10i64, kind: "open" },
+        CrmPipelineStage { key: "qualified", name: "Qualified", position: 1i64, win_probability_pct: 25i64, kind: "open" },
+        CrmPipelineStage { key: "demo", name: "Demo", position: 2i64, win_probability_pct: 40i64, kind: "open" },
+        CrmPipelineStage { key: "proposal", name: "Proposal", position: 3i64, win_probability_pct: 60i64, kind: "open" },
+        CrmPipelineStage { key: "negotiation", name: "Negotiation", position: 4i64, win_probability_pct: 80i64, kind: "open" },
+        CrmPipelineStage { key: "won", name: "Won", position: 5i64, win_probability_pct: 100i64, kind: "won" },
+        CrmPipelineStage { key: "lost", name: "Lost", position: 6i64, win_probability_pct: 0i64, kind: "lost" },
+    ]
+}
+
+priv fn insert_pipeline_rows(mut db: bsqlite.Database, pl: CrmPipeline) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(pl.id.clone()), sql_text(pl.project_id.clone()), sql_text(pl.name.clone()),
+        sql_int(if pl.is_default { 1i64 } else { 0i64 }), sql_int(pl.created_s),
+    ]
+    let _ = db.exec_params("INSERT OR IGNORE INTO fw_pipelines (id, project_id, name, is_default, created_s) VALUES (?1,?2,?3,?4,?5)", p.view_of())?
+    for s in pl.stages {
+        let sp: Vec<bsqlite.OwnedVal> = [
+            sql_text(pl.id.clone()), sql_text(s.key.clone()), sql_text(s.name.clone()),
+            sql_int(s.position), sql_int(s.win_probability_pct), sql_text(s.kind.clone()),
+        ]
+        let _ = db.exec_params("INSERT OR IGNORE INTO fw_pipeline_stages (pipeline_id, key, name, position, win_probability_pct, kind) VALUES (?1,?2,?3,?4,?5,?6)", sp.view_of())?
+    }
+}
+
+priv fn persist_pipeline(mut db: bsqlite.Database, pl: CrmPipeline) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        insert_pipeline_rows(mut db, pl)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
+
+pub fn ensure_default_pipeline(mut db: bsqlite.Database, project_id: str, now_s: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let pid = "pipe_default_${proj}"
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(pid.clone())]
+    let rs = db.query_params("SELECT 1 FROM fw_pipelines WHERE id = ?1 LIMIT 1", p.view_of())?
+    if !rs.rows.is_empty() { return pid }
+    persist_pipeline(mut db, CrmPipeline {
+        id: pid.clone(), project_id: proj, name: "Default", is_default: true,
+        stages: default_stage_specs(), created_s: now_s,
+    })?
+    pid
+}
+
+// ---------------------------------------------------------------------------
+// Custom Pipelines (Validated Stages: Exactly One Won, At Least One Lost)
+// ---------------------------------------------------------------------------
+
+pub fn normalize_stage_key(raw: str) -> str fails { CrmError } {
+    let k = ascii_lower(raw.trim())
+    if k.is_empty() || k.len() > 48u64 { fail crm_err("invalid stage key (1..48 chars of a-z, 0-9, _ or -)") }
+    for i in 0u64..k.len() {
+        let b = k.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { fail crm_err("invalid stage key (1..48 chars of a-z, 0-9, _ or -)") }
+    }
+    k
+}
+
+pub fn validate_pipeline_stages(stages: [CrmPipelineStage]) -> Vec<CrmPipelineStage> fails { CrmError } {
+    if stages.len() < 3u64 || stages.len() > 20u64 { fail crm_err("pipeline needs 3..20 stages") }
+    let seen = Set.new<str>()
+    let open_n: i64 = 0i64
+    let won_n: i64 = 0i64
+    let lost_n: i64 = 0i64
+    let out: Vec<CrmPipelineStage> = []
+    for i in 0u64..stages.len() {
+        let key = normalize_stage_key(stages[i].key)?
+        if !seen.insert(key.clone()) { fail crm_err("duplicate stage key: ${key}") }
+        let kind = parse_deal_status(stages[i].kind)?
+        let pct = stages[i].win_probability_pct
+        if pct < 0i64 || pct > 100i64 { fail crm_err("win_probability_pct must be 0..100") }
+        match kind {
+            .Open => { open_n += 1i64 }
+            .Won => { won_n += 1i64 }
+            .Lost => { lost_n += 1i64 }
+        }
+        let name = crm_clean_text(stages[i].name, 80u64)
+        out.push(CrmPipelineStage {
+            key: key.clone(), name: if name.is_empty() { key } else { name },
+            position: i.to_i64(), win_probability_pct: pct, kind: deal_status_str(kind),
+        })
+    }
+    if won_n != 1i64 { fail crm_err("pipeline needs exactly one won stage") }
+    if lost_n < 1i64 { fail crm_err("pipeline needs at least one lost stage") }
+    if open_n < 1i64 { fail crm_err("pipeline needs at least one open stage") }
+    out
+}
+
+pub fn create_pipeline(
+    mut db: bsqlite.Database, project_id: str, name: str, stages: [CrmPipelineStage], now_s: i64,
+) -> CrmPipeline needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let clean_name = crm_clean_text(name, 120u64)
+    if clean_name.is_empty() { fail crm_err("pipeline name is required") }
+    let pl = CrmPipeline {
+        id: make_id("pipe"), project_id: proj, name: clean_name, is_default: false,
+        stages: validate_pipeline_stages(stages)?, created_s: now_s,
+    }
+    persist_pipeline(mut db, pl.clone())?
+    pl
+}
+
+pub fn pipeline_stages_for(
+    mut db: bsqlite.Database, project_id: str, pipeline_id: str,
+) -> Vec<CrmPipelineStage> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(pipeline_id.trim())]
+    let rs = db.query_params(
+        "SELECT s.key, s.name, s.position, s.win_probability_pct, s.kind FROM fw_pipeline_stages s JOIN fw_pipelines p ON p.id = s.pipeline_id WHERE p.project_id = ?1 AND p.id = ?2 ORDER BY s.position ASC",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "pipeline not found for project") }
+    let out: Vec<CrmPipelineStage> = []
+    for r in rs.rows {
+        out.push(CrmPipelineStage {
+            key: row_str(r, 0u64), name: row_str(r, 1u64), position: row_i64(r, 2u64),
+            win_probability_pct: row_i64(r, 3u64), kind: row_str(r, 4u64),
+        })
+    }
+    out
+}
+
+pub fn list_pipelines(mut db: bsqlite.Database, project_id: str, now_s: i64) -> Vec<CrmPipeline> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    let _ = ensure_default_pipeline(mut db, proj.clone(), now_s)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone())]
+    let rs = db.query_params("SELECT id, name, is_default, created_s FROM fw_pipelines WHERE project_id = ?1 ORDER BY is_default DESC, created_s ASC, id ASC LIMIT 50", p.view_of())?
+    let out: Vec<CrmPipeline> = []
+    for r in rs.rows {
+        let pid = row_str(r, 0u64)
+        out.push(CrmPipeline {
+            id: pid.clone(), project_id: proj.clone(), name: row_str(r, 1u64), is_default: row_i64(r, 2u64) == 1i64,
+            stages: pipeline_stages_for(mut db, proj.clone(), pid)?, created_s: row_i64(r, 3u64),
+        })
+    }
+    out
+}
+
+priv fn find_stage(stages: [CrmPipelineStage], key: str) -> Option<CrmPipelineStage> {
+    for s in stages {
+        if s.key == key { return .Some(s.clone()) }
+    }
     .None
 }
 
-pub fn push_tools_crm_sales(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    let _ = tools.len()
+priv fn first_stage_of_kind(stages: [CrmPipelineStage], kind: str) -> CrmPipelineStage fails { CrmError } {
+    for s in stages {
+        if s.kind == kind { return s.clone() }
+    }
+    fail crm_err_code(409u16, "pipeline has no ${kind} stage")
 }
 
-pub fn dispatch_mcp_crm_sales(
-    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
-) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if !name.starts_with("freewill.crm_deal") { return .None }
-    .None
+priv fn stage_in_pipeline(stages: [CrmPipelineStage], raw: str) -> CrmPipelineStage fails { CrmError } {
+    let .Some(st) = find_stage(stages, normalize_stage_key(raw)?) else {
+        fail crm_err("stage_key is not in the deal pipeline")
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Deals: Create, Read, List & Stage History
+// ---------------------------------------------------------------------------
+
+pub fn deal_from_row(r: bsqlite.OutRow) -> CrmDeal {
+    CrmDeal {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), pipeline_id: row_str(r, 2u64),
+        stage_key: row_str(r, 3u64), status: row_str(r, 4u64), title: row_str(r, 5u64),
+        contact_id: row_str(r, 6u64), account_id: row_str(r, 7u64), owner_id: row_str(r, 8u64),
+        amount_cents: row_i64(r, 9u64), currency: row_str(r, 10u64), expected_close_s: row_i64(r, 11u64),
+        next_step: row_str(r, 12u64), next_step_due_s: row_i64(r, 13u64), lost_reason: row_str(r, 14u64),
+        won_s: row_i64(r, 15u64), lost_s: row_i64(r, 16u64), revenue_event_id: row_str(r, 17u64),
+        source: row_str(r, 18u64), created_s: row_i64(r, 19u64), updated_s: row_i64(r, 20u64), win_probability_pct: row_i64(r, 21u64),
+    }
+}
+
+priv fn insert_deal_row(mut db: bsqlite.Database, d: CrmDeal) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(d.id.clone()), sql_text(d.project_id.clone()), sql_text(d.pipeline_id.clone()),
+        sql_text(d.stage_key.clone()), sql_text(d.status.clone()), sql_text(d.title.clone()),
+        sql_text(d.contact_id.clone()), sql_text(d.account_id.clone()), sql_text(d.owner_id.clone()),
+        sql_int(d.amount_cents), sql_text(d.currency.clone()), sql_int(d.expected_close_s),
+        sql_text(d.next_step.clone()), sql_int(d.next_step_due_s), sql_text(d.lost_reason.clone()),
+        sql_int(d.won_s), sql_int(d.lost_s), sql_text(d.revenue_event_id.clone()),
+        sql_text(d.source.clone()), sql_int(d.created_s), sql_int(d.updated_s), sql_int(d.win_probability_pct),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_deals (${DEAL_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+        p.view_of(),
+    )?
+}
+
+priv fn insert_stage_history(
+    mut db: bsqlite.Database, proj: str, deal_id: str, from_stage: str, to_stage: str, at_s: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(deal_id), sql_text(from_stage), sql_text(to_stage), sql_int(at_s)]
+    let _ = db.exec_params("INSERT INTO fw_deal_stage_history (project_id, deal_id, from_stage, to_stage, at_s) VALUES (?1,?2,?3,?4,?5)", p.view_of())?
+}
+
+priv fn write_new_deal(mut db: bsqlite.Database, d: CrmDeal) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    insert_deal_row(mut db, d.clone())?
+    insert_stage_history(mut db, d.project_id.clone(), d.id.clone(), "", d.stage_key.clone(), d.created_s)?
+    let _ = crm_append_timeline(mut db, d.project_id.clone(), d.contact_id.clone(), "deal_created", "stage=${d.stage_key} amount=${d.amount_cents} ${d.currency}", "{\"deal_id\":\"${d.id}\"}", d.created_s)?
+}
+
+pub fn create_deal(mut db: bsqlite.Database, inp: CrmDealInput, now_s: i64) -> CrmDeal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = inp.project_id.trim()
+    if !contact_exists(mut db, proj.clone(), inp.contact_id)? { fail crm_err_code(404u16, "contact not found for project") }
+    let title = crm_clean_text(inp.title, 200u64)
+    if title.is_empty() { fail crm_err("deal title is required") }
+    if inp.amount_cents < 0i64 || inp.amount_cents > DEAL_MAX_AMOUNT_CENTS { fail crm_err("amount_cents must be between 0 and ${DEAL_MAX_AMOUNT_CENTS}") }
+    if inp.expected_close_s < 0i64 || inp.next_step_due_s < 0i64 { fail crm_err("timestamps must be >= 0") }
+    let pipeline_id = if inp.pipeline_id.trim().is_empty() { ensure_default_pipeline(mut db, proj.clone(), now_s)? } else { crm_norm_id(inp.pipeline_id) }
+    let stages = pipeline_stages_for(mut db, proj.clone(), pipeline_id.clone())?
+    let stage = if inp.stage_key.trim().is_empty() { first_stage_of_kind(stages.view_of(), "open")? } else { stage_in_pipeline(stages.view_of(), inp.stage_key)? }
+    if stage.kind != "open" { fail crm_err("new deals must start in an open stage") }
+    let cur = ascii_upper(crm_clean_text(inp.currency, 8u64))
+    let deal = CrmDeal {
+        id: make_id("deal"), project_id: proj, pipeline_id: pipeline_id, stage_key: stage.key.clone(),
+        status: "open", title: title, contact_id: inp.contact_id.trim(), account_id: crm_norm_id(inp.account_id),
+        owner_id: crm_norm_id(inp.owner_id), amount_cents: inp.amount_cents, currency: if cur.is_empty() { "USD" } else { cur },
+        expected_close_s: inp.expected_close_s, next_step: crm_clean_text(inp.next_step, 500u64),
+        next_step_due_s: inp.next_step_due_s, source: crm_clean_text(inp.source, 64u64),
+        created_s: now_s, updated_s: now_s, win_probability_pct: stage.win_probability_pct,
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        write_new_deal(mut db, deal.clone())?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+    deal
+}
+
+pub fn get_deal(mut db: bsqlite.Database, project_id: str, deal_id: str) -> CrmDeal needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let did = deal_id.trim()
+    if did.is_empty() { fail crm_err("deal_id is required") }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(did)]
+    let rs = db.query_params("SELECT ${DEAL_COLS} FROM fw_deals WHERE project_id = ?1 AND id = ?2 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "deal not found for project") }
+    deal_from_row(rs.rows[0u64])
+}
+
+priv fn clamp_limit(limit: i64) -> i64 {
+    if limit <= 0i64 { 50i64 } else if limit > 500i64 { 500i64 } else { limit }
+}
+
+pub fn list_deals(mut db: bsqlite.Database, project_id: str, f: CrmDealFilter) -> Vec<CrmDeal> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let st = if f.status.trim().is_empty() { "" } else { deal_status_str(parse_deal_status(f.status)?) }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(project_id.trim()), sql_text(st), sql_text(crm_norm_id(f.owner_id)),
+        sql_text(crm_norm_id(f.pipeline_id)), sql_text(crm_norm_id(f.contact_id)), sql_int(clamp_limit(f.limit)),
+    ]
+    let rs = db.query_params(
+        "SELECT ${DEAL_COLS} FROM fw_deals WHERE project_id = ?1 AND (?2 = '' OR status = ?2) AND (?3 = '' OR owner_id = ?3) AND (?4 = '' OR pipeline_id = ?4) AND (?5 = '' OR contact_id = ?5) ORDER BY updated_s DESC, id ASC LIMIT ?6",
+        p.view_of(),
+    )?
+    let out: Vec<CrmDeal> = []
+    for r in rs.rows { out.push(deal_from_row(r)) }
+    out
+}
+
+pub fn deal_stage_history(mut db: bsqlite.Database, project_id: str, deal_id: str) -> Vec<CrmDealStageChange> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let d = get_deal(mut db, project_id, deal_id)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(d.project_id.clone()), sql_text(d.id.clone())]
+    let rs = db.query_params("SELECT deal_id, from_stage, to_stage, at_s FROM fw_deal_stage_history WHERE project_id = ?1 AND deal_id = ?2 ORDER BY at_s ASC, id ASC", p.view_of())?
+    let out: Vec<CrmDealStageChange> = []
+    for r in rs.rows {
+        out.push(CrmDealStageChange { deal_id: row_str(r, 0u64), from_stage: row_str(r, 1u64), to_stage: row_str(r, 2u64), at_s: row_i64(r, 3u64) })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stage Moves, Win / Loss / Reopen & Lifecycle Promotion on Win
+// ---------------------------------------------------------------------------
+
+priv fn win_promotion_from(mut db: bsqlite.Database, proj: str, contact_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if contact_id.is_empty() { return "" }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(contact_id)]
+    let rs = db.query_params("SELECT lifecycle_stage FROM fw_contacts WHERE project_id = ?1 AND id = ?2 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { return "" }
+    let raw = row_str(rs.rows[0u64], 0u64)
+    let parsed: Result<LifecycleStage, CrmError> = try { .Ok(parse_lifecycle_stage(raw)?) } catch { e => .Err(e) }
+    let .Ok(cur) = parsed else { return "" }
+    if cur == .Paid || cur == .Advocate || !can_transition_stage(cur, .Paid) { return "" }
+    raw
+}
+
+priv fn write_deal_move(
+    mut db: bsqlite.Database, prev: CrmDeal, next: CrmDeal, promote_from: str, now_s: i64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let up: Vec<bsqlite.OwnedVal> = [
+        sql_text(next.stage_key.clone()), sql_text(next.status.clone()), sql_int(next.won_s), sql_int(next.lost_s),
+        sql_text(next.lost_reason.clone()), sql_int(now_s), sql_text(next.project_id.clone()), sql_text(next.id.clone()),
+        sql_text(prev.stage_key.clone()), sql_int(next.win_probability_pct),
+    ]
+    let changed = db.exec_params("UPDATE fw_deals SET stage_key = ?1, status = ?2, won_s = ?3, lost_s = ?4, lost_reason = ?5, updated_s = ?6, win_probability_pct = ?10 WHERE project_id = ?7 AND id = ?8 AND stage_key = ?9", up.view_of())?
+    if changed == 0i64 { return false }
+    insert_stage_history(mut db, next.project_id.clone(), next.id.clone(), prev.stage_key.clone(), next.stage_key.clone(), now_s)?
+    if next.status != prev.status && !next.contact_id.is_empty() {
+        let kind = if next.status == "open" { "deal_reopened" } else { "deal_${next.status}" }
+        let _ = crm_append_timeline(mut db, next.project_id.clone(), next.contact_id.clone(), kind, "stage=${next.stage_key} amount=${next.amount_cents} ${next.currency}", "{\"deal_id\":\"${next.id}\"}", now_s)?
+    }
+    if !promote_from.is_empty() {
+        let cp: Vec<bsqlite.OwnedVal> = [sql_int(now_s), sql_text(next.project_id.clone()), sql_text(next.contact_id.clone()), sql_text(promote_from.clone())]
+        let promoted = db.exec_params("UPDATE fw_contacts SET lifecycle_stage = 'paid', updated_s = ?1 WHERE project_id = ?2 AND id = ?3 AND lifecycle_stage = ?4", cp.view_of())?
+        if promoted > 0i64 {
+            let _ = crm_append_timeline(mut db, next.project_id.clone(), next.contact_id.clone(), "stage_change", "${promote_from}->paid", "{\"deal_id\":\"${next.id}\"}", now_s)?
+        }
+    }
+    true
+}
+
+priv fn apply_deal_move(
+    mut db: bsqlite.Database, cur: CrmDeal, target: CrmPipelineStage, lost_reason: str, now_s: i64,
+) -> CrmDeal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    if target.key == cur.stage_key { return cur.clone() }
+    let from_st = parse_deal_status(cur.status)?
+    let to_st = parse_deal_status(target.kind)?
+    if from_st != .Open && to_st != .Open { fail crm_err_code(409u16, "deal is ${cur.status}; reopen it to an open stage first") }
+    let reason = crm_clean_text(lost_reason, 500u64)
+    if to_st == .Lost && reason.is_empty() { fail crm_err("lost_reason is required to mark a deal lost") }
+    let next = cur.clone()
+    next.stage_key = target.key.clone()
+    next.status = deal_status_str(to_st)
+    next.win_probability_pct = target.win_probability_pct
+    next.updated_s = now_s
+    next.won_s = if to_st == .Won { now_s } else { 0i64 }
+    next.lost_s = if to_st == .Lost { now_s } else { 0i64 }
+    next.lost_reason = if to_st == .Lost { reason } else { "" }
+    let promote_from = if to_st == .Won { win_promotion_from(mut db, cur.project_id.clone(), cur.contact_id.clone())? } else { "" }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<bool, bsqlite.Error> = try { .Ok(write_deal_move(mut db, cur, next.clone(), promote_from, now_s)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(applied) => {
+            if !applied {
+                let _ = try db.exec("ROLLBACK")
+                fail crm_err_code(409u16, "deal stage changed concurrently; reload and retry")
+            }
+            let _ = db.exec("COMMIT")?
+        }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+    next
+}
+
+pub fn move_deal_stage(
+    mut db: bsqlite.Database, project_id: str, deal_id: str, stage_key: str, lost_reason: str, now_s: i64,
+) -> CrmDeal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let cur = get_deal(mut db, project_id, deal_id)?
+    let stages = pipeline_stages_for(mut db, cur.project_id.clone(), cur.pipeline_id.clone())?
+    let target = stage_in_pipeline(stages.view_of(), stage_key)?
+    apply_deal_move(mut db, cur, target, lost_reason, now_s)?
+}
+
+pub fn close_deal(
+    mut db: bsqlite.Database, project_id: str, deal_id: str, outcome: str, lost_reason: str, now_s: i64,
+) -> CrmDeal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let kind = parse_deal_status(outcome)?
+    if kind == .Open { fail crm_err("outcome must be won or lost; reopen moves a deal back to an open stage") }
+    let cur = get_deal(mut db, project_id, deal_id)?
+    let stages = pipeline_stages_for(mut db, cur.project_id.clone(), cur.pipeline_id.clone())?
+    let target = first_stage_of_kind(stages.view_of(), deal_status_str(kind))?
+    apply_deal_move(mut db, cur, target, lost_reason, now_s)?
+}
+
+pub fn reopen_deal(
+    mut db: bsqlite.Database, project_id: str, deal_id: str, stage_key: str, now_s: i64,
+) -> CrmDeal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let cur = get_deal(mut db, project_id, deal_id)?
+    if cur.status == "open" { fail crm_err_code(409u16, "deal is already open") }
+    let stages = pipeline_stages_for(mut db, cur.project_id.clone(), cur.pipeline_id.clone())?
+    let target = if stage_key.trim().is_empty() { first_stage_of_kind(stages.view_of(), "open")? } else { stage_in_pipeline(stages.view_of(), stage_key)? }
+    if target.kind != "open" { fail crm_err_code(409u16, "reopen must target an open stage") }
+    apply_deal_move(mut db, cur, target, "", now_s)?
+}
+
+// ---------------------------------------------------------------------------
+// Next Step, Owner & Revenue Link
+// ---------------------------------------------------------------------------
+
+pub fn set_deal_next_step(
+    mut db: bsqlite.Database, project_id: str, deal_id: str, next_step: str, due_s: i64, now_s: i64,
+) -> CrmDeal needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    if due_s < 0i64 { fail crm_err("next_step_due_s must be >= 0") }
+    let out = get_deal(mut db, project_id, deal_id)?
+    out.next_step = crm_clean_text(next_step, 500u64)
+    out.next_step_due_s = due_s
+    out.updated_s = now_s
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(out.next_step.clone()), sql_int(due_s), sql_int(now_s), sql_text(out.project_id.clone()), sql_text(out.id.clone())]
+    let _ = db.exec_params("UPDATE fw_deals SET next_step = ?1, next_step_due_s = ?2, updated_s = ?3 WHERE project_id = ?4 AND id = ?5", p.view_of())?
+    out
+}
+
+pub fn assign_deal_owner(
+    mut db: bsqlite.Database, project_id: str, deal_id: str, owner_id: str, now_s: i64,
+) -> CrmDeal needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let out = get_deal(mut db, project_id, deal_id)?
+    out.owner_id = crm_norm_id(owner_id)
+    out.updated_s = now_s
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(out.owner_id.clone()), sql_int(now_s), sql_text(out.project_id.clone()), sql_text(out.id.clone())]
+    let _ = db.exec_params("UPDATE fw_deals SET owner_id = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4", p.view_of())?
+    out
+}
+
+priv fn write_revenue_link(mut db: bsqlite.Database, d: CrmDeal) -> (u16, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(d.project_id.clone()), sql_text(d.revenue_event_id.clone()), sql_text(d.id.clone())]
+    let rs = db.query_params(
+        "SELECT r.contact_id, upper(r.currency), (SELECT COUNT(*) FROM fw_deals x WHERE x.project_id = ?1 AND x.revenue_event_id = ?2 AND x.id != ?3) FROM fw_revenue_events r WHERE r.project_id = ?1 AND r.id = ?2 LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { return (404u16, "revenue event not found for project") }
+    if row_str(rs.rows[0u64], 0u64) != d.contact_id { return (409u16, "revenue event belongs to a different contact") }
+    if row_str(rs.rows[0u64], 1u64) != d.currency { return (409u16, "revenue event currency differs from the deal currency") }
+    if row_i64(rs.rows[0u64], 2u64) > 0i64 { return (409u16, "revenue event already linked to another deal") }
+    let up: Vec<bsqlite.OwnedVal> = [sql_text(d.revenue_event_id.clone()), sql_int(d.updated_s), sql_text(d.project_id.clone()), sql_text(d.id.clone())]
+    let _ = db.exec_params("UPDATE fw_deals SET revenue_event_id = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4", up.view_of())?
+    (0u16, "")
+}
+
+pub fn link_deal_revenue(
+    mut db: bsqlite.Database, project_id: str, deal_id: str, revenue_event_id: str, now_s: i64,
+) -> CrmDeal needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let out = get_deal(mut db, project_id, deal_id)?
+    out.revenue_event_id = crm_norm_id(revenue_event_id)
+    out.updated_s = now_s
+    if out.revenue_event_id.is_empty() { fail crm_err("revenue_event_id is required") }
+    if out.contact_id.is_empty() { fail crm_err_code(409u16, "deal has no contact to match revenue against") }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(u16, str), bsqlite.Error> = try { .Ok(write_revenue_link(mut db, out.clone())?) } catch { e => .Err(e) }
+    match res {
+        .Ok((code, refusal)) => {
+            if code != 0u16 {
+                let _ = try db.exec("ROLLBACK")
+                fail crm_err_code(code, refusal)
+            }
+            let _ = db.exec("COMMIT")?
+        }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stale / Rotting Deals, Lead Inbox & Lead Conversion
+// ---------------------------------------------------------------------------
+
+pub fn stale_deals(mut db: bsqlite.Database, project_id: str, now_s: i64, limit: i64) -> Vec<CrmStaleDeal> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_int(now_s), sql_int(clamp_limit(limit))]
+    let rs = db.query_params(
+        "SELECT ${DEAL_COLS} FROM fw_deals WHERE project_id = ?1 AND status = 'open' AND next_step_due_s < ?2 ORDER BY next_step_due_s ASC, updated_s ASC, id ASC LIMIT ?3",
+        p.view_of(),
+    )?
+    let out: Vec<CrmStaleDeal> = []
+    for r in rs.rows {
+        let d = deal_from_row(r)
+        let missing = d.next_step_due_s == 0i64
+        let overdue = if missing { 0i64 } else { (now_s - d.next_step_due_s) / SECONDS_PER_DAY }
+        out.push(CrmStaleDeal { deal: d, reason: if missing { "missing_next_step" } else { "overdue" }, days_overdue: overdue })
+    }
+    out
+}
+
+pub fn lead_inbox(
+    mut db: bsqlite.Database, project_id: str, source: str, tag: str, limit: i64,
+) -> Vec<CrmContact> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let clean_tag = ascii_lower(crm_clean_text(tag, 48u64))
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(project_id.trim()), sql_text(clean_tag.clone()), sql_text(",${clean_tag},"),
+        sql_text(crm_clean_text(source, 128u64)), sql_int(clamp_limit(limit)),
+    ]
+    let rs = db.query_params(
+        "SELECT c.id, c.project_id, c.canonical_person_id, c.full_name, c.email_norm, c.phone_e164, c.whatsapp_id, c.ig_handle, c.stripe_customer_id, c.lastlink_customer_id, c.lifecycle_stage, c.ltv_cents, c.currency, c.enrichment_json, c.tags_csv, c.created_s, c.updated_s FROM fw_contacts c WHERE c.project_id = ?1 AND c.lifecycle_stage = 'lead' AND c.id NOT IN (SELECT d.contact_id FROM fw_deals d WHERE d.project_id = ?1 AND d.status = 'open') AND (?2 = '' OR instr(',' || c.tags_csv || ',', ?3) > 0) AND (?4 = '' OR c.id IN (SELECT a.contact_id FROM fw_attributions a WHERE a.project_id = ?1 AND a.utm_source = ?4)) ORDER BY c.created_s DESC, c.id ASC LIMIT ?5",
+        p.view_of(),
+    )?
+    let out: Vec<CrmContact> = []
+    for r in rs.rows { out.push(contact_from_row(r)) }
+    out
+}
+
+pub fn convert_lead_to_deal(mut db: bsqlite.Database, inp: CrmDealInput, now_s: i64) -> CrmDeal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, inp.project_id, inp.contact_id)?
+    if c.lifecycle_stage != "lead" { fail crm_err_code(409u16, "contact is not in lifecycle stage lead") }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(c.id.clone())]
+    let rs = db.query_params("SELECT 1 FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2 AND status = 'open' LIMIT 1", p.view_of())?
+    if !rs.rows.is_empty() { fail crm_err_code(409u16, "lead already has an open deal") }
+    let next = inp.clone()
+    if next.title.trim().is_empty() { next.title = "Lead conversion" }
+    if next.source.trim().is_empty() { next.source = "lead_inbox" }
+    create_deal(mut db, next, now_s)?
+}
+
+// ---------------------------------------------------------------------------
+// GDPR / LGPD: Scrub PII-Bearing Deal Text When a Contact Is Forgotten
+// ---------------------------------------------------------------------------
+
+pub fn forget_contact_deals(mut db: bsqlite.Database, project_id: str, contact_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id), sql_text(FORGOTTEN_TEXT)]
+    db.exec_params(
+        "UPDATE fw_deals SET title = ?3, next_step = '', lost_reason = CASE WHEN lost_reason = '' THEN '' ELSE ?3 END, contact_id = '' WHERE project_id = ?1 AND contact_id = ?2",
+        p.view_of(),
+    )?
 }

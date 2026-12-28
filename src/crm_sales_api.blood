@@ -1,0 +1,372 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Sales Forecast: Weighted Pipeline by Close Month & Owner, Commit, Win Rate
+// ---------------------------------------------------------------------------
+
+const FORECAST_DEFAULT_WINDOW_S: i64 = 7776000i64
+
+@derive(std.Json, Eq, Show)
+pub struct CrmForecastBucket {
+    pub key: str
+    pub open_count: i64 = 0i64
+    pub open_amount_cents: i64 = 0i64
+    pub weighted_cents: i64 = 0i64
+    pub won_count: i64 = 0i64
+    pub won_cents: i64 = 0i64
+    pub lost_count: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmForecast {
+    pub project_id: str
+    pub currency: str
+    pub from_s: i64 = 0i64
+    pub to_s: i64 = 0i64
+    pub open_count: i64 = 0i64
+    pub open_amount_cents: i64 = 0i64
+    pub weighted_cents: i64 = 0i64
+    pub commit_cents: i64 = 0i64
+    pub won_count: i64 = 0i64
+    pub lost_count: i64 = 0i64
+    pub win_rate_pct: Option<f64> = .None
+    pub avg_sales_cycle_days: Option<f64> = .None
+    pub by_close_month: Vec<CrmForecastBucket>
+    pub by_owner: Vec<CrmForecastBucket>
+}
+
+priv fn forecast_linked_won(mut db: bsqlite.Database, p: [bsqlite.OwnedVal]) -> Vec<CrmForecastBucket> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT d.owner_id, SUM(CASE WHEN r.id IS NULL THEN d.amount_cents WHEN r.status IN ('paid','succeeded') THEN r.amount_cents ELSE 0 END) FROM fw_deals d LEFT JOIN fw_revenue_events r ON r.project_id = d.project_id AND r.id = d.revenue_event_id WHERE d.project_id = ?1 AND d.currency = ?2 AND d.status = 'won' AND d.won_s BETWEEN ?3 AND ?4 AND d.revenue_event_id != '' GROUP BY d.owner_id",
+        p,
+    )?
+    let out: Vec<CrmForecastBucket> = []
+    for r in rs.rows { out.push(CrmForecastBucket { key: row_str(r, 0u64), won_cents: row_i64(r, 1u64) }) }
+    out
+}
+
+priv fn linked_won_for(linked: [CrmForecastBucket], owner_id: str) -> i64 {
+    for b in linked {
+        if b.key == owner_id { return b.won_cents }
+    }
+    0i64
+}
+
+priv fn bucket_slot(mut list: Vec<CrmForecastBucket>, key: str) -> u64 {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key { return i }
+        i += 1u64
+    }
+    list.push(CrmForecastBucket { key: key.clone() })
+    list.len() - 1u64
+}
+
+priv fn cmp_bucket_key(a: CrmForecastBucket, b: CrmForecastBucket) -> std.Ordering {
+    if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal }
+}
+
+priv fn forecast_open_into(
+    mut db: bsqlite.Database, p: [bsqlite.OwnedVal], mut owners: Vec<CrmForecastBucket>, mut months: Vec<CrmForecastBucket>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT d.owner_id, CASE WHEN d.expected_close_s > 0 THEN strftime('%Y-%m', d.expected_close_s, 'unixepoch') ELSE 'unscheduled' END AS m, COUNT(*), SUM(d.amount_cents), SUM(d.amount_cents * d.win_probability_pct / 100) FROM fw_deals d WHERE d.project_id = ?1 AND d.currency = ?2 AND d.status = 'open' AND ?3 <= ?4 GROUP BY d.owner_id, m",
+        p,
+    )?
+    for r in rs.rows {
+        let oi = bucket_slot(mut owners, row_str(r, 0u64))
+        let mi = bucket_slot(mut months, row_str(r, 1u64))
+        owners[oi].open_count += row_i64(r, 2u64)
+        owners[oi].open_amount_cents += row_i64(r, 3u64)
+        owners[oi].weighted_cents += row_i64(r, 4u64)
+        months[mi].open_count += row_i64(r, 2u64)
+        months[mi].open_amount_cents += row_i64(r, 3u64)
+        months[mi].weighted_cents += row_i64(r, 4u64)
+    }
+}
+
+priv fn forecast_closed_into(mut db: bsqlite.Database, p: [bsqlite.OwnedVal], mut owners: Vec<CrmForecastBucket>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT d.owner_id, SUM(d.status = 'won'), SUM(CASE WHEN d.status = 'won' AND d.revenue_event_id = '' THEN d.amount_cents ELSE 0 END), SUM(CASE WHEN d.status = 'won' THEN d.won_s - d.created_s ELSE 0 END), SUM(d.status = 'lost') FROM fw_deals d WHERE d.project_id = ?1 AND d.status IN ('won','lost') AND d.currency = ?2 AND (CASE WHEN d.status = 'won' THEN d.won_s ELSE d.lost_s END) BETWEEN ?3 AND ?4 GROUP BY d.owner_id",
+        p,
+    )?
+    let linked = forecast_linked_won(mut db, p)?
+    let cycle_sum: i64 = 0i64
+    for r in rs.rows {
+        let owner = row_str(r, 0u64)
+        let oi = bucket_slot(mut owners, owner.clone())
+        owners[oi].won_count = row_i64(r, 1u64)
+        owners[oi].won_cents = row_i64(r, 2u64) + linked_won_for(linked.view_of(), owner)
+        owners[oi].lost_count = row_i64(r, 4u64)
+        cycle_sum += row_i64(r, 3u64)
+    }
+    cycle_sum
+}
+
+pub fn sales_forecast(
+    mut db: bsqlite.Database, project_id: str, currency: str, from_s: i64, to_s: i64,
+) -> CrmForecast needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    if from_s < 0i64 || to_s < from_s { fail crm_err("forecast window needs 0 <= from_s <= to_s") }
+    let cur_raw = ascii_upper(crm_clean_text(currency, 8u64))
+    let cur = if cur_raw.is_empty() { "USD" } else { cur_raw }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(cur.clone()), sql_int(from_s), sql_int(to_s)]
+    let owners: Vec<CrmForecastBucket> = []
+    let months: Vec<CrmForecastBucket> = []
+    forecast_open_into(mut db, p.view_of(), mut owners, mut months)?
+    let cycle_sum = forecast_closed_into(mut db, p.view_of(), mut owners)?
+    owners.sort_by(cmp_bucket_key)
+    months.sort_by(cmp_bucket_key)
+    if !owners.is_empty() && owners[0u64].key.is_empty() { owners[0u64].key = "unassigned" }
+    let fc = CrmForecast { project_id: project_id.trim(), currency: cur, from_s: from_s, to_s: to_s, by_close_month: months, by_owner: [] }
+    for b in owners {
+        fc.open_count += b.open_count
+        fc.open_amount_cents += b.open_amount_cents
+        fc.weighted_cents += b.weighted_cents
+        fc.commit_cents += b.won_cents
+        fc.won_count += b.won_count
+        fc.lost_count += b.lost_count
+    }
+    fc.by_owner = owners
+    let closed = fc.won_count + fc.lost_count
+    if closed > 0i64 { fc.win_rate_pct = .Some(fc.won_count.to_f64() * 100.0 / closed.to_f64()) }
+    if fc.won_count > 0i64 { fc.avg_sales_cycle_days = .Some(cycle_sum.to_f64() / fc.won_count.to_f64() / 86400.0) }
+    fc
+}
+
+// ---------------------------------------------------------------------------
+// Wire Shapes & Argument Helpers (Shared by HTTP and MCP)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CrmPipelinesResp {
+    pub ok: bool = true
+    pub items: Vec<CrmPipeline>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmDealsResp {
+    pub ok: bool = true
+    pub items: Vec<CrmDeal>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmDealDetail {
+    pub ok: bool = true
+    pub deal: CrmDeal
+    pub history: Vec<CrmDealStageChange>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmStaleDealsResp {
+    pub ok: bool = true
+    pub items: Vec<CrmStaleDeal>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmLeadInboxResp {
+    pub ok: bool = true
+    pub items: Vec<CrmContact>
+}
+
+priv fn sales_arg(req: HttpRequest, c: Option<std.json.Cursor>, key: str, fallback: str) -> str {
+    let q = query_param(req.query, key)
+    if !q.trim().is_empty() { return q }
+    d_str(c, key, fallback)
+}
+
+priv fn sales_arg_i64(req: HttpRequest, c: Option<std.json.Cursor>, key: str, fallback: i64) -> i64 {
+    if !query_param(req.query, key).trim().is_empty() { return query_i64(req.query, key, fallback) }
+    d_i64(c, key, fallback)
+}
+
+priv fn has_arg(c: Option<std.json.Cursor>, key: str) -> bool {
+    let .Some(cur) = c else { return false }
+    let f: Option<std.json.Cursor> = try { cur.get_field(key)? } catch { std.json.Bad { .. } => .None }
+    f is .Some(_)
+}
+
+priv fn deal_input_from(proj: str, c: Option<std.json.Cursor>) -> CrmDealInput {
+    CrmDealInput {
+        project_id: proj.clone(), pipeline_id: d_str(c, "pipeline_id", ""), stage_key: d_str(c, "stage_key", ""),
+        title: d_str(c, "title", ""), contact_id: d_str(c, "contact_id", ""), account_id: d_str(c, "account_id", ""),
+        owner_id: d_str(c, "owner_id", ""), amount_cents: d_i64(c, "amount_cents", 0i64), currency: d_str(c, "currency", "USD"),
+        expected_close_s: d_i64(c, "expected_close_s", 0i64), next_step: d_str(c, "next_step", ""),
+        next_step_due_s: d_i64(c, "next_step_due_s", 0i64), source: d_str(c, "source", ""),
+    }
+}
+
+priv fn stages_from(c: Option<std.json.Cursor>) -> Vec<CrmPipelineStage> {
+    let out: Vec<CrmPipelineStage> = []
+    let .Some(root) = c else { return out }
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("stages")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else { return out }
+    let idx: u64 = 0u64
+    while idx < 21u64 {
+        let item_opt: Option<std.json.Cursor> = try { .Some(arr.index(idx)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(it) = item_opt else { break }
+        let one: Option<std.json.Cursor> = .Some(it)
+        out.push(CrmPipelineStage {
+            key: d_str(one, "key", ""), name: d_str(one, "name", ""), position: idx.to_i64(),
+            win_probability_pct: d_i64(one, "win_probability_pct", -1i64), kind: d_str(one, "kind", "open"),
+        })
+        idx += 1u64
+    }
+    out
+}
+
+priv fn deal_filter_from(req: HttpRequest, c: Option<std.json.Cursor>) -> CrmDealFilter {
+    CrmDealFilter {
+        status: sales_arg(req, c, "status", ""), owner_id: sales_arg(req, c, "owner_id", ""),
+        pipeline_id: sales_arg(req, c, "pipeline_id", ""), contact_id: sales_arg(req, c, "contact_id", ""),
+        limit: sales_arg_i64(req, c, "limit", 50i64),
+    }
+}
+
+priv fn deal_detail(mut db: bsqlite.Database, proj: str, deal_id: str) -> CrmDealDetail needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    CrmDealDetail { deal: get_deal(mut db, proj.clone(), deal_id)?, history: deal_stage_history(mut db, proj, deal_id)? }
+}
+
+priv fn apply_deal_update(
+    mut db: bsqlite.Database, proj: str, c: Option<std.json.Cursor>, now_s: i64,
+) -> CrmDeal needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let did = d_str2(c, "deal_id", "id", "")
+    let out = get_deal(mut db, proj.clone(), did.clone())?
+    if has_arg(c, "next_step_due_s") && d_i64(c, "next_step_due_s", -1i64) < 0i64 { fail crm_err("next_step_due_s must be >= 0") }
+    if has_arg(c, "revenue_event_id") { out = link_deal_revenue(mut db, proj.clone(), did.clone(), d_str(c, "revenue_event_id", ""), now_s)? }
+    if has_arg(c, "owner_id") { out = assign_deal_owner(mut db, proj.clone(), did.clone(), d_str(c, "owner_id", ""), now_s)? }
+    if has_arg(c, "next_step") || has_arg(c, "next_step_due_s") {
+        let step = if has_arg(c, "next_step") { d_str(c, "next_step", "") } else { out.next_step.clone() }
+        out = set_deal_next_step(mut db, proj, did, step, d_i64(c, "next_step_due_s", out.next_step_due_s), now_s)?
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Routes: /api/crm/pipelines, /deals, /leads & /forecast
+// ---------------------------------------------------------------------------
+
+priv fn sales_read_body(
+    mut db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let p = req.path
+    if p == "/api/crm/pipelines" { return .Some(std.json.encode(CrmPipelinesResp { items: list_pipelines(mut db, proj, now_s)? })) }
+    if p == "/api/crm/deals" {
+        let did = sales_arg(req, c, "id", "")
+        if !did.trim().is_empty() { return .Some(std.json.encode(deal_detail(mut db, proj, did)?)) }
+        return .Some(std.json.encode(CrmDealsResp { items: list_deals(mut db, proj, deal_filter_from(req, c))? }))
+    }
+    if p == "/api/crm/deals/stale" { return .Some(std.json.encode(CrmStaleDealsResp { items: stale_deals(mut db, proj, now_s, sales_arg_i64(req, c, "limit", 50i64))? })) }
+    if p == "/api/crm/leads" {
+        return .Some(std.json.encode(CrmLeadInboxResp { items: lead_inbox(mut db, proj, sales_arg(req, c, "source", ""), sales_arg(req, c, "tag", ""), sales_arg_i64(req, c, "limit", 50i64))? }))
+    }
+    if p == "/api/crm/forecast" {
+        let to_s = sales_arg_i64(req, c, "to_s", now_s)
+        return .Some(std.json.encode(sales_forecast(mut db, proj, sales_arg(req, c, "currency", "USD"), sales_arg_i64(req, c, "from_s", to_s - FORECAST_DEFAULT_WINDOW_S), to_s)?))
+    }
+    .None
+}
+
+priv fn sales_write_body(
+    mut db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let p = req.path
+    let did = d_str2(c, "deal_id", "id", "")
+    if p == "/api/crm/pipelines" { return .Some(std.json.encode(create_pipeline(mut db, proj, d_str(c, "name", ""), stages_from(c).view_of(), now_s)?)) }
+    if p == "/api/crm/deals" { return .Some(std.json.encode(create_deal(mut db, deal_input_from(proj, c), now_s)?)) }
+    if p == "/api/crm/deals/stage" { return .Some(std.json.encode(move_deal_stage(mut db, proj, did, d_str(c, "stage_key", ""), d_str(c, "lost_reason", ""), now_s)?)) }
+    if p == "/api/crm/deals/win" { return .Some(std.json.encode(close_deal(mut db, proj, did, "won", "", now_s)?)) }
+    if p == "/api/crm/deals/lose" { return .Some(std.json.encode(close_deal(mut db, proj, did, "lost", d_str(c, "lost_reason", ""), now_s)?)) }
+    if p == "/api/crm/deals/reopen" { return .Some(std.json.encode(reopen_deal(mut db, proj, did, d_str(c, "stage_key", ""), now_s)?)) }
+    if p == "/api/crm/deals/update" { return .Some(std.json.encode(apply_deal_update(mut db, proj, c, now_s)?)) }
+    if p == "/api/crm/leads/convert" { return .Some(std.json.encode(convert_lead_to_deal(mut db, deal_input_from(proj, c), now_s)?)) }
+    .None
+}
+
+pub fn route_crm_sales(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let p = req.path
+    let mine = p.starts_with("/api/crm/deals") || p.starts_with("/api/crm/pipelines") || p.starts_with("/api/crm/leads") || p.starts_with("/api/crm/forecast")
+    if !mine { return .None }
+    try {
+        let body: Option<str> = if req.method == "GET" {
+            sales_read_body(mut crm_db, proj, req, c, now_s)?
+        } else if req.method == "POST" {
+            sales_write_body(mut crm_db, proj, req, c, now_s)?
+        } else {
+            .None
+        }
+        match body {
+            .Some(b) => .Some(http_json(200u16, "OK", b))
+            .None => .None
+        }
+    } catch { CrmError { message, code } => .Some(http_error(code, message)), e => .Some(http_error(500u16, "${e}")) }
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tools: Pipelines, Deals, Leads & Forecast (records only, none money_gated)
+// ---------------------------------------------------------------------------
+
+pub fn push_tools_crm_sales(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    add_mcp_tool(mut tools, "freewill.crm_pipeline_list", "List sales pipelines with ordered stages and win probabilities (seeds the default pipeline)", r#"{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_deal_create", "Create an open deal for an existing contact in a pipeline stage", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"title":{"type":"string"},"pipeline_id":{"type":"string"},"stage_key":{"type":"string"},"account_id":{"type":"string"},"owner_id":{"type":"string"},"amount_cents":{"type":"integer"},"currency":{"type":"string"},"expected_close_s":{"type":"integer"},"next_step":{"type":"string"},"next_step_due_s":{"type":"integer"},"source":{"type":"string"}},"required":["project_id","contact_id","title"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_deal_move", "Move a deal to a stage, or set outcome won|lost|reopen (lost needs lost_reason)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"deal_id":{"type":"string"},"stage_key":{"type":"string"},"outcome":{"type":"string","enum":["won","lost","reopen"]},"lost_reason":{"type":"string"}},"required":["project_id","deal_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_deal_update", "Set a deal next step and due time, assign owner, or link a same-contact revenue event", r#"{"type":"object","properties":{"project_id":{"type":"string"},"deal_id":{"type":"string"},"next_step":{"type":"string"},"next_step_due_s":{"type":"integer"},"owner_id":{"type":"string"},"revenue_event_id":{"type":"string"}},"required":["project_id","deal_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_deal_list", "Get one deal with stage history (deal_id), list deals by filters, or list stale open deals (stale=true)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"deal_id":{"type":"string"},"status":{"type":"string"},"owner_id":{"type":"string"},"pipeline_id":{"type":"string"},"contact_id":{"type":"string"},"stale":{"type":"boolean"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_lead_inbox", "List lead-stage contacts with no open deal, optionally by utm source or tag", r#"{"type":"object","properties":{"project_id":{"type":"string"},"source":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_lead_convert", "Convert a lead-stage contact with no open deal into a new open deal", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"title":{"type":"string"},"pipeline_id":{"type":"string"},"stage_key":{"type":"string"},"owner_id":{"type":"string"},"amount_cents":{"type":"integer"},"currency":{"type":"string"},"expected_close_s":{"type":"integer"},"next_step":{"type":"string"},"next_step_due_s":{"type":"integer"},"source":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_forecast", "Weighted pipeline by close month and owner, won commit, win rate and sales cycle over a window", r#"{"type":"object","properties":{"project_id":{"type":"string"},"currency":{"type":"string"},"from_s":{"type":"integer"},"to_s":{"type":"integer"}},"required":["project_id"]}"#, false)
+}
+
+priv fn mcp_deal_move(mut db: bsqlite.Database, proj: str, args: Option<std.json.Cursor>, now_s: i64) -> CrmDeal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let did = d_str2(args, "deal_id", "id", "")
+    let outcome = ascii_lower(d_str(args, "outcome", "").trim())
+    if outcome == "reopen" { return reopen_deal(mut db, proj, did, d_str(args, "stage_key", ""), now_s)? }
+    if !outcome.is_empty() { return close_deal(mut db, proj, did, outcome, d_str(args, "lost_reason", ""), now_s)? }
+    move_deal_stage(mut db, proj, did, d_str(args, "stage_key", ""), d_str(args, "lost_reason", ""), now_s)?
+}
+
+priv fn mcp_deal_list(mut db: bsqlite.Database, proj: str, args: Option<std.json.Cursor>, now_s: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let did = d_str2(args, "deal_id", "id", "")
+    if !did.trim().is_empty() { return std.json.encode(deal_detail(mut db, proj, did)?) }
+    if d_bool(args, "stale", false) { return std.json.encode(CrmStaleDealsResp { items: stale_deals(mut db, proj, now_s, d_i64(args, "limit", 50i64))? }) }
+    let f = CrmDealFilter {
+        status: d_str(args, "status", ""), owner_id: d_str(args, "owner_id", ""), pipeline_id: d_str(args, "pipeline_id", ""),
+        contact_id: d_str(args, "contact_id", ""), limit: d_i64(args, "limit", 50i64),
+    }
+    std.json.encode(CrmDealsResp { items: list_deals(mut db, proj, f)? })
+}
+
+priv fn mcp_sales_call(
+    mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = d_str(args, "project_id", "freewill")
+    if name == "freewill.crm_pipeline_list" { return .Some(std.json.encode(CrmPipelinesResp { items: list_pipelines(mut db, proj, now_s)? })) }
+    if name == "freewill.crm_deal_create" { return .Some(std.json.encode(create_deal(mut db, deal_input_from(proj, args), now_s)?)) }
+    if name == "freewill.crm_deal_move" { return .Some(std.json.encode(mcp_deal_move(mut db, proj, args, now_s)?)) }
+    if name == "freewill.crm_deal_update" { return .Some(std.json.encode(apply_deal_update(mut db, proj, args, now_s)?)) }
+    if name == "freewill.crm_deal_list" { return .Some(mcp_deal_list(mut db, proj, args, now_s)?) }
+    if name == "freewill.crm_lead_inbox" {
+        return .Some(std.json.encode(CrmLeadInboxResp { items: lead_inbox(mut db, proj, d_str(args, "source", ""), d_str(args, "tag", ""), d_i64(args, "limit", 50i64))? }))
+    }
+    if name == "freewill.crm_lead_convert" { return .Some(std.json.encode(convert_lead_to_deal(mut db, deal_input_from(proj, args), now_s)?)) }
+    if name == "freewill.crm_forecast" {
+        let to_s = d_i64(args, "to_s", now_s)
+        return .Some(std.json.encode(sales_forecast(mut db, proj, d_str(args, "currency", "USD"), d_i64(args, "from_s", to_s - FORECAST_DEFAULT_WINDOW_S), to_s)?))
+    }
+    .None
+}
+
+pub fn dispatch_mcp_crm_sales(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let mine = name.starts_with("freewill.crm_deal") || name.starts_with("freewill.crm_pipeline") || name.starts_with("freewill.crm_lead") || name.starts_with("freewill.crm_forecast")
+    if !mine { return .None }
+    try {
+        match mcp_sales_call(mut crm_db, name, args, now_s)? {
+            .Some(body) => .Some((true, body))
+            .None => .None
+        }
+    } catch { CrmError { message, .. } => .Some((false, message)), e => .Some((false, "${e}")) }
+}

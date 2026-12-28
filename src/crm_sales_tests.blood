@@ -1,0 +1,441 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Sales Pipeline Tests (Positive + Hostile Invariants, Forecast Math, Bench)
+// ---------------------------------------------------------------------------
+
+priv fn sales_test_contact(
+    mut crm: bsqlite.Database, proj: str, email: str, tags: str, now_s: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    upsert_contact(mut crm, CrmContactInput { project_id: proj.clone(), full_name: "Test Person", email: email.clone(), tags_csv: tags.clone() }, now_s)?.id
+}
+
+priv fn sales_test_deal(
+    mut crm: bsqlite.Database, proj: str, cid: str, owner: str, amount: i64, stage: str, close_s: i64, now_s: i64,
+) -> CrmDeal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    create_deal(mut crm, CrmDealInput {
+        project_id: proj.clone(), contact_id: cid.clone(), title: "Deal ${amount}", owner_id: owner.clone(), amount_cents: amount,
+        stage_key: stage.clone(), expected_close_s: close_s,
+    }, now_s)?
+}
+
+priv fn timeline_kind_count(mut crm: bsqlite.Database, proj: str, cid: str, kind: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_text(kind)]
+    let rs = crm.query_params("SELECT COUNT(*) FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2 AND kind = ?3", p.view_of())?
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+test "crm sales default pipeline, stage moves, win promotes lead to paid, reopen and history" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1766000000i64
+
+        let pls = list_pipelines(mut crm, "eddy", t0)?
+        assert pls.len() == 1u64 && pls[0u64].id == "pipe_default_eddy" && pls[0u64].is_default
+        assert pls[0u64].stages.len() == 7u64
+        assert pls[0u64].stages[0u64].key == "new" && pls[0u64].stages[5u64].kind == "won" && pls[0u64].stages[6u64].kind == "lost"
+        assert list_pipelines(mut crm, "eddy", t0 + 1i64)?.len() == 1u64
+
+        let cid = sales_test_contact(mut crm, "eddy", "buyer@example.com", "", t0)?
+        let d = sales_test_deal(mut crm, "eddy", cid.clone(), "rep_ana", 50000i64, "", 0i64, t0)?
+        assert d.id.starts_with("deal_") && d.stage_key == "new" && d.status == "open" && d.pipeline_id == "pipe_default_eddy" && d.win_probability_pct == 10i64
+
+        let d2 = move_deal_stage(mut crm, "eddy", d.id.clone(), "DEMO", "", t0 + 10i64)?
+        assert d2.stage_key == "demo" && d2.status == "open" && get_deal(mut crm, "eddy", d.id.clone())?.win_probability_pct == 40i64
+        let d3 = set_deal_next_step(mut crm, "eddy", d.id.clone(), "Send proposal", t0 + 86400i64, t0 + 20i64)?
+        assert d3.next_step == "Send proposal" && d3.next_step_due_s == t0 + 86400i64
+        let d4 = assign_deal_owner(mut crm, "eddy", d.id.clone(), "rep_bo", t0 + 30i64)?
+        assert d4.owner_id == "rep_bo" && get_deal(mut crm, "eddy", d.id.clone())?.owner_id == "rep_bo"
+
+        let won = close_deal(mut crm, "eddy", d.id.clone(), "won", "", t0 + 40i64)?
+        assert won.status == "won" && won.stage_key == "won" && won.won_s == t0 + 40i64 && won.lost_s == 0i64
+        assert get_contact(mut crm, "eddy", cid.clone())?.lifecycle_stage == "paid"
+        assert timeline_kind_count(mut crm, "eddy", cid.clone(), "deal_created")? == 1i64
+        assert timeline_kind_count(mut crm, "eddy", cid.clone(), "deal_won")? == 1i64
+        assert timeline_kind_count(mut crm, "eddy", cid.clone(), "stage_change")? == 1i64
+
+        let won_to_lost: Option<CrmDeal> = try move_deal_stage(mut crm, "eddy", d.id.clone(), "lost", "changed mind", t0 + 50i64)
+        assert won_to_lost is .None
+        let reopen_closed: Option<CrmDeal> = try reopen_deal(mut crm, "eddy", d.id.clone(), "lost", t0 + 50i64)
+        assert reopen_closed is .None
+        let reopened = reopen_deal(mut crm, "eddy", d.id.clone(), "proposal", t0 + 60i64)?
+        assert reopened.status == "open" && reopened.stage_key == "proposal" && reopened.won_s == 0i64
+        let again_open: Option<CrmDeal> = try reopen_deal(mut crm, "eddy", d.id.clone(), "", t0 + 61i64)
+        assert again_open is .None
+
+        let lost = close_deal(mut crm, "eddy", d.id.clone(), "lost", "  budget cut  ", t0 + 70i64)?
+        assert lost.status == "lost" && lost.lost_reason == "budget cut" && lost.lost_s == t0 + 70i64 && get_deal(mut crm, "eddy", d.id.clone())?.win_probability_pct == 0i64
+        assert timeline_kind_count(mut crm, "eddy", cid.clone(), "deal_lost")? == 1i64
+        assert get_contact(mut crm, "eddy", cid.clone())?.lifecycle_stage == "paid"
+
+        let hist = deal_stage_history(mut crm, "eddy", d.id.clone())?
+        assert hist.len() == 5u64
+        assert hist[0u64].from_stage == "" && hist[0u64].to_stage == "new"
+        assert hist[2u64].to_stage == "won" && hist[3u64].from_stage == "won" && hist[4u64].to_stage == "lost"
+
+        // Advocate contacts are never demoted to paid by a win
+        let adv = sales_test_contact(mut crm, "eddy", "fan@example.com", "", t0)?
+        let _ = set_lifecycle_stage(mut crm, "eddy", adv.clone(), "paid", t0 + 1i64)?
+        let _ = set_lifecycle_stage(mut crm, "eddy", adv.clone(), "advocate", t0 + 2i64)?
+        let ad = sales_test_deal(mut crm, "eddy", adv.clone(), "", 1000i64, "negotiation", 0i64, t0 + 3i64)?
+        let _ = close_deal(mut crm, "eddy", ad.id.clone(), "won", "", t0 + 4i64)?
+        assert get_contact(mut crm, "eddy", adv.clone())?.lifecycle_stage == "advocate"
+        assert timeline_kind_count(mut crm, "eddy", adv, "stage_change")? == 2i64
+    }
+}
+
+test "crm sales hostile: cross-project, invalid stages, lost reason, amounts, injection and oversize text" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1766000000i64
+        let cid = sales_test_contact(mut crm, "eddy", "hostile@example.com", "", t0)?
+        let other = sales_test_contact(mut crm, "eddy", "other@example.com", "", t0)?
+        let foreign = sales_test_contact(mut crm, "stucky", "foreign@example.com", "", t0)?
+        let d = sales_test_deal(mut crm, "eddy", cid.clone(), "", 1000i64, "", 0i64, t0)?
+
+        let cross_contact: Option<CrmDeal> = try sales_test_deal(mut crm, "stucky", cid.clone(), "", 1000i64, "", 0i64, t0)
+        assert cross_contact is .None
+        let missing_contact: Option<CrmDeal> = try sales_test_deal(mut crm, "eddy", "cnt_missing", "", 1000i64, "", 0i64, t0)
+        assert missing_contact is .None
+        let cross_get: Option<CrmDeal> = try get_deal(mut crm, "stucky", d.id.clone())
+        assert cross_get is .None
+        let cross_move: Option<CrmDeal> = try move_deal_stage(mut crm, "stucky", d.id.clone(), "demo", "", t0)
+        assert cross_move is .None
+        let cross_close: Option<CrmDeal> = try close_deal(mut crm, "stucky", d.id.clone(), "won", "", t0)
+        assert cross_close is .None
+        let cross_owner: Option<CrmDeal> = try assign_deal_owner(mut crm, "stucky", d.id.clone(), "rep_x", t0)
+        assert cross_owner is .None
+        assert list_deals(mut crm, "stucky", CrmDealFilter {})?.is_empty()
+        let bad_proj: Option<Vec<CrmDeal>> = try list_deals(mut crm, "../etc", CrmDealFilter {})
+        assert bad_proj is .None
+
+        let bad_key: Option<CrmDeal> = try move_deal_stage(mut crm, "eddy", d.id.clone(), "nope", "", t0)
+        assert bad_key is .None
+        let inject_key: Option<CrmDeal> = try move_deal_stage(mut crm, "eddy", d.id.clone(), "demo'; DROP TABLE fw_deals;--", "", t0)
+        assert inject_key is .None
+        let start_won: Option<CrmDeal> = try sales_test_deal(mut crm, "eddy", cid.clone(), "", 1000i64, "won", 0i64, t0)
+        assert start_won is .None
+        let bad_outcome: Option<CrmDeal> = try close_deal(mut crm, "eddy", d.id.clone(), "maybe", "", t0)
+        assert bad_outcome is .None
+        let open_outcome: Option<CrmDeal> = try close_deal(mut crm, "eddy", d.id.clone(), "open", "", t0)
+        assert open_outcome is .None
+        let no_reason: Option<CrmDeal> = try close_deal(mut crm, "eddy", d.id.clone(), "lost", "   ", t0)
+        assert no_reason is .None
+        let no_reason_move: Option<CrmDeal> = try move_deal_stage(mut crm, "eddy", d.id.clone(), "lost", "", t0)
+        assert no_reason_move is .None
+        assert get_deal(mut crm, "eddy", d.id.clone())?.status == "open"
+
+        let neg: Option<CrmDeal> = try sales_test_deal(mut crm, "eddy", cid.clone(), "", -1i64, "", 0i64, t0)
+        assert neg is .None
+        let huge: Option<CrmDeal> = try sales_test_deal(mut crm, "eddy", cid.clone(), "", 10000000000001i64, "", 0i64, t0)
+        assert huge is .None
+        let neg_due: Option<CrmDeal> = try set_deal_next_step(mut crm, "eddy", d.id.clone(), "x", -5i64, t0)
+        assert neg_due is .None
+        let no_title: Option<CrmDeal> = try create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: cid.clone(), title: "  " }, t0)
+        assert no_title is .None
+
+        let evil = "x'); DELETE FROM fw_deals; --"
+        let inj = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: cid.clone(), title: evil.clone(), owner_id: evil.clone(), next_step: evil.clone() }, t0)?
+        assert inj.title == evil && get_deal(mut crm, "eddy", inj.id.clone())?.next_step == evil
+        assert list_deals(mut crm, "eddy", CrmDealFilter { owner_id: "' OR '1'='1" })?.is_empty()
+        assert list_deals(mut crm, "eddy", CrmDealFilter {})?.len() == 2u64
+        let bad_status: Option<Vec<CrmDeal>> = try list_deals(mut crm, "eddy", CrmDealFilter { status: "open' OR 1=1--" })
+        assert bad_status is .None
+
+        let big = ""
+        for _ in 0u64..5000u64 { big.push("A") }
+        let ov = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: cid.clone(), title: big.clone(), next_step: big.clone(), source: big.clone() }, t0)?
+        assert ov.title.len() == 200u64 && ov.next_step.len() == 500u64 && ov.source.len() == 64u64
+        let long_lost = close_deal(mut crm, "eddy", ov.id.clone(), "lost", big.clone(), t0 + 1i64)?
+        assert long_lost.lost_reason.len() == 500u64
+
+        // Custom pipelines: exactly one won, at least one lost, valid keys and probabilities
+        let ok_stages: Vec<CrmPipelineStage> = [
+            CrmPipelineStage { key: "intro", win_probability_pct: 20i64 },
+            CrmPipelineStage { key: "trial", win_probability_pct: 50i64 },
+            CrmPipelineStage { key: "closed_won", win_probability_pct: 100i64, kind: "won" },
+            CrmPipelineStage { key: "closed_lost", kind: "lost" },
+        ]
+        let no_won: Vec<CrmPipelineStage> = [CrmPipelineStage { key: "a" }, CrmPipelineStage { key: "b" }, CrmPipelineStage { key: "c", kind: "lost" }]
+        let two_won: Vec<CrmPipelineStage> = [CrmPipelineStage { key: "a" }, CrmPipelineStage { key: "w1", kind: "won" }, CrmPipelineStage { key: "w2", kind: "won" }, CrmPipelineStage { key: "l", kind: "lost" }]
+        let no_lost: Vec<CrmPipelineStage> = [CrmPipelineStage { key: "a" }, CrmPipelineStage { key: "b" }, CrmPipelineStage { key: "w", kind: "won" }]
+        let dup: Vec<CrmPipelineStage> = [CrmPipelineStage { key: "a" }, CrmPipelineStage { key: "A" }, CrmPipelineStage { key: "w", kind: "won" }, CrmPipelineStage { key: "l", kind: "lost" }]
+        let bad_pct: Vec<CrmPipelineStage> = [CrmPipelineStage { key: "a", win_probability_pct: 150i64 }, CrmPipelineStage { key: "w", kind: "won" }, CrmPipelineStage { key: "l", kind: "lost" }]
+        let bad_kind: Vec<CrmPipelineStage> = [CrmPipelineStage { key: "a", kind: "maybe" }, CrmPipelineStage { key: "w", kind: "won" }, CrmPipelineStage { key: "l", kind: "lost" }]
+        let inj_key: Vec<CrmPipelineStage> = [CrmPipelineStage { key: "a b';--" }, CrmPipelineStage { key: "w", kind: "won" }, CrmPipelineStage { key: "l", kind: "lost" }]
+        let too_few: Vec<CrmPipelineStage> = [CrmPipelineStage { key: "w", kind: "won" }, CrmPipelineStage { key: "l", kind: "lost" }]
+        for bad in [no_won, two_won, no_lost, dup, bad_pct, bad_kind, inj_key, too_few] {
+            let r: Option<CrmPipeline> = try create_pipeline(mut crm, "eddy", "Bad", bad.view_of(), t0)
+            assert r is .None
+        }
+        let no_name: Option<CrmPipeline> = try create_pipeline(mut crm, "eddy", " ", ok_stages.view_of(), t0)
+        assert no_name is .None
+        let pl = create_pipeline(mut crm, "eddy", "Partners", ok_stages.view_of(), t0)?
+        assert pl.id.starts_with("pipe_") && pl.stages.len() == 4u64 && pl.stages[3u64].position == 3i64 && pl.stages[3u64].name == "closed_lost"
+        assert list_pipelines(mut crm, "eddy", t0)?.len() == 2u64
+        let cross_pipe: Option<CrmDeal> = try create_deal(mut crm, CrmDealInput { project_id: "stucky", contact_id: foreign.clone(), title: "x", pipeline_id: pl.id.clone() }, t0)
+        assert cross_pipe is .None
+        let pd = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: cid.clone(), title: "Partner", pipeline_id: pl.id.clone() }, t0)?
+        assert pd.stage_key == "intro"
+        let wrong_pipe_stage: Option<CrmDeal> = try move_deal_stage(mut crm, "eddy", pd.id.clone(), "demo", "", t0)
+        assert wrong_pipe_stage is .None
+        assert close_deal(mut crm, "eddy", pd.id.clone(), "won", "", t0 + 5i64)?.stage_key == "closed_won"
+
+        // Revenue link: same project and same contact only, one deal per event
+        let rev_other_proj = record_revenue_event(mut crm, "stucky", foreign.clone(), "stripe", "evt_x1", 900i64, "USD", "paid", t0)?
+        let rev_other_contact = record_revenue_event(mut crm, "eddy", other.clone(), "stripe", "evt_x2", 900i64, "USD", "paid", t0)?
+        let rev_ok = record_revenue_event(mut crm, "eddy", cid.clone(), "stripe", "evt_x3", 900i64, "USD", "paid", t0)?
+        let l1: Option<CrmDeal> = try link_deal_revenue(mut crm, "eddy", d.id.clone(), rev_other_proj.id.clone(), t0)
+        assert l1 is .None
+        let l2: Option<CrmDeal> = try link_deal_revenue(mut crm, "eddy", d.id.clone(), rev_other_contact.id.clone(), t0)
+        assert l2 is .None
+        let l3: Option<CrmDeal> = try link_deal_revenue(mut crm, "stucky", d.id.clone(), rev_ok.id.clone(), t0)
+        assert l3 is .None
+        assert link_deal_revenue(mut crm, "eddy", d.id.clone(), rev_ok.id.clone(), t0)?.revenue_event_id == rev_ok.id
+        let l4: Option<CrmDeal> = try link_deal_revenue(mut crm, "eddy", pd.id.clone(), rev_ok.id.clone(), t0)
+        assert l4 is .None
+        let rev_eur = record_revenue_event(mut crm, "eddy", cid.clone(), "stripe", "evt_x4", 900i64, "eur", "paid", t0)?
+        let l5: Option<CrmDeal> = try link_deal_revenue(mut crm, "eddy", d.id.clone(), rev_eur.id.clone(), t0 + 1i64)
+        assert l5 is .None
+        assert get_deal(mut crm, "eddy", d.id.clone())?.revenue_event_id == rev_ok.id
+    }
+}
+
+test "crm sales forecast math on known numbers, window, revenue link and stale list" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1766000000i64
+        let day: i64 = 86400i64
+        let jan: i64 = 1767657600i64
+        let feb: i64 = 1770163200i64
+        let ca = sales_test_contact(mut crm, "eddy", "fa@example.com", "", t0)?
+        let cb = sales_test_contact(mut crm, "eddy", "fb@example.com", "", t0)?
+
+        let d1 = sales_test_deal(mut crm, "eddy", ca.clone(), "a", 10000i64, "new", jan, t0)?
+        let d2 = sales_test_deal(mut crm, "eddy", ca.clone(), "b", 20000i64, "proposal", feb, t0)?
+        let d3 = sales_test_deal(mut crm, "eddy", ca.clone(), "", 5000i64, "negotiation", 0i64, t0)?
+        let d4 = sales_test_deal(mut crm, "eddy", ca.clone(), "a", 30000i64, "demo", jan, t0)?
+        let d5 = sales_test_deal(mut crm, "eddy", cb.clone(), "b", 99999i64, "demo", jan, t0)?
+        let d6 = sales_test_deal(mut crm, "eddy", cb.clone(), "b", 7000i64, "new", jan, t0)?
+        let _ = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: ca.clone(), title: "Euro", amount_cents: 77777i64, currency: "eur" }, t0)?
+        let fx = sales_test_contact(mut crm, "stucky", "fx@example.com", "", t0)?
+        let _ = sales_test_deal(mut crm, "stucky", fx, "a", 55555i64, "new", jan, t0)?
+
+        let _ = close_deal(mut crm, "eddy", d4.id.clone(), "won", "", t0 + 10i64 * day)?
+        let rev = record_revenue_event(mut crm, "eddy", cb.clone(), "stripe", "evt_fc_1", 25000i64, "USD", "paid", t0)?
+        let _ = link_deal_revenue(mut crm, "eddy", d5.id.clone(), rev.id.clone(), t0)?
+        let _ = close_deal(mut crm, "eddy", d5.id.clone(), "won", "", t0 + 20i64 * day)?
+        let _ = close_deal(mut crm, "eddy", d6.id.clone(), "lost", "went with competitor", t0 + 5i64 * day)?
+
+        let fc = sales_forecast(mut crm, "eddy", "usd", t0, t0 + 30i64 * day)?
+        assert fc.currency == "USD"
+        assert fc.open_count == 3i64 && fc.open_amount_cents == 35000i64
+        assert fc.weighted_cents == 17000i64
+        assert fc.commit_cents == 55000i64 && fc.won_count == 2i64 && fc.lost_count == 1i64
+        let .Some(wr) = fc.win_rate_pct else { assert false; return }
+        assert wr > 66.66 && wr < 66.67
+        let .Some(cyc) = fc.avg_sales_cycle_days else { assert false; return }
+        assert cyc == 15.0
+        assert fc.by_close_month.len() == 3u64
+        assert fc.by_close_month[0u64].key == "2026-01" && fc.by_close_month[0u64].open_amount_cents == 10000i64 && fc.by_close_month[0u64].weighted_cents == 1000i64
+        assert fc.by_close_month[1u64].key == "2026-02" && fc.by_close_month[1u64].weighted_cents == 12000i64
+        assert fc.by_close_month[2u64].key == "unscheduled" && fc.by_close_month[2u64].weighted_cents == 4000i64
+        assert fc.by_owner.len() == 3u64
+        assert fc.by_owner[0u64].key == "unassigned" && fc.by_owner[0u64].weighted_cents == 4000i64
+        assert fc.by_owner[1u64].key == "a" && fc.by_owner[1u64].weighted_cents == 1000i64 && fc.by_owner[1u64].won_cents == 30000i64
+        assert fc.by_owner[2u64].key == "b" && fc.by_owner[2u64].won_cents == 25000i64 && fc.by_owner[2u64].lost_count == 1i64
+        let json = std.json.encode(fc)
+        assert json.contains("\"weighted_cents\":17000")
+
+        // Window with no closed deals: win rate and cycle stay unknown, never 0
+        let empty = sales_forecast(mut crm, "eddy", "USD", t0 + 40i64 * day, t0 + 50i64 * day)?
+        assert empty.won_count == 0i64 && empty.commit_cents == 0i64 && empty.open_count == 3i64
+        assert empty.win_rate_pct is .None && empty.avg_sales_cycle_days is .None
+        let bad_window: Option<CrmForecast> = try sales_forecast(mut crm, "eddy", "USD", t0, t0 - 1i64)
+        assert bad_window is .None
+        let eur = sales_forecast(mut crm, "eddy", "EUR", t0, t0 + 30i64 * day)?
+        assert eur.open_amount_cents == 77777i64 && eur.by_owner.len() == 1u64
+        let other_proj = sales_forecast(mut crm, "stucky", "USD", t0, t0 + 30i64 * day)?
+        assert other_proj.open_amount_cents == 55555i64 && other_proj.weighted_cents == 5555i64
+
+        // Stale: open deals with a missing next-step date first, then overdue ones
+        let _ = set_deal_next_step(mut crm, "eddy", d1.id.clone(), "Call back", t0 - 3i64 * day, t0)?
+        let _ = set_deal_next_step(mut crm, "eddy", d2.id.clone(), "Demo", t0 + 90i64 * day, t0)?
+        let stale = stale_deals(mut crm, "eddy", t0, 50i64)?
+        assert stale.len() == 3u64
+        assert stale[0u64].reason == "missing_next_step" && stale[1u64].reason == "missing_next_step"
+        assert stale[0u64].deal.id == d3.id || stale[1u64].deal.id == d3.id
+        assert stale[2u64].deal.id == d1.id && stale[2u64].reason == "overdue" && stale[2u64].days_overdue == 3i64
+        assert stale_deals(mut crm, "stucky", t0, 50i64)?.len() == 1u64
+        assert stale_deals(mut crm, "eddy", t0, 1i64)?.len() == 1u64
+    }
+}
+
+test "crm sales lead inbox, lead conversion and gdpr forget scrubs deal text" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1766000000i64
+        let l1 = sales_test_contact(mut crm, "eddy", "lead1@example.com", "webinar", t0)?
+        let l2 = sales_test_contact(mut crm, "eddy", "lead2@example.com", "vip", t0 + 1i64)?
+        let tr = sales_test_contact(mut crm, "eddy", "trial@example.com", "webinar", t0 + 2i64)?
+        let _ = set_lifecycle_stage(mut crm, "eddy", tr.clone(), "trial", t0 + 3i64)?
+        let _ = sales_test_contact(mut crm, "stucky", "lead3@example.com", "webinar", t0)?
+        let _ = record_attribution(mut crm, "eddy", l1.clone(), "first", "google", "cpc", "spring", "", "", "", t0)?
+
+        assert lead_inbox(mut crm, "eddy", "", "", 50i64)?.len() == 2u64
+        let by_tag = lead_inbox(mut crm, "eddy", "", "WEBINAR", 50i64)?
+        assert by_tag.len() == 1u64 && by_tag[0u64].id == l1
+        let by_src = lead_inbox(mut crm, "eddy", "google", "", 50i64)?
+        assert by_src.len() == 1u64 && by_src[0u64].id == l1
+        assert lead_inbox(mut crm, "eddy", "' OR 1=1 --", "", 50i64)?.is_empty()
+        assert lead_inbox(mut crm, "eddy", "", "x,webinar", 50i64)?.is_empty()
+
+        let conv = convert_lead_to_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: l1.clone(), amount_cents: 4200i64, next_step: "Call Ana at +1 555 0100" }, t0 + 10i64)?
+        assert conv.title == "Lead conversion" && conv.source == "lead_inbox" && conv.status == "open"
+        let inbox_after = lead_inbox(mut crm, "eddy", "", "", 50i64)?
+        assert inbox_after.len() == 1u64 && inbox_after[0u64].id == l2
+        let twice: Option<CrmDeal> = try convert_lead_to_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: l1.clone() }, t0 + 11i64)
+        assert twice is .None
+        let not_lead: Option<CrmDeal> = try convert_lead_to_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: tr.clone() }, t0 + 11i64)
+        assert not_lead is .None
+        let cross_lead: Option<CrmDeal> = try convert_lead_to_deal(mut crm, CrmDealInput { project_id: "stucky", contact_id: l2.clone() }, t0 + 11i64)
+        assert cross_lead is .None
+
+        let keep = sales_test_deal(mut crm, "eddy", l2.clone(), "", 100i64, "", 0i64, t0 + 12i64)?
+        let _ = set_deal_next_step(mut crm, "eddy", keep.id.clone(), "Email Bo", 0i64, t0 + 13i64)?
+        let _ = close_deal(mut crm, "eddy", conv.id.clone(), "lost", "Ana said budget is gone", t0 + 14i64)?
+        let _ = forget_contact(mut crm, "eddy", l1.clone(), t0 + 20i64)?
+        let scrubbed = get_deal(mut crm, "eddy", conv.id.clone())?
+        assert scrubbed.title == "[forgotten]" && scrubbed.next_step == "" && scrubbed.lost_reason == "[forgotten]" && scrubbed.contact_id == ""
+        assert scrubbed.amount_cents == 4200i64 && scrubbed.status == "lost"
+        assert deal_stage_history(mut crm, "eddy", conv.id.clone())?.len() == 2u64
+        let kept = get_deal(mut crm, "eddy", keep.id.clone())?
+        assert kept.next_step == "Email Bo" && kept.contact_id == l2
+        assert forget_contact_deals(mut crm, "stucky", l2.clone())? == 0i64
+        assert get_deal(mut crm, "eddy", keep.id.clone())?.title == "Deal 100"
+    }
+}
+
+test "crm sales http routes and mcp tools round-trip with project isolation" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let server = build_freewill_mcp_server()
+        let now_val = now_ms()
+
+        let tools: Vec<bloodkit.mcp.McpTool> = []
+        push_tools_crm_sales(mut tools)
+        assert tools.len() == 8u64
+        for t in tools { assert t.name.starts_with("freewill.crm_") && !t.money_gated }
+        let .Some(list_resp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else { assert false; return }
+        assert list_resp.contains("\"freewill.crm_forecast\"") && list_resp.contains("\"freewill.crm_deal_move\"")
+
+        let cid = sales_test_contact(mut crm, "eddy", "wire@example.com", "", now_val / 1000i64)?
+        let .Some(r1) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(2i64, "freewill.crm_deal_create", "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\",\"title\":\"Wire deal\",\"amount_cents\":12000,\"owner_id\":\"rep_a\"}")) else { assert false; return }
+        let (ok1, txt1) = mcp_extract_result(r1)
+        assert ok1
+        let did = json_get_str(txt1, "id", "")
+        assert did.starts_with("deal_")
+
+        let .Some(r2) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(3i64, "freewill.crm_deal_move", "{\"project_id\":\"eddy\",\"deal_id\":\"${did}\",\"stage_key\":\"proposal\"}")) else { assert false; return }
+        let (ok2, txt2) = mcp_extract_result(r2)
+        assert ok2 && json_get_str(txt2, "stage_key", "") == "proposal"
+        let .Some(r3) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(4i64, "freewill.crm_deal_move", "{\"project_id\":\"eddy\",\"deal_id\":\"${did}\",\"outcome\":\"lost\"}")) else { assert false; return }
+        let (ok3, txt3) = mcp_extract_result(r3)
+        assert !ok3 && txt3.contains("lost_reason")
+        let .Some(r4) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(5i64, "freewill.crm_deal_create", "{\"project_id\":\"stucky\",\"contact_id\":\"${cid}\",\"title\":\"Cross\"}")) else { assert false; return }
+        let (ok4, _) = mcp_extract_result(r4)
+        assert !ok4
+        let .Some(r5) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(6i64, "freewill.crm_deal_update", "{\"project_id\":\"eddy\",\"deal_id\":\"${did}\",\"next_step\":\"Send contract\",\"next_step_due_s\":1,\"owner_id\":\"rep_b\"}")) else { assert false; return }
+        let (ok5, txt5) = mcp_extract_result(r5)
+        assert ok5 && json_get_str(txt5, "owner_id", "") == "rep_b" && json_get_str(txt5, "next_step", "") == "Send contract"
+        let .Some(r6) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(7i64, "freewill.crm_deal_list", "{\"project_id\":\"eddy\",\"stale\":true}")) else { assert false; return }
+        let (ok6, txt6) = mcp_extract_result(r6)
+        assert ok6 && txt6.contains(did) && txt6.contains("overdue")
+        let .Some(r7) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(8i64, "freewill.crm_forecast", "{\"project_id\":\"eddy\"}")) else { assert false; return }
+        let (ok7, txt7) = mcp_extract_result(r7)
+        assert ok7 && json_get_i64(txt7, "weighted_cents", -1i64) == 7200i64
+        let .Some(r8) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(9i64, "freewill.crm_lead_inbox", "{\"project_id\":\"eddy\"}")) else { assert false; return }
+        let (ok8, txt8) = mcp_extract_result(r8)
+        assert ok8 && !txt8.contains(cid)
+        let .Some(r9) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(10i64, "freewill.crm_pipeline_list", "{\"project_id\":\"eddy\"}")) else { assert false; return }
+        let (ok9, txt9) = mcp_extract_result(r9)
+        assert ok9 && txt9.contains("pipe_default_eddy")
+
+        let cache = ServerCache {}
+        let get_req = HttpRequest { method: "GET", path: "/api/crm/deals", query: "project_id=eddy&id=${did}", body: "" }
+        let get_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, get_req, now_val)
+        assert get_res.status == 200u16 && get_res.body.contains("\"history\"") && get_res.body.contains("\"to_stage\":\"proposal\"")
+        let x_req = HttpRequest { method: "GET", path: "/api/crm/deals", query: "id=${did}", body: "", project_header: "stucky" }
+        assert route_http_cached_with_crm(mut ops, mut crm, mut cache, x_req, now_val).status == 404u16
+        let conflict = HttpRequest { method: "POST", path: "/api/crm/deals/win", query: "", body: "{\"project_id\":\"eddy\",\"deal_id\":\"${did}\"}", project_header: "stucky" }
+        assert route_http_cached_with_crm(mut ops, mut crm, mut cache, conflict, now_val).status == 403u16
+        let lose_req = HttpRequest { method: "POST", path: "/api/crm/deals/lose", query: "", body: "{\"project_id\":\"eddy\",\"deal_id\":\"${did}\"}" }
+        assert route_http_cached_with_crm(mut ops, mut crm, mut cache, lose_req, now_val).status == 400u16
+        let win_req = HttpRequest { method: "POST", path: "/api/crm/deals/win", query: "", body: "{\"project_id\":\"eddy\",\"deal_id\":\"${did}\"}" }
+        let win_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, win_req, now_val)
+        assert win_res.status == 200u16 && win_res.body.contains("\"status\":\"won\"")
+        let stage_closed = HttpRequest { method: "POST", path: "/api/crm/deals/stage", query: "", body: "{\"project_id\":\"eddy\",\"deal_id\":\"${did}\",\"stage_key\":\"lost\",\"lost_reason\":\"x\"}" }
+        assert route_http_cached_with_crm(mut ops, mut crm, mut cache, stage_closed, now_val).status == 409u16
+        let create_req = HttpRequest { method: "POST", path: "/api/crm/deals", query: "", body: "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\",\"title\":\"Neg\",\"amount_cents\":-5}" }
+        assert route_http_cached_with_crm(mut ops, mut crm, mut cache, create_req, now_val).status == 400u16
+        let pipe_req = HttpRequest {
+            method: "POST", path: "/api/crm/pipelines", query: "",
+            body: "{\"project_id\":\"eddy\",\"name\":\"Enterprise\",\"stages\":[{\"key\":\"discovery\",\"win_probability_pct\":20},{\"key\":\"won\",\"kind\":\"won\",\"win_probability_pct\":100},{\"key\":\"lost\",\"kind\":\"lost\",\"win_probability_pct\":0}]}",
+        }
+        let pipe_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, pipe_req, now_val)
+        assert pipe_res.status == 200u16 && pipe_res.body.contains("\"discovery\"")
+        let bad_pipe = HttpRequest { method: "POST", path: "/api/crm/pipelines", query: "", body: "{\"project_id\":\"eddy\",\"name\":\"NoStages\"}" }
+        assert route_http_cached_with_crm(mut ops, mut crm, mut cache, bad_pipe, now_val).status == 400u16
+        let fc_req = HttpRequest { method: "GET", path: "/api/crm/forecast", query: "project_id=eddy", body: "" }
+        let fc_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, fc_req, now_val)
+        assert fc_res.status == 200u16 && fc_res.body.contains("\"commit_cents\":12000") && fc_res.body.contains("\"win_rate_pct\"")
+        let leads_req = HttpRequest { method: "GET", path: "/api/crm/leads", query: "project_id=eddy", body: "" }
+        assert route_http_cached_with_crm(mut ops, mut crm, mut cache, leads_req, now_val).status == 200u16
+    }
+}
+
+@tag("bench")
+test "crm sales bench: forecast and stage move over 2000 deals in 3 pipelines" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1766000000i64
+        let stages: Vec<CrmPipelineStage> = [
+            CrmPipelineStage { key: "s1", win_probability_pct: 20i64 }, CrmPipelineStage { key: "s2", win_probability_pct: 50i64 },
+            CrmPipelineStage { key: "won", kind: "won", win_probability_pct: 100i64 }, CrmPipelineStage { key: "lost", kind: "lost" },
+        ]
+        let pipes: Vec<str> = [ensure_default_pipeline(mut crm, "bench", t0)?, create_pipeline(mut crm, "bench", "P2", stages.view_of(), t0)?.id, create_pipeline(mut crm, "bench", "P3", stages.view_of(), t0)?.id]
+        let contacts: Vec<str> = []
+        for i in 0i64..200i64 { contacts.push(sales_test_contact(mut crm, "bench", "b${i}@example.com", "", t0)?) }
+        let ids: Vec<str> = []
+        let seed_t = std.sys.Clock.wall().ns
+        for i in 0i64..2000i64 {
+            let d = create_deal(mut crm, CrmDealInput {
+                project_id: "bench", contact_id: contacts[(i % 200i64).to_u64()].clone(), title: "Bench ${i}", owner_id: "rep_${i % 7i64}",
+                pipeline_id: pipes[(i % 3i64).to_u64()].clone(), amount_cents: 1000i64 + i, expected_close_s: t0 + (i % 12i64) * 2592000i64,
+            }, t0)?
+            ids.push(d.id)
+        }
+        let seed_ms = (std.sys.Clock.wall().ns - seed_t) / 1000000i64
+        let mv_t = std.sys.Clock.wall().ns
+        for i in 0i64..300i64 {
+            let key = if i % 3i64 == 0i64 { if i % 2i64 == 0i64 { "demo" } else { "proposal" } } else if i % 2i64 == 0i64 { "s2" } else { "s1" }
+            let _ = move_deal_stage(mut crm, "bench", ids[i.to_u64()], key, "", t0 + 1i64)?
+        }
+        let mv_us = (std.sys.Clock.wall().ns - mv_t) / 300000i64
+        let fc_t = std.sys.Clock.wall().ns
+        let fc = sales_forecast(mut crm, "bench", "USD", t0 - 1i64, t0 + 1i64)?
+        for _ in 0i64..19i64 { let _ = sales_forecast(mut crm, "bench", "USD", t0 - 1i64, t0 + 1i64)? }
+        let fc_us = (std.sys.Clock.wall().ns - fc_t) / 20000i64
+        assert fc.open_count == 2000i64 && fc.by_close_month.len() == 12u64 && fc.by_owner.len() == 7u64
+        assert fc.open_amount_cents == 2000i64 * 1000i64 + 1999i64 * 1000i64
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("BENCH crm_sales seed_ms=${seed_ms} move_us=${mv_us} forecast_us=${fc_us}\n"))
+    }
+}
