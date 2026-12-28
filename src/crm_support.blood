@@ -4,24 +4,719 @@ namespace freewill
 // Customer Support: Tickets on Threads, SLA Timers, Macros & CSAT
 // ---------------------------------------------------------------------------
 
+@derive(Eq, Show)
+pub enum TicketStatus {
+    New,
+    Open,
+    Pending,
+    OnHold,
+    Solved,
+    Closed,
+}
+
+pub fn parse_ticket_status(raw: str) -> TicketStatus fails { CrmError } {
+    match ascii_lower(raw.trim()) {
+        "new" => .New
+        "open" => .Open
+        "pending" => .Pending
+        "on_hold" => .OnHold
+        "solved" => .Solved
+        "closed" => .Closed
+        _ => fail crm_err("invalid ticket status: ${raw} (expected new|open|pending|on_hold|solved|closed)")
+    }
+}
+
+pub fn ticket_status_str(s: TicketStatus) -> str {
+    match s {
+        .New => "new"
+        .Open => "open"
+        .Pending => "pending"
+        .OnHold => "on_hold"
+        .Solved => "solved"
+        .Closed => "closed"
+    }
+}
+
+pub fn can_transition_ticket(from: TicketStatus, to: TicketStatus) -> bool {
+    if from == to { return true }
+    match from {
+        .New => to != .Closed
+        .Open => to == .Pending || to == .OnHold || to == .Solved
+        .Pending => to == .Open || to == .OnHold || to == .Solved
+        .OnHold => to == .Open || to == .Pending || to == .Solved
+        .Solved => to == .Open || to == .Closed
+        .Closed => false
+    }
+}
+
+@derive(Eq, Show)
+pub enum TicketPriority {
+    Low,
+    Normal,
+    High,
+    Urgent,
+}
+
+pub fn parse_ticket_priority(raw: str) -> TicketPriority fails { CrmError } {
+    match ascii_lower(raw.trim()) {
+        "low" => .Low
+        "normal" => .Normal
+        "high" => .High
+        "urgent" => .Urgent
+        _ => fail crm_err("invalid ticket priority: ${raw} (expected low|normal|high|urgent)")
+    }
+}
+
+pub fn ticket_priority_str(p: TicketPriority) -> str {
+    match p {
+        .Low => "low"
+        .Normal => "normal"
+        .High => "high"
+        .Urgent => "urgent"
+    }
+}
+
+priv fn ticket_priority_rank(p: TicketPriority) -> i64 {
+    match p {
+        .Low => 0i64
+        .Normal => 1i64
+        .High => 2i64
+        .Urgent => 3i64
+    }
+}
+
+pub fn default_sla_mins(p: TicketPriority) -> (i64, i64) {
+    match p {
+        .Low => (1440i64, 7200i64)
+        .Normal => (480i64, 2880i64)
+        .High => (120i64, 1440i64)
+        .Urgent => (30i64, 240i64)
+    }
+}
+
+priv fn is_paused_status(status: str) -> bool {
+    status == "pending" || status == "on_hold"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmTicket {
+    pub id: str
+    pub project_id: str
+    pub contact_id: str
+    pub thread_id: str = ""
+    pub subject: str = ""
+    pub category: str = "general"
+    pub status: str = "new"
+    pub priority: str = "normal"
+    pub assignee_id: str = ""
+    pub external_ref: str = ""
+    pub tags_csv: str = ""
+    pub money_gated: bool = false
+    pub auto_heal_allowed: bool = true
+    pub approval_id: str = ""
+    pub feedback_id: str = ""
+    pub first_response_due_s: i64 = 0i64
+    pub resolution_due_s: i64 = 0i64
+    pub first_responded_s: i64 = 0i64
+    pub solved_s: i64 = 0i64
+    pub closed_s: i64 = 0i64
+    pub paused_s: i64 = 0i64
+    pub paused_since_s: i64 = 0i64
+    pub sla_first_response_breached: bool = false
+    pub sla_resolution_breached: bool = false
+    pub csat_score: i64 = 0i64
+    pub csat_comment: str = ""
+    pub csat_s: i64 = 0i64
+    pub created_s: i64 = 0i64
+    pub updated_s: i64 = 0i64
+    pub idempotent_replay: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmTicketInput {
+    pub project_id: str = ""
+    pub contact_id: str = ""
+    pub thread_id: str = ""
+    pub channel: str = ""
+    pub body_text: str = ""
+    pub external_thread_id: str = ""
+    pub external_id: str = ""
+    pub subject: str = ""
+    pub category: str = ""
+    pub priority: str = ""
+    pub assignee_id: str = ""
+    pub external_ref: str = ""
+    pub tags_csv: str = ""
+    pub money_gated: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmTicketFilter {
+    pub project_id: str = ""
+    pub status: str = ""
+    pub priority: str = ""
+    pub assignee_id: str = ""
+    pub contact_id: str = ""
+    pub breached_only: bool = false
+    pub limit: i64 = 50i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmTicketChange {
+    pub status: str = ""
+    pub priority: str = ""
+    pub assignee_id: str = ""
+    pub set_assignee: bool = false
+    pub add_tags: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmTicketUpdateResult {
+    pub ok: bool = true
+    pub ticket: CrmTicket
+    pub money_gated: bool = false
+    pub auto_heal_allowed: bool = true
+    pub approval_id: str = ""
+    pub reason: str = "updated"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmTicketReplyResult {
+    pub ok: bool = true
+    pub ticket: CrmTicket
+    pub message: CrmMessage
+    pub reopened: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmSlaPolicy {
+    pub project_id: str
+    pub priority: str
+    pub first_response_mins: i64 = 0i64
+    pub resolution_mins: i64 = 0i64
+    pub is_default: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmSlaScanResult {
+    pub ok: bool = true
+    pub project_id: str
+    pub now_s: i64 = 0i64
+    pub window_s: i64 = 0i64
+    pub newly_breached: i64 = 0i64
+    pub breached: Vec<CrmTicket>
+    pub due_soon: Vec<CrmTicket>
+}
+
+// ---------------------------------------------------------------------------
+// Schema (fw_tickets, fw_sla_policies, fw_macros)
+// ---------------------------------------------------------------------------
+
 pub fn init_crm_support_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("SELECT 1")?
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_tickets','fw_sla_policies','fw_macros')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 3i64 {
+        return
+    }
+    let ddl = """
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS fw_tickets (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT 'general',
+            status TEXT NOT NULL DEFAULT 'new',
+            priority TEXT NOT NULL DEFAULT 'normal',
+            priority_rank INTEGER NOT NULL DEFAULT 1,
+            assignee_id TEXT NOT NULL DEFAULT '',
+            external_ref TEXT NOT NULL DEFAULT '',
+            tags_csv TEXT NOT NULL DEFAULT '',
+            money_gated INTEGER NOT NULL DEFAULT 0,
+            approval_id TEXT NOT NULL DEFAULT '',
+            feedback_id TEXT NOT NULL DEFAULT '',
+            first_response_due_s INTEGER NOT NULL DEFAULT 0,
+            resolution_due_s INTEGER NOT NULL DEFAULT 0,
+            first_responded_s INTEGER NOT NULL DEFAULT 0,
+            solved_s INTEGER NOT NULL DEFAULT 0,
+            closed_s INTEGER NOT NULL DEFAULT 0,
+            paused_s INTEGER NOT NULL DEFAULT 0,
+            paused_since_s INTEGER NOT NULL DEFAULT 0,
+            sla_fr_breached INTEGER NOT NULL DEFAULT 0,
+            sla_res_breached INTEGER NOT NULL DEFAULT 0,
+            csat_score INTEGER NOT NULL DEFAULT 0,
+            csat_comment TEXT NOT NULL DEFAULT '',
+            csat_s INTEGER NOT NULL DEFAULT 0,
+            created_s INTEGER NOT NULL DEFAULT 0,
+            updated_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_tickets_ext_ref ON fw_tickets(project_id, external_ref) WHERE external_ref != '';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_tickets_thread_active ON fw_tickets(project_id, thread_id) WHERE status != 'closed' AND thread_id != '';
+        CREATE INDEX IF NOT EXISTS idx_crm_tickets_queue ON fw_tickets(project_id, status, priority_rank DESC, resolution_due_s ASC);
+        CREATE INDEX IF NOT EXISTS idx_crm_tickets_sla_fr ON fw_tickets(project_id, sla_fr_breached, first_responded_s, first_response_due_s);
+        CREATE INDEX IF NOT EXISTS idx_crm_tickets_sla_res ON fw_tickets(project_id, sla_res_breached, resolution_due_s);
+        CREATE INDEX IF NOT EXISTS idx_crm_tickets_contact ON fw_tickets(project_id, contact_id, created_s DESC);
+        CREATE INDEX IF NOT EXISTS idx_crm_tickets_csat ON fw_tickets(project_id, csat_s) WHERE csat_score > 0;
+
+        CREATE TABLE IF NOT EXISTS fw_sla_policies (
+            project_id TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            first_response_mins INTEGER NOT NULL,
+            resolution_mins INTEGER NOT NULL,
+            updated_s INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, priority)
+        );
+
+        CREATE TABLE IF NOT EXISTS fw_macros (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            body_template TEXT NOT NULL DEFAULT '',
+            set_status TEXT NOT NULL DEFAULT '',
+            set_priority TEXT NOT NULL DEFAULT '',
+            add_tags TEXT NOT NULL DEFAULT '',
+            created_s INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (project_id, name)
+        );
+        COMMIT;
+    """
+    let _ = db.exec(ddl)?
 }
 
-pub fn route_crm_support(
-    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    if !req.path.starts_with("/api/crm/tickets") { return .None }
-    .None
+// ---------------------------------------------------------------------------
+// Ticket Rows, Lookup & Queue Listing
+// ---------------------------------------------------------------------------
+
+pub fn ticket_cols() -> str {
+    "id, project_id, contact_id, thread_id, subject, category, status, priority, assignee_id, external_ref, tags_csv, money_gated, approval_id, feedback_id, first_response_due_s, resolution_due_s, first_responded_s, solved_s, closed_s, paused_s, paused_since_s, sla_fr_breached, sla_res_breached, csat_score, csat_comment, csat_s, created_s, updated_s"
 }
 
-pub fn push_tools_crm_support(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    let _ = tools.len()
+pub fn ticket_from_row(r: bsqlite.OutRow) -> CrmTicket {
+    let gated = row_i64(r, 11u64) != 0i64
+    CrmTicket {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), contact_id: row_str(r, 2u64),
+        thread_id: row_str(r, 3u64), subject: row_str(r, 4u64), category: row_str(r, 5u64),
+        status: row_str(r, 6u64), priority: row_str(r, 7u64), assignee_id: row_str(r, 8u64),
+        external_ref: row_str(r, 9u64), tags_csv: row_str(r, 10u64),
+        money_gated: gated, auto_heal_allowed: !gated,
+        approval_id: row_str(r, 12u64), feedback_id: row_str(r, 13u64),
+        first_response_due_s: row_i64(r, 14u64), resolution_due_s: row_i64(r, 15u64),
+        first_responded_s: row_i64(r, 16u64), solved_s: row_i64(r, 17u64), closed_s: row_i64(r, 18u64),
+        paused_s: row_i64(r, 19u64), paused_since_s: row_i64(r, 20u64),
+        sla_first_response_breached: row_i64(r, 21u64) != 0i64,
+        sla_resolution_breached: row_i64(r, 22u64) != 0i64,
+        csat_score: row_i64(r, 23u64), csat_comment: row_str(r, 24u64), csat_s: row_i64(r, 25u64),
+        created_s: row_i64(r, 26u64), updated_s: row_i64(r, 27u64),
+    }
 }
 
-pub fn dispatch_mcp_crm_support(
-    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
-) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if !name.starts_with("freewill.crm_ticket") { return .None }
-    .None
+pub fn get_ticket(
+    mut db: bsqlite.Database,
+    project_id: str,
+    ticket_id: str,
+) -> CrmTicket needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let tid = ticket_id.trim()
+    if tid.is_empty() { fail crm_err("ticket_id is required") }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(tid)]
+    let rs = db.query_params("SELECT ${ticket_cols()} FROM fw_tickets WHERE project_id = ?1 AND id = ?2 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "ticket not found for project") }
+    ticket_from_row(rs.rows[0u64])
+}
+
+priv fn ticket_status_clause(status: str) -> str fails { CrmError } {
+    if status.is_empty() { return "" }
+    if status == "active" { return " AND status IN ('new','open','pending','on_hold')" }
+    let _ = parse_ticket_status(status)?
+    " AND status = ?2"
+}
+
+pub fn list_tickets(
+    mut db: bsqlite.Database,
+    f: CrmTicketFilter,
+) -> Vec<CrmTicket> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = f.project_id.trim()
+    validate_crm_project(proj)?
+    let status = ascii_lower(f.status.trim())
+    let prio = if f.priority.trim().is_empty() { "" } else { ticket_priority_str(parse_ticket_priority(f.priority)?) }
+    let assignee = crm_clean_text(f.assignee_id, 128u64)
+    let cid = f.contact_id.trim()
+    let lim = if f.limit <= 0i64 { 50i64 } else if f.limit > 200i64 { 200i64 } else { f.limit }
+    let sql = std.bytes.Bytes.with_capacity(640u64)
+    sql.push_str("SELECT ${ticket_cols()} FROM fw_tickets WHERE project_id = ?1")
+    sql.push_str(ticket_status_clause(status.clone())?)
+    if !prio.is_empty() { sql.push_str(" AND priority = ?3") }
+    if !assignee.is_empty() { sql.push_str(" AND assignee_id = ?4") }
+    if !cid.is_empty() { sql.push_str(" AND contact_id = ?5") }
+    if f.breached_only { sql.push_str(" AND (sla_fr_breached = 1 OR sla_res_breached = 1)") }
+    sql.push_str(" ORDER BY priority_rank DESC, resolution_due_s ASC, created_s ASC LIMIT ?6")
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(proj), sql_text(status), sql_text(prio), sql_text(assignee), sql_text(cid), sql_int(lim),
+    ]
+    tickets_query(mut db, std.bytes.Bytes.into_str_lossy(move sql), p.view_of())?
+}
+
+pub fn tickets_query(mut db: bsqlite.Database, sql: str, p: [bsqlite.OwnedVal]) -> Vec<CrmTicket> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(sql, p)?
+    let out: Vec<CrmTicket> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(ticket_from_row(r)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SLA Policies & Timer Math (Pending/On-Hold Pause the Resolution Clock)
+// ---------------------------------------------------------------------------
+
+pub fn effective_sla_policy(
+    mut db: bsqlite.Database,
+    proj: str,
+    p: TicketPriority,
+) -> CrmSlaPolicy needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ps = ticket_priority_str(p)
+    let q: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(ps.clone())]
+    let rs = db.query_params("SELECT first_response_mins, resolution_mins FROM fw_sla_policies WHERE project_id = ?1 AND priority = ?2 LIMIT 1", q.view_of())?
+    if !rs.rows.is_empty() {
+        return CrmSlaPolicy {
+            project_id: proj.clone(), priority: ps, first_response_mins: row_i64(rs.rows[0u64], 0u64),
+            resolution_mins: row_i64(rs.rows[0u64], 1u64), is_default: false,
+        }
+    }
+    let (fr, res) = default_sla_mins(p)
+    CrmSlaPolicy { project_id: proj.clone(), priority: ps, first_response_mins: fr, resolution_mins: res, is_default: true }
+}
+
+pub fn list_sla_policies(
+    mut db: bsqlite.Database,
+    project_id: str,
+) -> Vec<CrmSlaPolicy> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let proj = project_id.trim()
+    let prios: Vec<TicketPriority> = [.Low, .Normal, .High, .Urgent]
+    let out: Vec<CrmSlaPolicy> = []
+    for p in prios { out.push(effective_sla_policy(mut db, proj.clone(), p)?) }
+    out
+}
+
+pub fn set_sla_policy(
+    mut db: bsqlite.Database,
+    project_id: str,
+    priority_raw: str,
+    first_response_mins: i64,
+    resolution_mins: i64,
+    now_s: i64,
+) -> CrmSlaPolicy needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let ps = ticket_priority_str(parse_ticket_priority(priority_raw)?)
+    let max_mins = 60i64 * 24i64 * 90i64
+    if first_response_mins < 1i64 || first_response_mins > max_mins || resolution_mins < 1i64 || resolution_mins > max_mins {
+        fail crm_err("sla minutes must be between 1 and ${max_mins}")
+    }
+    if first_response_mins > resolution_mins {
+        fail crm_err("first_response_mins must not exceed resolution_mins")
+    }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(project_id.trim()), sql_text(ps.clone()), sql_int(first_response_mins), sql_int(resolution_mins), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_sla_policies (project_id, priority, first_response_mins, resolution_mins, updated_s) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project_id, priority) DO UPDATE SET first_response_mins=excluded.first_response_mins, resolution_mins=excluded.resolution_mins, updated_s=excluded.updated_s",
+        p.view_of(),
+    )?
+    CrmSlaPolicy { project_id: project_id.trim(), priority: ps, first_response_mins: first_response_mins, resolution_mins: resolution_mins, is_default: false }
+}
+
+pub fn apply_ticket_status(t: CrmTicket, to: TicketStatus, now_s: i64) -> CrmTicket {
+    let next = t.clone()
+    let to_s = ticket_status_str(to)
+    let was_paused = is_paused_status(t.status)
+    let will_pause = is_paused_status(to_s)
+    if was_paused && !will_pause && t.paused_since_s > 0i64 {
+        let d = std.num.max(0i64, now_s - t.paused_since_s)
+        next.paused_s = t.paused_s + d
+        next.resolution_due_s = t.resolution_due_s + d
+        next.paused_since_s = 0i64
+    }
+    if !was_paused && will_pause { next.paused_since_s = now_s }
+    if to == .Solved && t.status != "solved" {
+        next.solved_s = now_s
+        if now_s > next.resolution_due_s { next.sla_resolution_breached = true }
+    }
+    if to == .Closed && t.status != "closed" { next.closed_s = now_s }
+    if to == .Open && t.status == "solved" {
+        next.solved_s = 0i64
+        next.approval_id = ""
+    }
+    next.status = to_s
+    next.updated_s = now_s
+    next
+}
+
+priv fn apply_ticket_priority(t: CrmTicket, p: TicketPriority, pol: CrmSlaPolicy, now_s: i64) -> CrmTicket {
+    let next = t.clone()
+    next.priority = ticket_priority_str(p)
+    next.first_response_due_s = t.created_s + pol.first_response_mins * 60i64
+    next.resolution_due_s = t.created_s + pol.resolution_mins * 60i64 + t.paused_s
+    next.updated_s = now_s
+    next
+}
+
+priv fn ticket_category(raw: str) -> str {
+    let s = ascii_lower(crm_clean_text(raw, 48u64))
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('_')
+        }
+    }
+    let slug = std.bytes.Bytes.into_str_lossy(move out)
+    if slug.is_empty() { "general" } else { slug }
+}
+
+// ---------------------------------------------------------------------------
+// Opening Tickets on Threads (Existing Thread or First Inbound Message)
+// ---------------------------------------------------------------------------
+
+priv fn resolve_ticket_thread(
+    mut db: bsqlite.Database,
+    proj: str,
+    cid: str,
+    inp: CrmTicketInput,
+    now_s: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let tid = inp.thread_id.trim()
+    if !tid.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(tid.clone())]
+        let rs = db.query_params("SELECT contact_id FROM fw_threads WHERE project_id = ?1 AND id = ?2 LIMIT 1", p.view_of())?
+        if rs.rows.is_empty() { fail crm_err_code(404u16, "thread not found for project") }
+        if row_str(rs.rows[0u64], 0u64) != cid { fail crm_err_code(403u16, "thread belongs to another contact") }
+        return tid
+    }
+    if inp.channel.trim().is_empty() || inp.body_text.trim().is_empty() {
+        fail crm_err("thread_id or channel+body_text (first inbound message) is required")
+    }
+    let m = ingest_channel_message(mut db, proj, cid, inp.channel, "inbound", inp.body_text, inp.external_thread_id, inp.external_id, now_s)?
+    m.thread.id
+}
+
+priv fn active_ticket_on_thread(
+    mut db: bsqlite.Database,
+    proj: str,
+    thread_id: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(thread_id)]
+    let rs = db.query_params("SELECT id FROM fw_tickets WHERE project_id = ?1 AND thread_id = ?2 AND status != 'closed' LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { "" } else { row_str(rs.rows[0u64], 0u64) }
+}
+
+priv fn insert_ticket_row(mut db: bsqlite.Database, t: CrmTicket, rank: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(t.id.clone()), sql_text(t.project_id.clone()), sql_text(t.contact_id.clone()), sql_text(t.thread_id.clone()),
+        sql_text(t.subject.clone()), sql_text(t.category.clone()), sql_text(t.status.clone()), sql_text(t.priority.clone()),
+        sql_int(rank), sql_text(t.assignee_id.clone()), sql_text(t.external_ref.clone()), sql_text(t.tags_csv.clone()),
+        sql_int(if t.money_gated { 1i64 } else { 0i64 }), sql_int(t.first_response_due_s), sql_int(t.resolution_due_s),
+        sql_int(t.created_s), sql_int(t.updated_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_tickets (id, project_id, contact_id, thread_id, subject, category, status, priority, priority_rank, assignee_id, external_ref, tags_csv, money_gated, first_response_due_s, resolution_due_s, created_s, updated_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+        p.view_of(),
+    )?
+}
+
+priv fn replay_ticket_ref(
+    mut db: bsqlite.Database,
+    proj: str,
+    cid: str,
+    ext_ref: str,
+) -> Option<CrmTicket> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    if ext_ref.is_empty() { return .None }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(ext_ref)]
+    let found = tickets_query(mut db, "SELECT ${ticket_cols()} FROM fw_tickets WHERE project_id = ?1 AND external_ref = ?2 LIMIT 1", p.view_of())?
+    if found.is_empty() { return .None }
+    let replay = found[0u64].clone()
+    if replay.contact_id != cid { fail crm_err_code(409u16, "external_ref already used by another contact") }
+    replay.idempotent_replay = true
+    .Some(replay)
+}
+
+priv fn ticket_subject(subject: str, body_text: str) -> str fails { CrmError } {
+    let s = crm_clean_text(subject, 240u64)
+    if !s.is_empty() { return s }
+    let b = crm_clean_text(body_text, 120u64)
+    if b.is_empty() { fail crm_err("subject is required") }
+    b
+}
+
+pub fn open_ticket(
+    mut db: bsqlite.Database,
+    inp: CrmTicketInput,
+    now_s: i64,
+) -> CrmTicket needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = inp.project_id.trim()
+    validate_crm_project(proj)?
+    let cid = inp.contact_id.trim()
+    if !contact_exists(mut db, proj.clone(), cid.clone())? { fail crm_err_code(404u16, "contact not found for project") }
+    let ext_ref = crm_clean_text(inp.external_ref, 160u64)
+    if replay_ticket_ref(mut db, proj.clone(), cid.clone(), ext_ref.clone())? is .Some(t) { return t }
+    let subject = ticket_subject(inp.subject, inp.body_text)?
+    let category = ticket_category(inp.category)
+    let prio = if inp.priority.trim().is_empty() { TicketPriority.Normal } else { parse_ticket_priority(inp.priority)? }
+    let pol = effective_sla_policy(mut db, proj.clone(), prio)?
+    let thread_id = resolve_ticket_thread(mut db, proj.clone(), cid.clone(), inp.clone(), now_s)?
+    let existing = active_ticket_on_thread(mut db, proj.clone(), thread_id.clone())?
+    if !existing.is_empty() { fail crm_err_code(409u16, "thread already has an active ticket: ${existing}") }
+    let gated = inp.money_gated || category == "billing" || category == "refund"
+        || contains_four_stops_signal(category) || contains_four_stops_signal(subject)
+    let t = CrmTicket {
+        id: make_id("tkt"), project_id: proj.clone(), contact_id: cid.clone(), thread_id: thread_id,
+        subject: subject, category: category, status: "new", priority: ticket_priority_str(prio),
+        assignee_id: crm_clean_text(inp.assignee_id, 128u64), external_ref: ext_ref,
+        tags_csv: crm_merge_tags_csv("", inp.tags_csv), money_gated: gated, auto_heal_allowed: !gated,
+        first_response_due_s: now_s + pol.first_response_mins * 60i64,
+        resolution_due_s: now_s + pol.resolution_mins * 60i64,
+        created_s: now_s, updated_s: now_s,
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        insert_ticket_row(mut db, t.clone(), ticket_priority_rank(prio))?
+        let _ = crm_append_timeline(mut db, proj.clone(), cid.clone(), "ticket_opened", "${t.id} ${t.priority} ${t.category}", "{\"ticket_id\":\"${t.id}\",\"thread_id\":\"${t.thread_id}\"}", now_s)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// Updates: Status State Machine, Priority/SLA Recompute, Assignment & Money Lock
+// ---------------------------------------------------------------------------
+
+pub fn persist_ticket_state(
+    mut db: bsqlite.Database,
+    t: CrmTicket,
+    events: [(str, str)],
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let rank = ticket_priority_rank(parse_ticket_priority(t.priority)?)
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(t.status.clone()), sql_text(t.priority.clone()), sql_int(rank), sql_text(t.assignee_id.clone()),
+        sql_text(t.tags_csv.clone()), sql_text(t.approval_id.clone()), sql_int(t.first_response_due_s), sql_int(t.resolution_due_s),
+        sql_int(t.first_responded_s), sql_int(t.solved_s), sql_int(t.closed_s), sql_int(t.paused_s), sql_int(t.paused_since_s),
+        sql_int(if t.sla_first_response_breached { 1i64 } else { 0i64 }), sql_int(if t.sla_resolution_breached { 1i64 } else { 0i64 }),
+        sql_int(t.updated_s), sql_text(t.project_id.clone()), sql_text(t.id.clone()),
+    ]
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE fw_tickets SET status=?1, priority=?2, priority_rank=?3, assignee_id=?4, tags_csv=?5, approval_id=?6, first_response_due_s=?7, resolution_due_s=?8, first_responded_s=?9, solved_s=?10, closed_s=?11, paused_s=?12, paused_since_s=?13, sla_fr_breached=?14, sla_res_breached=?15, updated_s=?16 WHERE project_id=?17 AND id=?18",
+            p.view_of(),
+        )?
+        for ev in events {
+            let (kind, summary) = ev
+            let _ = crm_append_timeline(mut db, t.project_id.clone(), t.contact_id.clone(), kind, "${t.id} ${summary}", "{\"ticket_id\":\"${t.id}\"}", t.updated_s)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
+
+priv fn ops_approval_status(
+    mut ops_db: bsqlite.Database,
+    project_id: str,
+    approval_id: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if approval_id.is_empty() { return "" }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(approval_id), sql_text(project_id)]
+    let rs = ops_db.query_params("SELECT status FROM fw_approvals WHERE id = ?1 AND project_id = ?2 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { "" } else { row_str(rs.rows[0u64], 0u64) }
+}
+
+priv fn request_solve_approval(
+    mut ops_db: bsqlite.Database,
+    t: CrmTicket,
+    now_s: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if ops_approval_status(mut ops_db, t.project_id.clone(), t.approval_id.clone())? == "pending" {
+        return t.approval_id.clone()
+    }
+    let safe_title = sanitize_text("CRM ticket solve ${t.id} (${t.category})", 160u64)
+    let safe_detail = sanitize_text("category=${t.category} priority=${t.priority}", 240u64)
+    create_pending_approval(mut ops_db, t.project_id.clone(), t.id.clone(), "crm_ticket_solve", safe_title, safe_detail, now_s * 1000i64)?
+}
+
+pub fn change_events(cur: CrmTicket, next: CrmTicket) -> Vec<(str, str)> {
+    let evs: Vec<(str, str)> = []
+    if cur.status != next.status { evs.push(("ticket_status", "${cur.status}->${next.status}")) }
+    if cur.priority != next.priority { evs.push(("ticket_priority", "${cur.priority}->${next.priority}")) }
+    if cur.assignee_id != next.assignee_id { evs.push(("ticket_assigned", "assignee=${next.assignee_id}")) }
+    evs
+}
+
+pub fn update_ticket(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    project_id: str,
+    ticket_id: str,
+    ch: CrmTicketChange,
+    now_s: i64,
+) -> CrmTicketUpdateResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let cur = get_ticket(mut crm_db, project_id, ticket_id)?
+    let next = cur.clone()
+    if !ch.priority.trim().is_empty() {
+        let p = parse_ticket_priority(ch.priority)?
+        next = apply_ticket_priority(next, p, effective_sla_policy(mut crm_db, cur.project_id.clone(), p)?, now_s)
+    }
+    if ch.set_assignee { next.assignee_id = crm_clean_text(ch.assignee_id, 128u64) }
+    if !ch.add_tags.trim().is_empty() { next.tags_csv = crm_merge_tags_csv(next.tags_csv, ch.add_tags) }
+    let reason = "updated"
+    if !ch.status.trim().is_empty() {
+        let to = parse_ticket_status(ch.status)?
+        let from = parse_ticket_status(cur.status)?
+        if !can_transition_ticket(from, to) {
+            fail crm_err_code(409u16, "invalid ticket transition: ${cur.status} -> ${ticket_status_str(to)}")
+        }
+        let needs_lock = to == .Solved && from != .Solved && cur.money_gated
+            && ops_approval_status(mut ops_db, cur.project_id.clone(), cur.approval_id.clone())? != "approved"
+        if needs_lock {
+            next.approval_id = request_solve_approval(mut ops_db, cur.clone(), now_s)?
+            reason = "four_stops_approval_required"
+        } else {
+            next = apply_ticket_status(next, to, now_s)
+        }
+    }
+    next.updated_s = now_s
+    persist_ticket_state(mut crm_db, next.clone(), change_events(cur, next.clone()).view_of())?
+    CrmTicketUpdateResult {
+        ok: reason != "four_stops_approval_required", ticket: next.clone(), money_gated: next.money_gated, auto_heal_allowed: !next.money_gated,
+        approval_id: next.approval_id.clone(), reason: reason,
+    }
+}
+
+pub fn approve_ticket_solve(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    project_id: str,
+    ticket_id: str,
+    approval_token: str,
+    decided_by: str,
+    now_ms_val: i64,
+) -> CrmTicketUpdateResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let t = get_ticket(mut crm_db, project_id, ticket_id)?
+    if !t.money_gated { fail crm_err("ticket is not money_gated; solve it with a status update") }
+    if t.approval_id.is_empty() { fail crm_err_code(409u16, "ticket has no pending solve approval") }
+    let apr = try {
+        decide_approval(mut ops_db, t.approval_id.clone(), "approved", approval_token, decided_by, now_ms_val)?
+    } catch {
+        Gen3Error { message } => fail crm_err_code(403u16, message)
+        _ => ?
+    }
+    if apr.status != "approved" { fail crm_err_code(403u16, "approval was not granted") }
+    let res = update_ticket(mut ops_db, mut crm_db, t.project_id, t.id, CrmTicketChange { status: "solved" }, now_ms_val / 1000i64)?
+    res.reason = "approved_and_solved"
+    res
 }

@@ -1,0 +1,666 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Customer Support: Macros, CSAT, Feedback Links, HTTP Routes & MCP Tools
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CrmMacro {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub body_template: str = ""
+    pub set_status: str = ""
+    pub set_priority: str = ""
+    pub add_tags: str = ""
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmMacroApplyResult {
+    pub ok: bool = true
+    pub macro_id: str
+    pub rendered_text: str = ""
+    pub sent: bool = false
+    pub update: CrmTicketUpdateResult
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmCsatSummary {
+    pub ok: bool = true
+    pub project_id: str
+    pub assignee_id: str = ""
+    pub since_s: i64 = 0i64
+    pub until_s: i64 = 0i64
+    pub count: i64 = 0i64
+    pub avg_score: Option<f64>
+    pub satisfied_pct: Option<f64>
+    pub dist: Vec<i64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmTicketFeedbackResult {
+    pub ok: bool = true
+    pub ticket_id: str
+    pub feedback_id: str
+    pub idempotent_replay: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CrmTicketListResp { pub ok: bool = true, pub tickets: Vec<CrmTicket>, pub count: i64 = 0i64 }
+
+@derive(std.Json, Eq, Show)
+priv struct CrmMacroListResp { pub ok: bool = true, pub macros: Vec<CrmMacro> }
+
+@derive(std.Json, Eq, Show)
+priv struct CrmSlaPolicyListResp { pub ok: bool = true, pub policies: Vec<CrmSlaPolicy> }
+
+// ---------------------------------------------------------------------------
+// Macro Rendering: Single-Pass Allow-Listed {{placeholder}} Substitution
+// ---------------------------------------------------------------------------
+
+const MACRO_KEY_MAX: u64 = 64u64
+
+priv fn first_name_of(full_name: str) -> str {
+    let s = full_name.trim()
+    for i in 0u64..s.len() {
+        if s.byte(i) == ' ' { return s[0u64..i].clone() }
+    }
+    s
+}
+
+priv fn macro_value(key: str, t: CrmTicket, full_name: str) -> Option<str> {
+    match key {
+        "contact.first_name" => .Some(first_name_of(full_name))
+        "contact.full_name" => .Some(full_name.trim())
+        "ticket.id" => .Some(t.id.clone())
+        "ticket.subject" => .Some(t.subject.clone())
+        "ticket.status" => .Some(t.status.clone())
+        "ticket.priority" => .Some(t.priority.clone())
+        "ticket.assignee_id" => .Some(t.assignee_id.clone())
+        _ => .None
+    }
+}
+
+priv fn placeholder_end(tpl: str, start: u64) -> u64 {
+    let n = tpl.len()
+    let stop = std.num.min(n, start + MACRO_KEY_MAX + 2u64)
+    let i = start
+    while i + 1u64 < stop {
+        if tpl.byte(i) == '}' && tpl.byte(i + 1u64) == '}' { return i }
+        i += 1u64
+    }
+    n
+}
+
+pub fn render_macro_template(tpl: str, t: CrmTicket, full_name: str) -> (str, i64) {
+    let n = tpl.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    let unknown = 0i64
+    let i = 0u64
+    while i < n {
+        if i + 1u64 < n && tpl.byte(i) == '{' && tpl.byte(i + 1u64) == '{' {
+            let end = placeholder_end(tpl, i + 2u64)
+            if end < n {
+                match macro_value(tpl[i + 2u64..end].trim(), t.clone(), full_name.clone()) {
+                    .Some(v) => out.push_str(v)
+                    .None => { unknown += 1i64 }
+                }
+                i = end + 2u64
+                continue
+            }
+        }
+        out.push_byte(tpl.byte(i))
+        i += 1u64
+    }
+    (std.bytes.Bytes.into_str_lossy(move out), unknown)
+}
+
+// ---------------------------------------------------------------------------
+// Macros (Render + Field Changes Only; Nothing Is Sent)
+// ---------------------------------------------------------------------------
+
+priv fn macro_cols() -> str { "id, project_id, name, body_template, set_status, set_priority, add_tags, created_s" }
+
+priv fn macro_from_row(r: bsqlite.OutRow) -> CrmMacro {
+    CrmMacro {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), name: row_str(r, 2u64), body_template: row_str(r, 3u64),
+        set_status: row_str(r, 4u64), set_priority: row_str(r, 5u64), add_tags: row_str(r, 6u64), created_s: row_i64(r, 7u64),
+    }
+}
+
+pub fn create_macro(
+    mut db: bsqlite.Database,
+    project_id: str,
+    name: str,
+    body_template: str,
+    set_status: str,
+    set_priority: str,
+    add_tags: str,
+    now_s: i64,
+) -> CrmMacro needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let clean_name = crm_clean_text(name, 120u64)
+    if clean_name.is_empty() { fail crm_err("macro name is required") }
+    let body = crm_clean_text(body_template, 4096u64)
+    let (_, unknown) = render_macro_template(body.clone(), CrmTicket { id: "", project_id: "", contact_id: "" }, "")
+    if unknown > 0i64 { fail crm_err("macro body_template has ${unknown} unknown placeholder(s)") }
+    let st = if set_status.trim().is_empty() { "" } else { ticket_status_str(parse_ticket_status(set_status)?) }
+    let pr = if set_priority.trim().is_empty() { "" } else { ticket_priority_str(parse_ticket_priority(set_priority)?) }
+    let m = CrmMacro {
+        id: make_id("mac"), project_id: project_id.trim(), name: clean_name, body_template: body,
+        set_status: st, set_priority: pr, add_tags: crm_merge_tags_csv("", add_tags), created_s: now_s,
+    }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(m.id.clone()), sql_text(m.project_id.clone()), sql_text(m.name.clone()), sql_text(m.body_template.clone()),
+        sql_text(m.set_status.clone()), sql_text(m.set_priority.clone()), sql_text(m.add_tags.clone()), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_macros (${macro_cols()}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(project_id, name) DO UPDATE SET body_template=excluded.body_template, set_status=excluded.set_status, set_priority=excluded.set_priority, add_tags=excluded.add_tags",
+        p.view_of(),
+    )?
+    let q: Vec<bsqlite.OwnedVal> = [sql_text(m.project_id.clone()), sql_text(m.name.clone())]
+    let rs = db.query_params("SELECT ${macro_cols()} FROM fw_macros WHERE project_id = ?1 AND name = ?2 LIMIT 1", q.view_of())?
+    if rs.rows.is_empty() { return m }
+    macro_from_row(rs.rows[0u64])
+}
+
+pub fn list_macros(mut db: bsqlite.Database, project_id: str) -> Vec<CrmMacro> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim())]
+    let rs = db.query_params("SELECT ${macro_cols()} FROM fw_macros WHERE project_id = ?1 ORDER BY name ASC LIMIT 200", p.view_of())?
+    let out: Vec<CrmMacro> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(macro_from_row(r)) }
+    out
+}
+
+pub fn get_macro(mut db: bsqlite.Database, project_id: str, macro_id: str) -> CrmMacro needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(macro_id.trim())]
+    let rs = db.query_params("SELECT ${macro_cols()} FROM fw_macros WHERE project_id = ?1 AND id = ?2 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "macro not found for project") }
+    macro_from_row(rs.rows[0u64])
+}
+
+pub fn apply_macro(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    project_id: str,
+    ticket_id: str,
+    macro_id: str,
+    now_s: i64,
+) -> CrmMacroApplyResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let m = get_macro(mut crm_db, project_id, macro_id)?
+    let t = get_ticket(mut crm_db, project_id, ticket_id)?
+    let ch = CrmTicketChange { status: m.set_status.clone(), priority: m.set_priority.clone(), add_tags: m.add_tags.clone() }
+    let upd = update_ticket(mut ops_db, mut crm_db, t.project_id.clone(), t.id.clone(), ch, now_s)?
+    let full_name = try {
+        get_contact(mut crm_db, t.project_id.clone(), t.contact_id.clone())?.full_name
+    } catch {
+        CrmError { .. } => ""
+        _ => ?
+    }
+    let (text, _) = render_macro_template(m.body_template.clone(), upd.ticket.clone(), full_name)
+    let _ = crm_append_timeline(mut crm_db, t.project_id.clone(), t.contact_id.clone(), "macro_applied", "${t.id} ${m.id}", "{\"ticket_id\":\"${t.id}\",\"macro_id\":\"${m.id}\"}", now_s)?
+    CrmMacroApplyResult { ok: upd.ok, macro_id: m.id, rendered_text: text, sent: false, update: upd }
+}
+
+// ---------------------------------------------------------------------------
+// CSAT: One 1..5 Rating per Solved/Closed Ticket + Windowed Aggregates
+// ---------------------------------------------------------------------------
+
+pub fn rate_ticket(
+    mut db: bsqlite.Database,
+    project_id: str,
+    ticket_id: str,
+    score: i64,
+    comment: str,
+    now_s: i64,
+) -> CrmTicket needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    if score < 1i64 || score > 5i64 { fail crm_err("csat score must be between 1 and 5") }
+    let t = get_ticket(mut db, project_id, ticket_id)?
+    if t.status != "solved" && t.status != "closed" { fail crm_err_code(409u16, "csat is only accepted on solved or closed tickets") }
+    if t.csat_score != 0i64 { fail crm_err_code(409u16, "ticket already rated") }
+    let clean = crm_clean_text(comment, 1000u64)
+    let p: Vec<bsqlite.OwnedVal> = [sql_int(score), sql_text(clean.clone()), sql_int(now_s), sql_text(t.project_id.clone()), sql_text(t.id.clone())]
+    let n = db.exec_params("UPDATE fw_tickets SET csat_score = ?1, csat_comment = ?2, csat_s = ?3, updated_s = ?3 WHERE project_id = ?4 AND id = ?5 AND csat_score = 0 AND status IN ('solved','closed')", p.view_of())?
+    if n == 0i64 { fail crm_err_code(409u16, "ticket already rated") }
+    let _ = crm_append_timeline(mut db, t.project_id.clone(), t.contact_id.clone(), "ticket_csat", "${t.id} score=${score}", "{\"ticket_id\":\"${t.id}\",\"score\":${score}}", now_s)?
+    let next = t.clone()
+    next.csat_score = score
+    next.csat_comment = clean
+    next.csat_s = now_s
+    next.updated_s = now_s
+    next
+}
+
+pub fn csat_summary(
+    mut db: bsqlite.Database,
+    project_id: str,
+    assignee_id: str,
+    since_s: i64,
+    until_s: i64,
+) -> CrmCsatSummary needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let assignee = crm_clean_text(assignee_id, 128u64)
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_int(since_s), sql_int(until_s), sql_text(assignee.clone())]
+    let rs = db.query_params(
+        "SELECT COUNT(*), COALESCE(SUM(csat_score),0), COALESCE(SUM(csat_score >= 4),0), COALESCE(SUM(csat_score = 1),0), COALESCE(SUM(csat_score = 2),0), COALESCE(SUM(csat_score = 3),0), COALESCE(SUM(csat_score = 4),0), COALESCE(SUM(csat_score = 5),0) FROM fw_tickets WHERE project_id = ?1 AND csat_score > 0 AND csat_s >= ?2 AND csat_s <= ?3 AND (?4 = '' OR assignee_id = ?4)",
+        p.view_of(),
+    )?
+    let r = rs.rows[0u64]
+    let count = row_i64(r, 0u64)
+    let dist: Vec<i64> = [row_i64(r, 3u64), row_i64(r, 4u64), row_i64(r, 5u64), row_i64(r, 6u64), row_i64(r, 7u64)]
+    let avg: Option<f64> = if count == 0i64 { .None } else { .Some(round4(row_i64(r, 1u64).to_f64() / count.to_f64())) }
+    let sat: Option<f64> = if count == 0i64 { .None } else { .Some(round4(row_i64(r, 2u64).to_f64() * 100.0 / count.to_f64())) }
+    CrmCsatSummary {
+        ok: true, project_id: project_id.trim(), assignee_id: assignee, since_s: since_s, until_s: until_s,
+        count: count, avg_score: avg, satisfied_pct: sat, dist: dist,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feedback-to-Roadmap: Convert a Ticket into an fw_feedback Item
+// ---------------------------------------------------------------------------
+
+pub fn ticket_to_feedback(
+    mut db: bsqlite.Database,
+    project_id: str,
+    ticket_id: str,
+    title: str,
+    now_s: i64,
+) -> CrmTicketFeedbackResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let t = get_ticket(mut db, project_id, ticket_id)?
+    if !t.feedback_id.is_empty() {
+        return CrmTicketFeedbackResult { ok: true, ticket_id: t.id, feedback_id: t.feedback_id, idempotent_replay: true }
+    }
+    let fb_title = if title.trim().is_empty() { t.subject.clone() } else { title }
+    let fb = create_feedback(mut db, t.project_id.clone(), t.contact_id.clone(), fb_title, "From support ticket ${t.id} (${t.category})", now_s)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(fb.id.clone()), sql_int(now_s), sql_text(t.project_id.clone()), sql_text(t.id.clone())]
+    let n = db.exec_params("UPDATE fw_tickets SET feedback_id = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4 AND feedback_id = ''", p.view_of())?
+    if n == 0i64 { fail crm_err_code(409u16, "ticket was linked to feedback concurrently") }
+    let _ = crm_append_timeline(mut db, t.project_id.clone(), t.contact_id.clone(), "ticket_feedback", "${t.id} ${fb.id}", "{\"ticket_id\":\"${t.id}\",\"feedback_id\":\"${fb.id}\"}", now_s)?
+    CrmTicketFeedbackResult { ok: true, ticket_id: t.id, feedback_id: fb.id }
+}
+
+// ---------------------------------------------------------------------------
+// Replies on the Ticket Thread (Recorded Only, Never Delivered)
+// ---------------------------------------------------------------------------
+
+priv fn ticket_thread_route(
+    mut db: bsqlite.Database,
+    t: CrmTicket,
+) -> (str, str) needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(t.project_id.clone()), sql_text(t.thread_id.clone()), sql_text(t.contact_id.clone())]
+    let rs = db.query_params("SELECT channel, external_thread_id FROM fw_threads WHERE project_id = ?1 AND id = ?2 AND contact_id = ?3 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "ticket thread not found for project") }
+    (row_str(rs.rows[0u64], 0u64), row_str(rs.rows[0u64], 1u64))
+}
+
+pub fn record_ticket_reply(
+    mut db: bsqlite.Database,
+    project_id: str,
+    ticket_id: str,
+    direction_raw: str,
+    body_text: str,
+    external_id: str,
+    now_s: i64,
+) -> CrmTicketReplyResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let cur = get_ticket(mut db, project_id, ticket_id)?
+    let dir = ascii_lower(direction_raw.trim())
+    let is_out = dir == "outbound"
+    if !is_out && dir != "inbound" { fail crm_err("direction must be inbound or outbound") }
+    if is_out && cur.status == "closed" { fail crm_err_code(409u16, "ticket is closed") }
+    let (channel, ext_tid) = ticket_thread_route(mut db, cur.clone())?
+    let m = ingest_channel_message(mut db, cur.project_id.clone(), cur.contact_id.clone(), channel, dir, body_text, ext_tid, external_id, now_s)?
+    let next = cur.clone()
+    if is_out && next.first_responded_s == 0i64 {
+        next.first_responded_s = now_s
+        if now_s > next.first_response_due_s { next.sla_first_response_breached = true }
+    }
+    let to_open = (is_out && cur.status == "new") || (!is_out && (cur.status == "solved" || cur.status == "pending"))
+    if to_open { next = apply_ticket_status(next, .Open, now_s) }
+    next.updated_s = now_s
+    let reopened = !is_out && cur.status == "solved"
+    let evs: Vec<(str, str)> = if reopened { [("ticket_reopened", "inbound reply")] } else { change_events(cur, next.clone()) }
+    persist_ticket_state(mut db, next.clone(), evs.view_of())?
+    CrmTicketReplyResult { ok: true, ticket: next, message: m.message, reopened: reopened }
+}
+
+// ---------------------------------------------------------------------------
+// SLA Scan: Idempotent Breach Marking + Due-Soon Queue
+// ---------------------------------------------------------------------------
+
+priv fn sla_breach_candidates(mut db: bsqlite.Database, sql: str, mp: [bsqlite.OwnedVal]) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let res = db.query_params(sql, mp)?
+    let ids: Vec<str> = Vec.with_capacity(res.rows.len())
+    for r in res.rows { ids.push(row_str(r, 0u64)) }
+    ids
+}
+
+priv fn mark_sla_breaches(mut db: bsqlite.Database, proj: str, now_s: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mp: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(now_s)]
+    let fr_ids = sla_breach_candidates(mut db, "SELECT id FROM fw_tickets WHERE project_id = ?1 AND status IN ('new','open','pending','on_hold') AND first_responded_s = 0 AND sla_fr_breached = 0 AND first_response_due_s < ?2", mp.view_of())?
+    let res_ids = sla_breach_candidates(mut db, "SELECT id FROM fw_tickets WHERE project_id = ?1 AND status IN ('new','open') AND sla_res_breached = 0 AND resolution_due_s < ?2", mp.view_of())?
+    if fr_ids.is_empty() && res_ids.is_empty() { return 0i64 }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let marked: Result<i64, bsqlite.Error> = try {
+        let n = 0i64
+        for id in fr_ids {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(id), sql_int(now_s)]
+            n += db.exec_params("UPDATE fw_tickets SET sla_fr_breached = 1 WHERE id = ?1 AND status IN ('new','open','pending','on_hold') AND first_responded_s = 0 AND sla_fr_breached = 0 AND first_response_due_s < ?2", p.view_of())?
+        }
+        for id in res_ids {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(id), sql_int(now_s)]
+            n += db.exec_params("UPDATE fw_tickets SET sla_res_breached = 1 WHERE id = ?1 AND status IN ('new','open') AND sla_res_breached = 0 AND resolution_due_s < ?2", p.view_of())?
+        }
+        .Ok(n)
+    } catch { e => .Err(e) }
+    match marked {
+        .Ok(n) => { let _ = db.exec("COMMIT")?; n }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
+
+pub fn scan_sla(
+    mut db: bsqlite.Database,
+    project_id: str,
+    now_s: i64,
+    window_s: i64,
+    limit: i64,
+) -> CrmSlaScanResult needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let proj = project_id.trim()
+    let win = if window_s <= 0i64 { 3600i64 } else if window_s > 604_800i64 { 604_800i64 } else { window_s }
+    let lim = if limit <= 0i64 { 100i64 } else if limit > 500i64 { 500i64 } else { limit }
+    let newly = mark_sla_breaches(mut db, proj.clone(), now_s)?
+    let bp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(lim)]
+    let breached = tickets_query(mut db, "SELECT ${ticket_cols()} FROM fw_tickets WHERE project_id = ?1 AND status IN ('new','open','pending','on_hold') AND (sla_fr_breached = 1 OR sla_res_breached = 1) ORDER BY priority_rank DESC, resolution_due_s ASC LIMIT ?2", bp.view_of())?
+    let sp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(now_s), sql_int(now_s + win), sql_int(lim)]
+    let due_soon = tickets_query(mut db, "SELECT ${ticket_cols()} FROM fw_tickets WHERE project_id = ?1 AND status IN ('new','open','pending','on_hold') AND sla_fr_breached = 0 AND sla_res_breached = 0 AND ((first_responded_s = 0 AND first_response_due_s BETWEEN ?2 AND ?3) OR (status IN ('new','open') AND resolution_due_s BETWEEN ?2 AND ?3)) ORDER BY priority_rank DESC, resolution_due_s ASC LIMIT ?4", sp.view_of())?
+    CrmSlaScanResult { ok: true, project_id: proj.clone(), now_s: now_s, window_s: win, newly_breached: newly, breached: breached, due_soon: due_soon }
+}
+
+// ---------------------------------------------------------------------------
+// GDPR / LGPD Forget Hook: Scrub Free-Text Ticket Fields for a Contact
+// ---------------------------------------------------------------------------
+
+pub fn scrub_contact_tickets(
+    mut db: bsqlite.Database,
+    project_id: str,
+    contact_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
+    let _ = db.exec_params("UPDATE fw_tickets SET subject = '', csat_comment = '', external_ref = '' WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Request Decoding Shared by HTTP and MCP
+// ---------------------------------------------------------------------------
+
+priv fn d_has(args: Option<std.json.Cursor>, key: str) -> bool {
+    match args {
+        .Some(c) => try {
+            match c.get_field(key)? {
+                .Some(_) => true
+                .None => false
+            }
+        } catch { std.json.Bad { .. } => false }
+        .None => false
+    }
+}
+
+priv fn ticket_input_from(proj: str, c: Option<std.json.Cursor>) -> CrmTicketInput {
+    CrmTicketInput {
+        project_id: proj.clone(), contact_id: d_str(c, "contact_id", ""), thread_id: d_str(c, "thread_id", ""),
+        channel: d_str(c, "channel", ""), body_text: d_str2(c, "body_text", "body", ""),
+        external_thread_id: d_str(c, "external_thread_id", ""), external_id: d_str(c, "external_id", ""),
+        subject: d_str(c, "subject", ""), category: d_str(c, "category", ""), priority: d_str(c, "priority", ""),
+        assignee_id: d_str(c, "assignee_id", ""), external_ref: d_str(c, "external_ref", ""),
+        tags_csv: d_str2(c, "tags_csv", "tags", ""), money_gated: d_bool(c, "money_gated", false),
+    }
+}
+
+priv fn ticket_change_from(c: Option<std.json.Cursor>) -> CrmTicketChange {
+    CrmTicketChange {
+        status: d_str(c, "status", ""), priority: d_str(c, "priority", ""), assignee_id: d_str(c, "assignee_id", ""),
+        set_assignee: d_has(c, "assignee_id"), add_tags: d_str2(c, "add_tags", "tags", ""),
+    }
+}
+
+priv fn ticket_list_resp(tickets: Vec<CrmTicket>) -> str {
+    std.json.encode(CrmTicketListResp { ok: true, tickets: tickets.clone(), count: tickets.len().to_i64() })
+}
+
+priv fn update_resp(res: CrmTicketUpdateResult) -> HttpResponse {
+    if res.ok { http_json(200u16, "OK", std.json.encode(res)) } else { http_json(202u16, "Accepted", std.json.encode(res)) }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Routes (/api/crm/tickets*, /api/crm/macros*, /api/crm/sla/*)
+// ---------------------------------------------------------------------------
+
+priv fn route_ticket_reads(mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, now_s: i64) -> Option<HttpResponse> needs { std.sys.Fs } {
+    if req.method != "GET" { return .None }
+    let q = req.query
+    if req.path == "/api/crm/tickets" {
+        return .Some(try {
+            let tid = query_param(q, "id")
+            if !tid.trim().is_empty() {
+                http_json(200u16, "OK", std.json.encode(get_ticket(mut crm_db, proj, tid)?))
+            } else {
+                let f = CrmTicketFilter {
+                    project_id: proj.clone(), status: query_param(q, "status"), priority: query_param(q, "priority"),
+                    assignee_id: query_param(q, "assignee_id"), contact_id: query_param(q, "contact_id"),
+                    breached_only: query_bool(q, "breached", false), limit: query_i64(q, "limit", 50i64),
+                }
+                http_json(200u16, "OK", ticket_list_resp(list_tickets(mut crm_db, f)?))
+            }
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/tickets/csat/summary" {
+        return .Some(try {
+            let s = csat_summary(mut crm_db, proj, query_param(q, "assignee_id"), query_i64(q, "since_s", 0i64), query_i64(q, "until_s", now_s))?
+            http_json(200u16, "OK", std.json.encode(s))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+priv fn route_ticket_writes(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if req.method != "POST" { return .None }
+    let tid = d_str2(c, "ticket_id", "id", "")
+    if req.path == "/api/crm/tickets" {
+        return .Some(try {
+            http_json(200u16, "OK", std.json.encode(open_ticket(mut crm_db, ticket_input_from(proj, c), now_s)?))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/tickets/update" {
+        return .Some(try {
+            update_resp(update_ticket(mut ops_db, mut crm_db, proj, tid, ticket_change_from(c), now_s)?)
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/tickets/approve" {
+        return .Some(try {
+            update_resp(approve_ticket_solve(mut ops_db, mut crm_db, proj, tid, d_str(c, "approval_token", ""), d_str(c, "decided_by", "operator"), now_s * 1000i64)?)
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/tickets/reply" {
+        return .Some(try {
+            let r = record_ticket_reply(mut crm_db, proj, tid, d_str(c, "direction", "outbound"), d_str2(c, "body_text", "body", ""), d_str(c, "external_id", ""), now_s)?
+            http_json(200u16, "OK", std.json.encode(r))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/tickets/csat" {
+        return .Some(try {
+            http_json(200u16, "OK", std.json.encode(rate_ticket(mut crm_db, proj, tid, d_i64(c, "score", 0i64), d_str(c, "comment", ""), now_s)?))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/tickets/feedback" {
+        return .Some(try {
+            http_json(200u16, "OK", std.json.encode(ticket_to_feedback(mut crm_db, proj, tid, d_str(c, "title", ""), now_s)?))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+priv fn route_macros(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let is_get = req.method == "GET"
+    let is_post = req.method == "POST"
+    if req.path == "/api/crm/macros" && (is_get || is_post) {
+        return .Some(try {
+            if is_get {
+                http_json(200u16, "OK", std.json.encode(CrmMacroListResp { ok: true, macros: list_macros(mut crm_db, proj)? }))
+            } else {
+                let m = create_macro(mut crm_db, proj, d_str(c, "name", ""), d_str(c, "body_template", ""), d_str(c, "set_status", ""), d_str(c, "set_priority", ""), d_str(c, "add_tags", ""), now_s)?
+                http_json(200u16, "OK", std.json.encode(m))
+            }
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/macros/apply" && is_post {
+        return .Some(try {
+            let r = apply_macro(mut ops_db, mut crm_db, proj, d_str2(c, "ticket_id", "id", ""), d_str(c, "macro_id", ""), now_s)?
+            http_json(if r.ok { 200u16 } else { 202u16 }, if r.ok { "OK" } else { "Accepted" }, std.json.encode(r))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+priv fn route_sla(mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64) -> Option<HttpResponse> needs { std.sys.Fs } {
+    let is_get = req.method == "GET"
+    let is_post = req.method == "POST"
+    if req.path == "/api/crm/sla/policies" && (is_get || is_post) {
+        return .Some(try {
+            if is_post {
+                let _ = set_sla_policy(mut crm_db, proj.clone(), d_str(c, "priority", ""), d_i64(c, "first_response_mins", 0i64), d_i64(c, "resolution_mins", 0i64), now_s)?
+            }
+            http_json(200u16, "OK", std.json.encode(CrmSlaPolicyListResp { ok: true, policies: list_sla_policies(mut crm_db, proj)? }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/sla/scan" && (is_get || is_post) {
+        return .Some(try {
+            let win = if is_get { query_i64(req.query, "window_s", 3600i64) } else { d_i64(c, "window_s", 3600i64) }
+            let lim = if is_get { query_i64(req.query, "limit", 100i64) } else { d_i64(c, "limit", 100i64) }
+            http_json(200u16, "OK", std.json.encode(scan_sla(mut crm_db, proj, now_s, win, lim)?))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+pub fn route_crm_support(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    proj: str,
+    req: HttpRequest,
+    c: Option<std.json.Cursor>,
+    now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let p = req.path
+    if !p.starts_with("/api/crm/tickets") && !p.starts_with("/api/crm/macros") && !p.starts_with("/api/crm/sla") { return .None }
+    if route_ticket_reads(mut crm_db, proj.clone(), req.clone(), now_s) is .Some(r) { return .Some(r) }
+    if route_ticket_writes(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(r) { return .Some(r) }
+    if route_macros(mut ops_db, mut crm_db, proj.clone(), req.clone(), c, now_s) is .Some(r) { return .Some(r) }
+    route_sla(mut crm_db, proj, req, c, now_s)
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tools (Solve on money_gated Tickets Needs a Human Four-Stops Approval)
+// ---------------------------------------------------------------------------
+
+pub fn push_tools_crm_support(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    add_mcp_tool(mut tools, "freewill.crm_ticket_open", "Open a support ticket on an existing contact thread or a first inbound message; billing/refund tickets are money_gated", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"thread_id":{"type":"string"},"channel":{"type":"string"},"body_text":{"type":"string"},"subject":{"type":"string"},"category":{"type":"string"},"priority":{"type":"string"},"assignee_id":{"type":"string"},"external_ref":{"type":"string"},"tags_csv":{"type":"string"},"money_gated":{"type":"boolean"}},"required":["project_id","contact_id"]}"#, true)
+    add_mcp_tool(mut tools, "freewill.crm_ticket_list", "Get one ticket by id or list the support queue filtered by status (or active), priority, assignee, contact, breached", r#"{"type":"object","properties":{"project_id":{"type":"string"},"ticket_id":{"type":"string"},"status":{"type":"string"},"priority":{"type":"string"},"assignee_id":{"type":"string"},"contact_id":{"type":"string"},"breached":{"type":"boolean"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_ticket_update", "Change ticket status/priority/assignee/tags; solving a money_gated ticket only requests a Four-Stops approval", r#"{"type":"object","properties":{"project_id":{"type":"string"},"ticket_id":{"type":"string"},"status":{"type":"string"},"priority":{"type":"string"},"assignee_id":{"type":"string"},"add_tags":{"type":"string"}},"required":["project_id","ticket_id"]}"#, true)
+    add_mcp_tool(mut tools, "freewill.crm_ticket_reply", "Record an agent (outbound) or customer (inbound) reply on the ticket thread; records only, never delivers", r#"{"type":"object","properties":{"project_id":{"type":"string"},"ticket_id":{"type":"string"},"direction":{"type":"string"},"body_text":{"type":"string"},"external_id":{"type":"string"}},"required":["project_id","ticket_id","body_text"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_ticket_sla_scan", "Mark SLA breaches idempotently and return breached and due-soon tickets", r#"{"type":"object","properties":{"project_id":{"type":"string"},"window_s":{"type":"integer"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_macro_apply", "Render a support macro for a ticket and apply its field changes; returns text and sends nothing", r#"{"type":"object","properties":{"project_id":{"type":"string"},"ticket_id":{"type":"string"},"macro_id":{"type":"string"}},"required":["project_id","ticket_id","macro_id"]}"#, true)
+    add_mcp_tool(mut tools, "freewill.crm_ticket_csat", "Record the single 1..5 CSAT rating on a solved/closed ticket, or summarize CSAT when summary=true", r#"{"type":"object","properties":{"project_id":{"type":"string"},"ticket_id":{"type":"string"},"score":{"type":"integer"},"comment":{"type":"string"},"summary":{"type":"boolean"},"assignee_id":{"type":"string"},"since_s":{"type":"integer"},"until_s":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_ticket_feedback", "Convert a ticket into a revenue-weighted roadmap feedback item and link it", r#"{"type":"object","properties":{"project_id":{"type":"string"},"ticket_id":{"type":"string"},"title":{"type":"string"}},"required":["project_id","ticket_id"]}"#, false)
+}
+
+priv fn mcp_ticket_core(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, name: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tid = d_str2(args, "ticket_id", "id", "")
+    if name == "freewill.crm_ticket_open" {
+        return .Some(try {
+            (true, std.json.encode(open_ticket(mut crm_db, ticket_input_from(proj, args), now_s)?))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_ticket_list" {
+        return .Some(try {
+            if !tid.trim().is_empty() {
+                (true, std.json.encode(get_ticket(mut crm_db, proj, tid)?))
+            } else {
+                let f = CrmTicketFilter {
+                    project_id: proj.clone(), status: d_str(args, "status", ""), priority: d_str(args, "priority", ""),
+                    assignee_id: d_str(args, "assignee_id", ""), contact_id: d_str(args, "contact_id", ""),
+                    breached_only: d_bool(args, "breached", false), limit: d_i64(args, "limit", 50i64),
+                }
+                (true, ticket_list_resp(list_tickets(mut crm_db, f)?))
+            }
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_ticket_update" {
+        return .Some(try {
+            let r = update_ticket(mut ops_db, mut crm_db, proj, tid, ticket_change_from(args), now_s)?
+            (r.ok, std.json.encode(r))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_ticket_reply" {
+        return .Some(try {
+            let r = record_ticket_reply(mut crm_db, proj, tid, d_str(args, "direction", "outbound"), d_str2(args, "body_text", "body", ""), d_str(args, "external_id", ""), now_s)?
+            (true, std.json.encode(r))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    .None
+}
+
+priv fn mcp_ticket_extras(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, name: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tid = d_str2(args, "ticket_id", "id", "")
+    if name == "freewill.crm_ticket_sla_scan" {
+        return .Some(try {
+            (true, std.json.encode(scan_sla(mut crm_db, proj, now_s, d_i64(args, "window_s", 3600i64), d_i64(args, "limit", 100i64))?))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_macro_apply" {
+        return .Some(try {
+            let r = apply_macro(mut ops_db, mut crm_db, proj, tid, d_str(args, "macro_id", ""), now_s)?
+            (r.ok, std.json.encode(r))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_ticket_csat" {
+        return .Some(try {
+            if d_bool(args, "summary", false) {
+                (true, std.json.encode(csat_summary(mut crm_db, proj, d_str(args, "assignee_id", ""), d_i64(args, "since_s", 0i64), d_i64(args, "until_s", now_s))?))
+            } else {
+                (true, std.json.encode(rate_ticket(mut crm_db, proj, tid, d_i64(args, "score", 0i64), d_str(args, "comment", ""), now_s)?))
+            }
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_ticket_feedback" {
+        return .Some(try {
+            (true, std.json.encode(ticket_to_feedback(mut crm_db, proj, tid, d_str(args, "title", ""), now_s)?))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    .None
+}
+
+pub fn dispatch_mcp_crm_support(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    name: str,
+    args: Option<std.json.Cursor>,
+    now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !name.starts_with("freewill.crm_ticket") && !name.starts_with("freewill.crm_macro") { return .None }
+    let proj = d_str(args, "project_id", "freewill")
+    if mcp_ticket_core(mut ops_db, mut crm_db, proj.clone(), name.clone(), args, now_s) is .Some(r) { return .Some(r) }
+    mcp_ticket_extras(mut ops_db, mut crm_db, proj, name, args, now_s)
+}

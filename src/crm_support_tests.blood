@@ -1,0 +1,418 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Customer Support Tests (Positive Flows + Hostile/Negative Invariants)
+// ---------------------------------------------------------------------------
+
+priv fn sup_contact(mut crm: bsqlite.Database, proj: str, name: str, email: str, now_s: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    upsert_contact(mut crm, CrmContactInput { project_id: proj.clone(), full_name: name.clone(), email: email.clone() }, now_s)?.id
+}
+
+priv fn sup_open_code(mut crm: bsqlite.Database, inp: CrmTicketInput, now_s: i64) -> u16 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = open_ticket(mut crm, inp, now_s)?
+        200u16
+    } catch {
+        CrmError { code, .. } => code
+        _ => 500u16
+    }
+}
+
+priv fn sup_update_code(mut ops: bsqlite.Database, mut crm: bsqlite.Database, proj: str, tid: str, ch: CrmTicketChange, now_s: i64) -> u16 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = update_ticket(mut ops, mut crm, proj, tid, ch, now_s)?
+        200u16
+    } catch {
+        CrmError { code, .. } => code
+        _ => 500u16
+    }
+}
+
+priv fn sup_rate_code(mut crm: bsqlite.Database, proj: str, tid: str, score: i64, now_s: i64) -> u16 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = rate_ticket(mut crm, proj, tid, score, "", now_s)?
+        200u16
+    } catch {
+        CrmError { code, .. } => code
+        _ => 500u16
+    }
+}
+
+priv fn sup_count(mut crm: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    row_i64(crm.query(sql)?.rows[0u64], 0u64)
+}
+
+test "support tickets on threads: open, idempotent external_ref, cross-project and foreign-thread refusal" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_760_000_000i64
+        let ana = sup_contact(mut crm, "eddy", "Ana Silva", "ana@example.com", now_s)?
+        let bob = sup_contact(mut crm, "eddy", "Bob Lima", "bob@example.com", now_s)?
+        let xin = sup_contact(mut crm, "stucky", "Xin Wu", "xin@example.com", now_s)?
+
+        let t1 = open_ticket(mut crm, CrmTicketInput {
+            project_id: "eddy", contact_id: ana.clone(), channel: "email", body_text: "The app logs me out every hour",
+            category: "Login Issues!", external_ref: "zd-1001", tags_csv: "auth",
+        }, now_s)?
+        assert t1.id.starts_with("tkt_")
+        assert t1.status == "new" && t1.priority == "normal" && t1.category == "login_issues"
+        assert t1.subject == "The app logs me out every hour"
+        assert !t1.thread_id.is_empty()
+        assert t1.first_response_due_s == now_s + 480i64 * 60i64
+        assert t1.resolution_due_s == now_s + 2880i64 * 60i64
+        assert !t1.money_gated && t1.auto_heal_allowed
+        assert sup_count(mut crm, "SELECT COUNT(*) FROM fw_messages WHERE direction = 'inbound'")? == 1i64
+        assert sup_count(mut crm, "SELECT COUNT(*) FROM fw_timeline WHERE kind = 'ticket_opened'")? == 1i64
+
+        // Duplicate external_ref replays the same ticket without a second row or message
+        let again = open_ticket(mut crm, CrmTicketInput { project_id: "eddy", contact_id: ana.clone(), channel: "email", body_text: "dup", external_ref: "zd-1001" }, now_s + 5i64)?
+        assert again.id == t1.id && again.idempotent_replay
+        assert sup_count(mut crm, "SELECT COUNT(*) FROM fw_tickets")? == 1i64
+        assert sup_count(mut crm, "SELECT COUNT(*) FROM fw_messages")? == 1i64
+        assert sup_open_code(mut crm, CrmTicketInput { project_id: "eddy", contact_id: bob.clone(), subject: "x", channel: "email", body_text: "x", external_ref: "zd-1001" }, now_s) == 409u16
+
+        // One active ticket per thread; another contact's thread is refused
+        assert sup_open_code(mut crm, CrmTicketInput { project_id: "eddy", contact_id: ana.clone(), thread_id: t1.thread_id.clone(), subject: "second" }, now_s) == 409u16
+        assert sup_open_code(mut crm, CrmTicketInput { project_id: "eddy", contact_id: bob.clone(), thread_id: t1.thread_id.clone(), subject: "hijack" }, now_s) == 403u16
+
+        // Cross-project: contact, thread and ticket of eddy are invisible to stucky
+        assert sup_open_code(mut crm, CrmTicketInput { project_id: "stucky", contact_id: ana.clone(), subject: "x", channel: "email", body_text: "x" }, now_s) == 404u16
+        assert sup_open_code(mut crm, CrmTicketInput { project_id: "stucky", contact_id: xin.clone(), thread_id: t1.thread_id.clone(), subject: "x" }, now_s) == 404u16
+        let cross: Option<CrmTicket> = try get_ticket(mut crm, "stucky", t1.id.clone())
+        assert cross is .None
+        assert list_tickets(mut crm, CrmTicketFilter { project_id: "stucky" })?.len() == 0u64
+        assert list_tickets(mut crm, CrmTicketFilter { project_id: "eddy" })?.len() == 1u64
+
+        // Validation: missing thread source, bad enums, unknown contact
+        assert sup_open_code(mut crm, CrmTicketInput { project_id: "eddy", contact_id: bob.clone(), subject: "no thread" }, now_s) == 400u16
+        assert sup_open_code(mut crm, CrmTicketInput { project_id: "eddy", contact_id: bob.clone(), subject: "x", channel: "email", body_text: "x", priority: "critical" }, now_s) == 400u16
+        assert sup_open_code(mut crm, CrmTicketInput { project_id: "eddy", contact_id: "cnt_missing", subject: "x", channel: "email", body_text: "x" }, now_s) == 404u16
+        let bad_status: Option<Vec<CrmTicket>> = try list_tickets(mut crm, CrmTicketFilter { project_id: "eddy", status: "deleted" })
+        assert bad_status is .None
+
+        // Ticket on an existing thread of the same contact
+        let bm = ingest_channel_message(mut crm, "eddy", bob.clone(), "whatsapp", "inbound", "Where is my order?", "wa-thread-1", "wa-msg-1", now_s)?
+        let bt = open_ticket(mut crm, CrmTicketInput { project_id: "eddy", contact_id: bob.clone(), thread_id: bm.thread.id.clone(), subject: "Order status", priority: "low" }, now_s)?
+        assert bt.thread_id == bm.thread.id && bt.subject == "Order status"
+        assert bt.priority == "low" && bt.first_response_due_s == now_s + 1440i64 * 60i64
+        assert list_tickets(mut crm, CrmTicketFilter { project_id: "eddy", contact_id: bob.clone() })?.len() == 1u64
+    }
+}
+
+test "support status machine, priority recompute and SLA pause math with fixed timestamps" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_760_000_000i64
+        let ana = sup_contact(mut crm, "eddy", "Ana Silva", "ana@example.com", t0)?
+
+        let bad_pol: Option<CrmSlaPolicy> = try set_sla_policy(mut crm, "eddy", "high", 700i64, 600i64, t0)
+        assert bad_pol is .None
+        let zero_pol: Option<CrmSlaPolicy> = try set_sla_policy(mut crm, "eddy", "high", 0i64, 600i64, t0)
+        assert zero_pol is .None
+        let pol = set_sla_policy(mut crm, "eddy", "HIGH", 60i64, 600i64, t0)?
+        assert !pol.is_default && pol.priority == "high"
+        let pols = list_sla_policies(mut crm, "eddy")?
+        assert pols.len() == 4u64 && pols[0u64].is_default && !pols[2u64].is_default
+        assert list_sla_policies(mut crm, "stucky")?[2u64].first_response_mins == 120i64
+
+        let t = open_ticket(mut crm, CrmTicketInput { project_id: "eddy", contact_id: ana.clone(), channel: "email", body_text: "Export fails", priority: "high" }, t0)?
+        assert t.first_response_due_s == t0 + 3600i64 && t.resolution_due_s == t0 + 36000i64
+        let tid = t.id.clone()
+
+        // Invalid jumps are refused
+        assert sup_update_code(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "closed" }, t0 + 1i64) == 409u16
+        assert sup_update_code(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "archived" }, t0 + 1i64) == 400u16
+
+        let _ = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "open", assignee_id: "agent_7", set_assignee: true }, t0 + 100i64)?
+        let p1 = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "pending" }, t0 + 1000i64)?
+        assert p1.ticket.paused_since_s == t0 + 1000i64
+        let o1 = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "open" }, t0 + 4000i64)?
+        assert o1.ticket.paused_s == 3000i64 && o1.ticket.paused_since_s == 0i64
+        assert o1.ticket.resolution_due_s == t0 + 39000i64
+        assert o1.ticket.first_response_due_s == t0 + 3600i64
+
+        // pending -> on_hold keeps the original pause start
+        let _ = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "on_hold" }, t0 + 5000i64)?
+        let h2 = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "pending" }, t0 + 6000i64)?
+        assert h2.ticket.paused_since_s == t0 + 5000i64
+        let o2 = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "open" }, t0 + 7000i64)?
+        assert o2.ticket.paused_s == 5000i64 && o2.ticket.resolution_due_s == t0 + 41000i64
+
+        // Priority change recomputes dues from created_s + policy + accumulated pause
+        let u = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { priority: "urgent" }, t0 + 7100i64)?
+        assert u.ticket.first_response_due_s == t0 + 1800i64
+        assert u.ticket.resolution_due_s == t0 + 14400i64 + 5000i64
+        assert get_ticket(mut crm, "eddy", tid.clone())?.resolution_due_s == t0 + 19400i64
+
+        // Second ticket: still due soon, not breached
+        let t2 = open_ticket(mut crm, CrmTicketInput { project_id: "eddy", contact_id: ana.clone(), channel: "sms", body_text: "Refund status?" }, t0 + 7000i64)?
+        let s1 = scan_sla(mut crm, "eddy", t0 + 7200i64, 30000i64, 0i64)?
+        assert s1.newly_breached == 1i64
+        assert s1.breached.len() == 1u64 && s1.breached[0u64].id == tid && s1.breached[0u64].sla_first_response_breached
+        assert !s1.breached[0u64].sla_resolution_breached
+        assert s1.due_soon.len() == 1u64 && s1.due_soon[0u64].id == t2.id
+        let s2 = scan_sla(mut crm, "eddy", t0 + 7200i64, 30000i64, 0i64)?
+        assert s2.newly_breached == 0i64 && s2.breached.len() == 1u64
+        assert scan_sla(mut crm, "stucky", t0 + 7200i64, 30000i64, 0i64)?.breached.len() == 0u64
+
+        let urgent = list_tickets(mut crm, CrmTicketFilter { project_id: "eddy", status: "active", priority: "urgent", assignee_id: "agent_7", breached_only: true })?
+        assert urgent.len() == 1u64 && urgent[0u64].id == tid
+
+        // Pure transition math
+        let base = CrmTicket { id: "tkt_x", project_id: "eddy", contact_id: "c", status: "pending", resolution_due_s: 100i64, paused_s: 10i64, paused_since_s: 50i64 }
+        let back = apply_ticket_status(base, .Open, 80i64)
+        assert back.paused_s == 40i64 && back.resolution_due_s == 130i64 && back.paused_since_s == 0i64
+        let late = apply_ticket_status(back, .Solved, 200i64)
+        assert late.solved_s == 200i64 && late.sla_resolution_breached
+        assert !can_transition_ticket(.Closed, .Open) && can_transition_ticket(.Solved, .Open) && !can_transition_ticket(.New, .Closed)
+
+        // Solve, close, then closed is terminal
+        let sv = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "solved" }, t0 + 8000i64)?
+        assert sv.ticket.solved_s == t0 + 8000i64 && !sv.ticket.sla_resolution_breached
+        let cl = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "closed" }, t0 + 9000i64)?
+        assert cl.ticket.closed_s == t0 + 9000i64
+        assert sup_update_code(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "open" }, t0 + 9100i64) == 409u16
+        assert sup_update_code(mut ops, mut crm, "stucky", tid.clone(), CrmTicketChange { priority: "low" }, t0 + 9100i64) == 404u16
+
+        // Pending pauses the resolution clock: no resolution breach while pending
+        let _ = update_ticket(mut ops, mut crm, "eddy", t2.id.clone(), CrmTicketChange { status: "pending" }, t0 + 9300i64)?
+        let s3 = scan_sla(mut crm, "eddy", t0 + 500000i64, 3600i64, 0i64)?
+        let t2s = get_ticket(mut crm, "eddy", t2.id.clone())?
+        assert t2s.sla_first_response_breached && !t2s.sla_resolution_breached
+        assert s3.breached.len() == 1u64 && s3.breached[0u64].id == t2.id
+        assert !get_ticket(mut crm, "eddy", tid.clone())?.sla_resolution_breached
+        assert sup_count(mut crm, "SELECT COUNT(*) FROM fw_timeline WHERE kind = 'ticket_status'")? >= 8i64
+    }
+}
+
+test "support replies, inbound reopen, macro placeholder injection and csat" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_760_100_000i64
+        let ana = sup_contact(mut crm, "eddy", "Ana Silva", "ana@example.com", t0)?
+        let t = open_ticket(mut crm, CrmTicketInput { project_id: "eddy", contact_id: ana.clone(), channel: "email", body_text: "Hello", subject: "Hi {{contact.full_name}}" }, t0)?
+        let tid = t.id.clone()
+
+        let r1 = record_ticket_reply(mut crm, "eddy", tid.clone(), "outbound", "On it!", "", t0 + 60i64)?
+        assert r1.ticket.status == "open" && r1.ticket.first_responded_s == t0 + 60i64 && !r1.ticket.sla_first_response_breached
+        assert r1.message.direction == "outbound" && r1.message.thread_id == t.thread_id
+        let r2 = record_ticket_reply(mut crm, "eddy", tid.clone(), "outbound", "Update", "", t0 + 90i64)?
+        assert r2.ticket.first_responded_s == t0 + 60i64
+        let bad_dir: Option<CrmTicketReplyResult> = try record_ticket_reply(mut crm, "eddy", tid.clone(), "sideways", "x", "", t0)
+        assert bad_dir is .None
+        let cross_reply: Option<CrmTicketReplyResult> = try record_ticket_reply(mut crm, "stucky", tid.clone(), "outbound", "x", "", t0)
+        assert cross_reply is .None
+
+        // CSAT before solve is refused
+        assert sup_rate_code(mut crm, "eddy", tid.clone(), 5i64, t0 + 100i64) == 409u16
+
+        // Macros: allow-listed placeholders only, single pass, no recursion
+        let m = create_macro(mut crm, "eddy", "solve-ack", "Hi {{contact.first_name}}, ticket {{ ticket.id }} is {{ticket.status}}. {{ticket.subject}}", "pending", "", "macro,ack", t0)?
+        let ap = apply_macro(mut ops, mut crm, "eddy", tid.clone(), m.id.clone(), t0 + 120i64)?
+        assert ap.rendered_text == "Hi Ana, ticket ${tid} is pending. Hi {{contact.full_name}}"
+        assert !ap.sent && ap.update.ticket.status == "pending"
+        assert csv_has_tag(get_ticket(mut crm, "eddy", tid.clone())?.tags_csv, "ack")
+        let traversal: Option<CrmMacro> = try create_macro(mut crm, "eddy", "evil", "x {{../../etc/passwd}}", "", "", "", t0)
+        assert traversal is .None
+        let unknown: Option<CrmMacro> = try create_macro(mut crm, "eddy", "evil2", "{{contact.email}}", "", "", "", t0)
+        assert unknown is .None
+        let bad_set: Option<CrmMacro> = try create_macro(mut crm, "eddy", "evil3", "ok", "deleted", "", "", t0)
+        assert bad_set is .None
+        let sql = create_macro(mut crm, "eddy", "sql'; DROP TABLE fw_tickets; --", "x'); DELETE FROM fw_tickets; --", "", "", "", t0)?
+        assert sql.body_template == "x'); DELETE FROM fw_tickets; --"
+        assert sup_count(mut crm, "SELECT COUNT(*) FROM fw_tickets")? == 1i64
+        let (lit, unk) = render_macro_template("a {{ticket.id", t, "")
+        assert lit == "a {{ticket.id" && unk == 0i64
+        let cross_macro: Option<CrmMacroApplyResult> = try apply_macro(mut ops, mut crm, "stucky", tid.clone(), m.id.clone(), t0)
+        assert cross_macro is .None
+        assert list_macros(mut crm, "eddy")?.len() == 2u64 && list_macros(mut crm, "stucky")?.len() == 0u64
+
+        // Inbound reply on pending reopens to open; on solved reopens and flags it
+        let back = record_ticket_reply(mut crm, "eddy", tid.clone(), "inbound", "Still broken", "", t0 + 200i64)?
+        assert back.ticket.status == "open" && !back.reopened && back.ticket.paused_s == 80i64
+        let _ = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "solved" }, t0 + 300i64)?
+        let re = record_ticket_reply(mut crm, "eddy", tid.clone(), "inbound", "Nope", "", t0 + 400i64)?
+        assert re.reopened && re.ticket.status == "open" && re.ticket.solved_s == 0i64
+        assert sup_count(mut crm, "SELECT COUNT(*) FROM fw_timeline WHERE kind = 'ticket_reopened'")? == 1i64
+        let _ = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "solved" }, t0 + 500i64)?
+
+        // CSAT: out of range, once, twice refused; aggregates
+        assert sup_rate_code(mut crm, "eddy", tid.clone(), 0i64, t0 + 600i64) == 400u16
+        assert sup_rate_code(mut crm, "eddy", tid.clone(), 6i64, t0 + 600i64) == 400u16
+        let empty = csat_summary(mut crm, "eddy", "", 0i64, t0 + 1000i64)?
+        assert empty.count == 0i64 && empty.avg_score is .None && empty.satisfied_pct is .None
+        let rated = rate_ticket(mut crm, "eddy", tid.clone(), 4i64, "Fast and kind", t0 + 600i64)?
+        assert rated.csat_score == 4i64 && rated.csat_comment == "Fast and kind"
+        assert sup_rate_code(mut crm, "eddy", tid.clone(), 5i64, t0 + 700i64) == 409u16
+        assert sup_rate_code(mut crm, "stucky", tid.clone(), 5i64, t0 + 700i64) == 404u16
+        let sum = csat_summary(mut crm, "eddy", "", 0i64, t0 + 1000i64)?
+        assert sum.count == 1i64 && sum.avg_score == .Some(4.0) && sum.satisfied_pct == .Some(100.0)
+        assert sum.dist[3u64] == 1i64 && sum.dist[4u64] == 0i64
+        assert csat_summary(mut crm, "eddy", "", t0 + 601i64, t0 + 1000i64)?.count == 0i64
+        assert csat_summary(mut crm, "eddy", "agent_none", 0i64, t0 + 1000i64)?.count == 0i64
+        assert csat_summary(mut crm, "stucky", "", 0i64, t0 + 1000i64)?.count == 0i64
+
+        // Feedback-to-roadmap link is idempotent
+        let fb = ticket_to_feedback(mut crm, "eddy", tid.clone(), "Faster exports", t0 + 800i64)?
+        assert fb.feedback_id.starts_with("fbk_") && !fb.idempotent_replay
+        let fb2 = ticket_to_feedback(mut crm, "eddy", tid.clone(), "", t0 + 900i64)?
+        assert fb2.idempotent_replay && fb2.feedback_id == fb.feedback_id
+        assert sup_count(mut crm, "SELECT COUNT(*) FROM fw_feedback")? == 1i64
+        let cross_fb: Option<CrmTicketFeedbackResult> = try ticket_to_feedback(mut crm, "stucky", tid.clone(), "x", t0)
+        assert cross_fb is .None
+    }
+}
+
+test "support money lock: billing ticket solve needs a human four-stops approval" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let server = build_freewill_mcp_server()
+        let t0: i64 = 1_760_200_000i64
+        let ana = sup_contact(mut crm, "eddy", "Ana Silva", "ana.private@example.com", t0)?
+        let t = open_ticket(mut crm, CrmTicketInput { project_id: "eddy", contact_id: ana.clone(), channel: "email", body_text: "Charged twice for ana.private@example.com", category: "Billing" }, t0)?
+        assert t.money_gated && !t.auto_heal_allowed
+        let tid = t.id.clone()
+        let _ = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "open" }, t0 + 10i64)?
+
+        // Direct solve only requests approval and leaves the ticket open
+        let s1 = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "solved" }, t0 + 20i64)?
+        assert !s1.ok && s1.reason == "four_stops_approval_required" && s1.money_gated && !s1.auto_heal_allowed
+        assert s1.ticket.status == "open" && !s1.approval_id.is_empty()
+        let s2 = update_ticket(mut ops, mut crm, "eddy", tid.clone(), CrmTicketChange { status: "solved" }, t0 + 30i64)?
+        assert s2.approval_id == s1.approval_id
+        let aprs = list_approvals(mut ops, "eddy", true)?
+        assert aprs.len() == 1u64
+        assert !aprs[0u64].title.contains("example.com") && !aprs[0u64].detail.contains("example.com")
+        assert !aprs[0u64].title.contains("Charged")
+
+        // MCP agent auto-solve and solve-macro are both refused
+        let .Some(r1) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(2i64, "freewill.crm_ticket_update", "{\"project_id\":\"eddy\",\"ticket_id\":\"${tid}\",\"status\":\"solved\"}")) else { assert false; return }
+        let (ok1, txt1) = mcp_extract_result(r1)
+        assert !ok1 && txt1.contains("four_stops_approval_required")
+        let m = create_macro(mut crm, "eddy", "auto-solve", "Done {{ticket.id}}", "solved", "", "", t0)?
+        let .Some(r2) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(3i64, "freewill.crm_macro_apply", "{\"project_id\":\"eddy\",\"ticket_id\":\"${tid}\",\"macro_id\":\"${m.id}\"}")) else { assert false; return }
+        let (ok2, txt2) = mcp_extract_result(r2)
+        assert !ok2 && txt2.contains("four_stops_approval_required")
+        assert get_ticket(mut crm, "eddy", tid.clone())?.status == "open"
+
+        // Human approval path: weak token refused, strong token solves
+        let weak: Option<CrmTicketUpdateResult> = try approve_ticket_solve(mut ops, mut crm, "eddy", tid.clone(), "weak", "founder", (t0 + 40i64) * 1000i64)
+        assert weak is .None
+        let cross: Option<CrmTicketUpdateResult> = try approve_ticket_solve(mut ops, mut crm, "stucky", tid.clone(), "FounderApprove#5531", "founder", (t0 + 40i64) * 1000i64)
+        assert cross is .None
+        let ok = approve_ticket_solve(mut ops, mut crm, "eddy", tid.clone(), "FounderApprove#5531", "founder", (t0 + 50i64) * 1000i64)?
+        assert ok.ok && ok.reason == "approved_and_solved" && ok.ticket.status == "solved" && ok.ticket.solved_s == t0 + 50i64
+
+        // Non-gated tickets have no approval path
+        let plain = open_ticket(mut crm, CrmTicketInput { project_id: "eddy", contact_id: ana.clone(), channel: "sms", body_text: "Dark mode please" }, t0)?
+        let no_gate: Option<CrmTicketUpdateResult> = try approve_ticket_solve(mut ops, mut crm, "eddy", plain.id.clone(), "FounderApprove#5531", "founder", t0 * 1000i64)
+        assert no_gate is .None
+        let refund = open_ticket(mut crm, CrmTicketInput { project_id: "eddy", contact_id: ana.clone(), channel: "in_app", body_text: "please", subject: "Need a chargeback" }, t0)?
+        assert refund.money_gated
+    }
+}
+
+test "support http routes, mcp tools, exact tool count, header isolation and gdpr forget scrub" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let server = build_freewill_mcp_server()
+        let now_val = now_ms()
+        let now_s = now_val / 1000i64
+
+        let tools: Vec<bloodkit.mcp.McpTool> = []
+        push_tools_crm_support(mut tools)
+        assert tools.len() == 8u64
+        let gated: Vec<str> = []
+        for tl in tools {
+            assert tl.name.starts_with("freewill.crm_ticket") || tl.name.starts_with("freewill.crm_macro")
+            assert tl.auto_heal_allowed == !tl.money_gated
+            if tl.money_gated { gated.push(tl.name.clone()) }
+        }
+        assert gated.len() == 3u64 && gated[0u64] == "freewill.crm_ticket_open" && gated[1u64] == "freewill.crm_ticket_update" && gated[2u64] == "freewill.crm_macro_apply"
+        let served_gated: Vec<str> = []
+        for st in server.tools {
+            if (st.name.starts_with("freewill.crm_ticket") || st.name.starts_with("freewill.crm_macro")) && st.money_gated { served_gated.push(st.name.clone()) }
+        }
+        assert served_gated == gated
+        let .Some(list_resp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else { assert false; return }
+        assert list_resp.contains("\"freewill.crm_ticket_sla_scan\"") && list_resp.contains("\"freewill.crm_ticket_feedback\"")
+
+        let ana = sup_contact(mut crm, "eddy", "Ana Silva", "ana@example.com", now_s)?
+        let cache = ServerCache {}
+        let open_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/tickets", query: "", project_header: "eddy",
+            body: "{\"contact_id\":\"${ana}\",\"channel\":\"email\",\"body_text\":\"Refund for Ana Silva order 77\",\"category\":\"refund\",\"external_ref\":\"ext-77\"}",
+        }, now_val)
+        assert open_res.status == 200u16
+        let tid = json_get_str(open_res.body, "id", "")
+        assert tid.starts_with("tkt_") && json_get_bool(open_res.body, "money_gated", false)
+
+        let get_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/tickets", query: "id=${tid}", body: "", project_header: "eddy" }, now_val)
+        assert get_res.status == 200u16 && get_res.body.contains(tid)
+        let iso = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/tickets", query: "id=${tid}", body: "", project_header: "stucky" }, now_val)
+        assert iso.status == 404u16
+        let conflict = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/tickets", query: "project_id=eddy", body: "", project_header: "stucky" }, now_val)
+        assert conflict.status == 403u16
+        let lst = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/tickets", query: "project_id=eddy&status=active", body: "" }, now_val)
+        assert lst.status == 200u16 && json_get_i64(lst.body, "count", 0i64) == 1i64
+
+        let upd = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "POST", path: "/api/crm/tickets/update", query: "", body: "{\"project_id\":\"eddy\",\"ticket_id\":\"${tid}\",\"status\":\"solved\"}" }, now_val)
+        assert upd.status == 202u16 && upd.body.contains("four_stops_approval_required")
+        let apv = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "POST", path: "/api/crm/tickets/approve", query: "", body: "{\"project_id\":\"eddy\",\"ticket_id\":\"${tid}\",\"approval_token\":\"FounderApprove#6620\"}" }, now_val)
+        assert apv.status == 200u16 && apv.body.contains("approved_and_solved")
+        let csat = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "POST", path: "/api/crm/tickets/csat", query: "", body: "{\"project_id\":\"eddy\",\"ticket_id\":\"${tid}\",\"score\":2,\"comment\":\"Ana waited too long\"}" }, now_val)
+        assert csat.status == 200u16
+        let sum = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/tickets/csat/summary", query: "project_id=eddy", body: "" }, now_val)
+        assert sum.status == 200u16 && json_get_i64(sum.body, "count", 0i64) == 1i64
+        let pol = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "POST", path: "/api/crm/sla/policies", query: "", body: "{\"project_id\":\"eddy\",\"priority\":\"low\",\"first_response_mins\":90,\"resolution_mins\":900}" }, now_val)
+        assert pol.status == 200u16 && pol.body.contains("\"first_response_mins\":90")
+        let scan = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "POST", path: "/api/crm/sla/scan", query: "", body: "{\"project_id\":\"eddy\"}" }, now_val)
+        assert scan.status == 200u16 && scan.body.contains("\"newly_breached\":0")
+        let mac = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "POST", path: "/api/crm/macros", query: "", body: "{\"project_id\":\"eddy\",\"name\":\"bad\",\"body_template\":\"{{../../etc}}\"}" }, now_val)
+        assert mac.status == 400u16
+
+        // MCP round-trip: open on first inbound, reply, list, scan, feedback
+        let .Some(o) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(5i64, "freewill.crm_ticket_open", "{\"project_id\":\"eddy\",\"contact_id\":\"${ana}\",\"channel\":\"in_app\",\"body_text\":\"Feature: calendar sync\",\"priority\":\"high\"}")) else { assert false; return }
+        let (ok_o, txt_o) = mcp_extract_result(o)
+        assert ok_o
+        let t2 = json_get_str(txt_o, "id", "")
+        let .Some(rp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(6i64, "freewill.crm_ticket_reply", "{\"project_id\":\"eddy\",\"ticket_id\":\"${t2}\",\"body_text\":\"Logged it\"}")) else { assert false; return }
+        let (ok_r, txt_r) = mcp_extract_result(rp)
+        assert ok_r && txt_r.contains("\"status\":\"open\"")
+        let .Some(ls) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(7i64, "freewill.crm_ticket_list", "{\"project_id\":\"eddy\",\"priority\":\"high\"}")) else { assert false; return }
+        let (ok_l, txt_l) = mcp_extract_result(ls)
+        assert ok_l && json_get_i64(txt_l, "count", 0i64) == 1i64
+        let .Some(sc) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(8i64, "freewill.crm_ticket_sla_scan", "{\"project_id\":\"eddy\"}")) else { assert false; return }
+        let (ok_s, _) = mcp_extract_result(sc)
+        assert ok_s
+        let .Some(cs) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(9i64, "freewill.crm_ticket_csat", "{\"project_id\":\"eddy\",\"ticket_id\":\"${t2}\",\"score\":5}")) else { assert false; return }
+        let (ok_c, _) = mcp_extract_result(cs)
+        assert !ok_c
+        let .Some(fbr) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(10i64, "freewill.crm_ticket_feedback", "{\"project_id\":\"eddy\",\"ticket_id\":\"${t2}\"}")) else { assert false; return }
+        let (ok_f, txt_f) = mcp_extract_result(fbr)
+        assert ok_f && json_get_str(txt_f, "feedback_id", "").starts_with("fbk_")
+        let .Some(xp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(11i64, "freewill.crm_ticket_list", "{\"project_id\":\"stucky\",\"ticket_id\":\"${t2}\"}")) else { assert false; return }
+        let (ok_x, _) = mcp_extract_result(xp)
+        assert !ok_x
+
+        // GDPR forget scrubs ticket subject, CSAT comment and external_ref
+        let _ = forget_contact(mut crm, "eddy", ana.clone(), now_s)?
+        let scrubbed = get_ticket(mut crm, "eddy", tid.clone())?
+        assert scrubbed.subject == "" && scrubbed.csat_comment == "" && scrubbed.external_ref == ""
+        assert scrubbed.csat_score == 2i64
+        assert sup_count(mut crm, "SELECT COUNT(*) FROM fw_tickets WHERE subject LIKE '%Ana%' OR csat_comment LIKE '%Ana%'")? == 0i64
+    }
+}
