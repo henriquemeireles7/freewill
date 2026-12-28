@@ -56,17 +56,105 @@
     if (list) list.innerHTML = state.activity.map((a) => `<li><span>${esc(a.summary)}</span><span class="mono muted">${esc(a.ts)}</span></li>`).join("");
   }
 
+  // ---------- API token (FREEWILL_API_TOKEN) ----------
+  // The token is kept in sessionStorage (this tab only) unless the operator ticks "Remember",
+  // then in localStorage. It only ever leaves the page as an Authorization header: never in a
+  // URL, a log line, a toast or the activity feed.
+  const TOKEN_KEY = "freewill_api_token";
+  const auth = { token: "", remembered: false, required: false, rejected: false, prompted: false };
+  const storageOf = (name) => { try { return window[name] || null; } catch (_) { return null; } };
+
+  function readToken() {
+    for (const name of ["sessionStorage", "localStorage"]) {
+      try {
+        const v = (storageOf(name) && storageOf(name).getItem(TOKEN_KEY)) || "";
+        if (v) return { token: v, remembered: name === "localStorage" };
+      } catch (_) { /* storage blocked: the token lives in memory only */ }
+    }
+    return { token: "", remembered: false };
+  }
+
+  function writeToken(token, remember) {
+    for (const name of ["sessionStorage", "localStorage"]) {
+      try { if (storageOf(name)) storageOf(name).removeItem(TOKEN_KEY); } catch (_) { /* storage blocked */ }
+    }
+    auth.token = token;
+    auth.remembered = Boolean(token && remember);
+    if (!token) return;
+    try { storageOf(remember ? "localStorage" : "sessionStorage").setItem(TOKEN_KEY, token); } catch (_) { /* memory only */ }
+  }
+
+  // Header values cannot hold spaces or control bytes, and fetch() throws on non-Latin-1 text.
+  const tokenProblem = (tok) => (!tok ? "Enter the token." : tok.length > 512 ? "That token is too long."
+    : /[^\x21-\x7e]/.test(tok) ? "Tokens cannot contain spaces or non-ASCII characters." : "");
+
+  const unavailable = (what) => (auth.required ? `Locked: enter the API token to load ${what}.` : `Unable to load ${what}.`);
+
+  function renderAuth() {
+    const banner = $("auth-banner"), btn = $("btn-token");
+    if (banner) banner.hidden = !auth.required;
+    const txt = $("auth-banner-text");
+    if (txt) {
+      txt.textContent = auth.rejected
+        ? "The server rejected the saved token. Enter the current FREEWILL_API_TOKEN to unlock the panels."
+        : "This server has FREEWILL_API_TOKEN set, so every panel stays locked until you enter it.";
+    }
+    if (btn) btn.setAttribute("data-token", auth.token ? "set" : auth.required ? "missing" : "none");
+    const forget = $("auth-forget");
+    if (forget) forget.hidden = !auth.token;
+  }
+
+  function openAuthDialog() {
+    const dlg = $("auth-dialog");
+    if (!dlg || dlg.open) return;
+    $("auth-token-input").value = "";
+    $("auth-remember").checked = auth.remembered;
+    const msg = $("auth-error");
+    msg.hidden = !auth.rejected;
+    msg.textContent = auth.rejected ? "The last token was rejected (401)." : "";
+    renderAuth();
+    if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", "");
+    $("auth-token-input").focus();
+  }
+
+  function closeAuthDialog() {
+    const dlg = $("auth-dialog");
+    $("auth-token-input").value = "";
+    if (dlg && dlg.open) { if (typeof dlg.close === "function") dlg.close(); else dlg.removeAttribute("open"); }
+  }
+
+  function onUnauthorized(sentToken) {
+    // A reply to a request sent with an older token (or none) says nothing about the current one.
+    if (sentToken !== auth.token) return;
+    if (sentToken) { writeToken("", false); auth.rejected = true; }
+    const first = !auth.required;
+    auth.required = true;
+    setStatus(false);
+    renderAuth();
+    if (first && !auth.prompted) { auth.prompted = true; openAuthDialog(); }
+  }
+
   async function api(path, opts = {}) {
     const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+    const sentToken = auth.token;
+    if (sentToken) headers.Authorization = `Bearer ${sentToken}`;
+    // A value fetch() cannot put in a header is left to the server's project_id validation.
+    if (opts.project && /^[\x21-\x7e]{1,64}$/.test(opts.project)) headers["X-Freewill-Project"] = opts.project;
     let body = opts.body;
     if (body && typeof body === "object" && !(body instanceof FormData)) {
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(body);
     }
-    const res = await fetch(path, { method: opts.method || "GET", headers, body });
+    const res = await fetch(path, { method: opts.method || "GET", headers, body, credentials: "same-origin", referrerPolicy: "no-referrer" });
     const text = await res.text();
     let parsed = {};
     try { parsed = text ? JSON.parse(text) : {}; } catch (_) { parsed = { raw: text }; }
+    if (res.status === 401) {
+      onUnauthorized(sentToken);
+      const err = new Error(sentToken ? "API token rejected (401). Enter a valid token." : "API token required (401). Use the API token button to unlock.");
+      err.auth = true;
+      throw err;
+    }
     if (!res.ok) throw new Error(parsed.error || `${res.status} ${res.statusText}`);
     return parsed;
   }
@@ -75,8 +163,43 @@
     state.connected = ok;
     const pill = $("status-pill"), label = $("status-text");
     if (!pill || !label) return;
-    pill.className = ok ? "pill pill-connected" : "pill pill-offline";
-    label.textContent = ok ? "Connected" : "Offline";
+    const locked = !ok && auth.required;
+    pill.className = ok ? "pill pill-connected" : locked ? "pill pill-locked" : "pill pill-offline";
+    label.textContent = ok ? "Connected" : locked ? "Token required" : "Offline";
+  }
+
+  async function saveToken(e) {
+    e.preventDefault();
+    const tok = $("auth-token-input").value.trim();
+    const problem = tokenProblem(tok);
+    if (problem) { const msg = $("auth-error"); msg.textContent = problem; msg.hidden = false; return; }
+    writeToken(tok, $("auth-remember").checked);
+    auth.required = false;
+    auth.rejected = false;
+    auth.prompted = false;
+    closeAuthDialog();
+    renderAuth();
+    await Promise.allSettled([preloadAllViews(), state.view === "overview" ? Promise.resolve() : syncActiveView()]);
+    if (auth.required) return;
+    pushActivity(auth.remembered ? "API token accepted, kept on this device" : "API token accepted for this tab");
+    showToast("API token accepted. Panels unlocked.");
+  }
+
+  function forgetToken() {
+    writeToken("", false);
+    closeAuthDialog();
+    renderAuth();
+    pushActivity("API token forgotten");
+    syncActiveView();
+  }
+
+  function bindAuth() {
+    $("btn-token").addEventListener("click", openAuthDialog);
+    $("auth-banner-btn").addEventListener("click", openAuthDialog);
+    $("form-auth").addEventListener("submit", saveToken);
+    $("auth-cancel").addEventListener("click", closeAuthDialog);
+    $("auth-forget").addEventListener("click", forgetToken);
+    $("auth-dialog").addEventListener("close", () => { $("auth-token-input").value = ""; });
   }
 
   function applyTheme(theme) {
@@ -136,7 +259,7 @@
         </div>`).join("");
       markViewLoaded("overview");
     } catch (_) {
-      box.innerHTML = `<div class="empty-state">Approvals endpoint unreachable. Start freewill serve to review pending Four-Stops tokens.</div>`;
+      box.innerHTML = `<div class="empty-state">${auth.required ? unavailable("Four-Stops approvals") : "Approvals endpoint unreachable. Start freewill serve to review pending Four-Stops tokens."}</div>`;
     }
   }
 
@@ -177,7 +300,7 @@
           </td></tr>`;
       }).join("") : `<tr><td colspan="6" class="empty-cell">No workflows registered yet.</td></tr>`;
     } else {
-      wfBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load workflows from /api/workflows.</td></tr>`;
+      wfBody.innerHTML = `<tr><td colspan="6" class="empty-cell">${unavailable("workflows from /api/workflows")}</td></tr>`;
     }
 
     if (dlqRes.status === "fulfilled") {
@@ -189,7 +312,7 @@
         <td>${d.replayed ? "--" : `<button type="button" class="btn btn-secondary btn-sm" data-dlq-replay="${esc(d.id)}">Replay</button>`}</td></tr>`).join("")
         : `<tr><td colspan="5" class="empty-cell">Dead-letter queue is clear.</td></tr>`;
     } else {
-      dlqBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load dead-letter queue.</td></tr>`;
+      dlqBody.innerHTML = `<tr><td colspan="5" class="empty-cell">${unavailable("dead-letter queue")}</td></tr>`;
     }
     markViewLoaded("loops");
   }
@@ -234,7 +357,7 @@
       renderTasks();
     } else {
       state.tasks = [];
-      $("board-tasks-list").innerHTML = `<div class="empty-state">Unable to load tasks from /api/board/tasks.</div>`;
+      $("board-tasks-list").innerHTML = `<div class="empty-state">${unavailable("tasks from /api/board/tasks")}</div>`;
     }
     if (locksRes.status === "fulfilled") {
       const locks = pickList(locksRes.value, ["locks", "items", "data"]);
@@ -243,7 +366,7 @@
         <td class="mono">${esc(l.task_id || "--")}</td><td class="mono">${esc(l.owner || "--")}</td><td class="mono">${esc(fmtTime(l.expires_ms))}</td></tr>`).join("")
         : `<tr><td colspan="5" class="empty-cell">No active surface collision locks.</td></tr>`;
     } else {
-      locksBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load surface locks.</td></tr>`;
+      locksBody.innerHTML = `<tr><td colspan="5" class="empty-cell">${unavailable("surface locks")}</td></tr>`;
     }
     markViewLoaded("board");
   }
@@ -260,7 +383,7 @@
         <td class="mono">${fmtNum(r.p50_ms)}</td><td class="mono">${fmtNum(r.p95_ms)}</td><td class="mono">${fmtNum(r.p99_ms)}</td></tr>`).join("")
         : `<tr><td colspan="7" class="empty-cell">No latency rollups yet.</td></tr>`;
     } else {
-      rBody.innerHTML = `<tr><td colspan="7" class="empty-cell">Unable to load OTel rollups.</td></tr>`;
+      rBody.innerHTML = `<tr><td colspan="7" class="empty-cell">${unavailable("OTel rollups")}</td></tr>`;
     }
 
     if (eRes.status === "fulfilled") {
@@ -272,7 +395,7 @@
         <td><span class="badge ${e.spike_alert ? "badge-terracotta" : "badge-neutral"}">${e.spike_alert ? "SPIKE" : "NORMAL"}</span></td></tr>`).join("")
         : `<tr><td colspan="5" class="empty-cell">No grouped errors recorded.</td></tr>`;
     } else {
-      eBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load grouped errors.</td></tr>`;
+      eBody.innerHTML = `<tr><td colspan="5" class="empty-cell">${unavailable("grouped errors")}</td></tr>`;
     }
     markViewLoaded("otel");
   }
@@ -293,7 +416,7 @@
           <td><button type="button" class="btn btn-secondary btn-sm" data-exp-eval="${esc(e.id)}">Evaluate</button></td></tr>`;
       }).join("") : `<tr><td colspan="6" class="empty-cell">No experiments configured yet.</td></tr>`;
     } else {
-      expBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load experiments.</td></tr>`;
+      expBody.innerHTML = `<tr><td colspan="6" class="empty-cell">${unavailable("experiments")}</td></tr>`;
     }
 
     if (axRes.status === "fulfilled") {
@@ -309,7 +432,7 @@
           <td><span class="badge ${a.status === "playbook_2apps" ? "badge-teal" : "badge-neutral"}">${esc(a.status || "candidate")}</span></td></tr>`;
       }).join("") : `<tr><td colspan="5" class="empty-cell">No Bayesian axioms registered yet.</td></tr>`;
     } else {
-      axBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load axioms.</td></tr>`;
+      axBody.innerHTML = `<tr><td colspan="5" class="empty-cell">${unavailable("axioms")}</td></tr>`;
     }
     markViewLoaded("experiments");
   }
@@ -340,7 +463,7 @@
           <td>${locked ? `<span class="badge badge-terracotta">LOCKED: ${esc(lockLabel)}</span>` : `<span class="badge badge-neutral">Non-money</span>`}</td></tr>`;
       }).join("") : `<tr><td colspan="5" class="empty-cell">No Gen 3 findings recorded.</td></tr>`;
     } else {
-      fBody.innerHTML = `<tr><td colspan="5" class="empty-cell">Unable to load Gen 3 findings.</td></tr>`;
+      fBody.innerHTML = `<tr><td colspan="5" class="empty-cell">${unavailable("Gen 3 findings")}</td></tr>`;
     }
 
     if (pRes.status === "fulfilled") {
@@ -354,7 +477,7 @@
         <td><button type="button" class="btn btn-secondary btn-sm" data-probe-run="${esc(p.id)}">Run Probe</button></td></tr>`).join("")
         : `<tr><td colspan="6" class="empty-cell">No health probes configured.</td></tr>`;
     } else {
-      pBody.innerHTML = `<tr><td colspan="6" class="empty-cell">Unable to load health probes.</td></tr>`;
+      pBody.innerHTML = `<tr><td colspan="6" class="empty-cell">${unavailable("health probes")}</td></tr>`;
     }
 
     if (iRes.status === "fulfilled") {
@@ -365,7 +488,7 @@
         <td class="mono">${esc(inc.rollback_status || "none")}</td></tr>`).join("")
         : `<tr><td colspan="3" class="empty-cell">No open incidents.</td></tr>`;
     } else {
-      iBody.innerHTML = `<tr><td colspan="3" class="empty-cell">Unable to load incidents.</td></tr>`;
+      iBody.innerHTML = `<tr><td colspan="3" class="empty-cell">${unavailable("incidents")}</td></tr>`;
     }
 
     if (rRes.status === "fulfilled") {
@@ -376,7 +499,7 @@
         <td><span class="badge ${rb.status === "executed" || rb.status === "succeeded" ? "badge-teal" : rb.status === "blocked_four_stops" ? "badge-terracotta" : "badge-amber"}">${esc(rb.status || "blocked")}</span></td></tr>`).join("")
         : `<tr><td colspan="3" class="empty-cell">No rollback hooks executed.</td></tr>`;
     } else {
-      rBody.innerHTML = `<tr><td colspan="3" class="empty-cell">Unable to load rollbacks.</td></tr>`;
+      rBody.innerHTML = `<tr><td colspan="3" class="empty-cell">${unavailable("rollbacks")}</td></tr>`;
     }
     markViewLoaded("gen3");
   }
@@ -563,8 +686,14 @@
   let savedTheme = "dark";
   try { savedTheme = localStorage.getItem("freewill_theme") || "dark"; } catch (err) { state.storageWarning = String(err); }
   applyTheme(savedTheme);
+  const stored = readToken();
+  auth.token = stored.token;
+  auth.remembered = stored.remembered;
   bindEvents();
+  bindAuth();
+  renderAuth();
   pushActivity("Mission Control initialized");
   preloadAllViews();
-  setInterval(() => syncActiveView(true), 15000);
+  // While locked, auto-sync would only collect more 401s; Refresh or a saved token resumes it.
+  setInterval(() => { if (!auth.required) syncActiveView(true); }, 15000);
 })();

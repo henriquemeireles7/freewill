@@ -270,12 +270,12 @@ priv fn finish_response(mut srv: PollServer, move c: HttpConn) needs { std.sys.N
     keep_conn(mut srv, HttpConn { raw: c.raw, since_ms: mono_ms(), reqs: c.reqs + 1u32, arm: c.arm }, false)
 }
 
-priv fn start_response(mut srv: PollServer, move c: HttpConn, res: HttpResponse, keep: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let hdr = std.bytes.of_str(http_wire_headers_conn(res, keep))
-    let body: [u8] = res.body
-    let total = hdr.len() + body.len
+priv fn start_response_slices(
+    mut srv: PollServer, move c: HttpConn, hdr_bytes: [u8], body: [u8], keep: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = hdr_bytes.len + body.len
     let fd = std.os.from_raw(c.raw)
-    let sent: i64 = try { std.sys.Net.send_vectored2(fd, hdr.view_of(), body)?.to_i64() } catch {
+    let sent: i64 = try { std.sys.Net.send_vectored2(fd, hdr_bytes, body)?.to_i64() } catch {
         std.sys.IoError { kind, .. } => if io_retryable(kind) { 0i64 } else { -1i64 }
     }
     let _ = std.os.into_raw(move fd)
@@ -288,10 +288,21 @@ priv fn start_response(mut srv: PollServer, move c: HttpConn, res: HttpResponse,
         finish_response(mut srv, move c)
         return
     }
-    c.out = unsent_tail(hdr.view_of(), body, sent.to_u64())
+    c.out = unsent_tail(hdr_bytes, body, sent.to_u64())
     c.out_pos = 0u64
     c.write_deadline_ms = mono_ms() + srv.lim.write_timeout_ms
     keep_conn(mut srv, move c, true)
+}
+
+priv fn start_response(mut srv: PollServer, move c: HttpConn, res: HttpResponse, keep: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hdr = std.bytes.of_str(http_wire_headers_conn(res, keep))
+    match res.body_bytes {
+        .Some(bs) => start_response_slices(mut srv, move c, hdr.view_of(), bs.view_of(), keep)
+        .None => {
+            let body: [u8] = res.body
+            start_response_slices(mut srv, move c, hdr.view_of(), body, keep)
+        }
+    }
 }
 
 priv fn flush_out(mut srv: PollServer, move c: HttpConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -579,6 +590,7 @@ pub fn serve_http_loop_with_crm(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, listener: std.os.Fd, cfg: HttpServerConfig,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let cache = ServerCache { last_tick_ms: now_ms(), mcp: mcp_remote_state_from_env() }
+    warm_gzip_asset_cache(mut cache.gzip_assets)
     let lim = http_conn_limits_from_env()
     let polled = provide { std.sys.Poll.Live } { serve_poll_loop(mut db, mut crm_db, mut cache, cfg, listener, lim) }
     let running = !polled

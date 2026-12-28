@@ -7,6 +7,53 @@ pub struct WebAsset {
     pub body: str
 }
 
+pub const GZIP_ASSET_LEVEL: u8 = 6u8
+
+// Gzipped copies of the embedded assets, filled once per server (warm_gzip_asset_cache) so a
+// request never pays for compression.
+pub struct GzipAssetCache {
+    pub index_html: Option<std.bytes.Bytes> = .None
+    pub styles_css: Option<std.bytes.Bytes> = .None
+    pub app_js: Option<std.bytes.Bytes> = .None
+    pub crm_js: Option<std.bytes.Bytes> = .None
+    pub crm_css: Option<std.bytes.Bytes> = .None
+    pub favicon_svg: Option<std.bytes.Bytes> = .None
+}
+
+pub fn gzip_compress_str(body: str) -> std.bytes.Bytes {
+    let raw = std.bytes.of_str(body)
+    std.bytes.Bytes.from_vec(std.compress.gzip.compress_level(raw.view_of(), GZIP_ASSET_LEVEL))
+}
+
+priv fn get_or_fill_gz(mut slot: Option<std.bytes.Bytes>, body: str) -> std.bytes.Bytes {
+    if slot is .Some(cached) { return cached.clone() }
+    let gz = gzip_compress_str(body)
+    slot = .Some(gz.clone())
+    gz
+}
+
+priv fn gz_for_path(mut cache: GzipAssetCache, path: str, body: str) -> std.bytes.Bytes {
+    if path == "/" || path == "/index.html" { return get_or_fill_gz(mut cache.index_html, body) }
+    if path == "/styles.css" { return get_or_fill_gz(mut cache.styles_css, body) }
+    if path == "/app.js" { return get_or_fill_gz(mut cache.app_js, body) }
+    if path == "/crm.js" { return get_or_fill_gz(mut cache.crm_js, body) }
+    if path == "/crm.css" { return get_or_fill_gz(mut cache.crm_css, body) }
+    if path == "/favicon.svg" { return get_or_fill_gz(mut cache.favicon_svg, body) }
+    gzip_compress_str(body)
+}
+
+// Same paths and content types as get_web_asset; the body is the gzip member of the asset.
+pub fn get_web_asset_gzip_cached(mut cache: GzipAssetCache, path: str) -> Option<(str, std.bytes.Bytes)> {
+    let .Some(asset) = get_web_asset(path) else { return .None }
+    .Some((asset.content_type.clone(), gz_for_path(mut cache, path, asset.body)))
+}
+
+pub fn warm_gzip_asset_cache(mut cache: GzipAssetCache) {
+    for p in list_web_asset_paths() {
+        let _ = get_web_asset_gzip_cached(mut cache, p)
+    }
+}
+
 priv fn web_asset_favicon_svg() -> str {
     r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
   <rect width="24" height="24" rx="4" fill="#0D1117"/>

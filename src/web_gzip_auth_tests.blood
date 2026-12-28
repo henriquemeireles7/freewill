@@ -1,0 +1,137 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Mission Control: gzip static assets and API token wiring (cl-7b49)
+// ---------------------------------------------------------------------------
+
+priv fn gz_req(path: str, accept_encoding: str) -> HttpRequest {
+    HttpRequest { method: "GET", path: path.clone(), query: "", host_header: "127.0.0.1:8787", accept_encoding: accept_encoding.clone() }
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "accepts_gzip honours codings, q-values and wildcards" {
+    assert !accepts_gzip("")
+    assert !accepts_gzip("identity")
+    assert !accepts_gzip("br, deflate")
+    assert accepts_gzip("gzip")
+    assert accepts_gzip("GZIP")
+    assert accepts_gzip("x-gzip")
+    assert accepts_gzip("gzip, deflate, br, zstd")
+    assert accepts_gzip("br;q=1.0, gzip;q=0.5")
+    assert !accepts_gzip("gzip;q=0")
+    assert !accepts_gzip("gzip; q=0.000")
+    assert accepts_gzip("gzip;q=0.001")
+    assert accepts_gzip("*")
+    assert !accepts_gzip("*;q=0")
+    assert !accepts_gzip("br, *;q=0")
+    assert accepts_gzip("*;q=0, gzip")
+    assert !accepts_gzip("gzip;q=0, *")
+}
+
+test "static assets are served gzipped with Vary when the client accepts gzip" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+        let total_plain = 0u64
+        let total_gz = 0u64
+        for p in list_web_asset_paths() {
+            let plain = route_http_request(mut db, gz_req(p, ""), ts)
+            assert plain.status == 200u16
+            assert plain.body_bytes is .None
+            assert plain.extra_headers.contains("Vary: Accept-Encoding")
+            assert !plain.extra_headers.contains("Content-Encoding")
+            let gz = route_http_request(mut db, gz_req(p, "gzip, deflate, br"), ts)
+            assert gz.status == 200u16
+            assert gz.content_type == plain.content_type
+            assert gz.cache == plain.cache
+            assert gz.extra_headers.contains("Content-Encoding: gzip")
+            assert gz.extra_headers.contains("Vary: Accept-Encoding")
+            let .Some(bs) = gz.body_bytes else { assert false; return }
+            let hdr = http_wire_headers(gz)
+            assert hdr.contains("Content-Length: ${bs.len()}\r\n")
+            assert hdr.contains("Content-Encoding: gzip\r\n")
+            let raw = std.compress.gzip.decompress(bs.view_of(), 4_194_304u64)?
+            let want = std.bytes.of_str(plain.body)
+            assert same_bytes(raw.view_of(), want.view_of())
+            total_plain = total_plain + plain.body.len()
+            total_gz = total_gz + bs.len()
+        }
+        // Compression has to pay for itself across the asset set.
+        assert total_gz * 3u64 < total_plain
+        // q=0 refuses gzip and falls back to the plain body.
+        let refused = route_http_request(mut db, gz_req("/app.js", "gzip;q=0"), ts)
+        assert refused.body_bytes is .None
+        assert refused.body.contains("Authorization")
+        let missing = route_http_request(mut db, gz_req("/nope.js", "gzip"), ts)
+        assert missing.status == 404u16
+    }
+}
+
+test "gzip asset cache fills once and warms every embedded path" {
+    let cache = GzipAssetCache {}
+    warm_gzip_asset_cache(mut cache)
+    assert cache.index_html is .Some(_)
+    assert cache.styles_css is .Some(_)
+    assert cache.app_js is .Some(_)
+    assert cache.crm_js is .Some(_)
+    assert cache.crm_css is .Some(_)
+    assert cache.favicon_svg is .Some(_)
+    let .Some((ctype, a)) = get_web_asset_gzip_cached(mut cache, "/") else { assert false; return }
+    let .Some((_, b)) = get_web_asset_gzip_cached(mut cache, "/index.html") else { assert false; return }
+    assert ctype == "text/html; charset=utf-8"
+    assert same_bytes(a.view_of(), b.view_of())
+    assert get_web_asset_gzip_cached(mut cache, "/missing.css") is .None
+}
+
+test "token set: untrusted api calls get 401 with a Bearer challenge, no token keeps 403" {
+    let tok_cfg = HttpServerConfig { bind_host: "127.0.0.1", port: 8787u16, api_token: "ui-fixture-tok", extra_hosts: "" }
+    let open_cfg = HttpServerConfig { bind_host: "127.0.0.1", port: 8787u16, api_token: "", extra_hosts: "" }
+    let bare = HttpRequest { method: "GET", path: "/api/crm/contacts", query: "project_id=freewill", host_header: "127.0.0.1:8787" }
+    let .Some(denied) = check_http_guard(bare, tok_cfg) else { assert false; return }
+    assert denied.status == 401u16
+    assert denied.extra_headers.contains("WWW-Authenticate: Bearer")
+    assert !denied.body.contains("ui-fixture-tok")
+    let wrong = HttpRequest { method: "GET", path: "/api/pulse", query: "", host_header: "127.0.0.1:8787", auth_header: "Bearer nope" }
+    let .Some(wrong_res) = check_http_guard(wrong, tok_cfg) else { assert false; return }
+    assert wrong_res.status == 401u16
+    let ok = HttpRequest {
+        method: "GET", path: "/api/crm/contacts", query: "project_id=freewill", host_header: "127.0.0.1:8787",
+        auth_header: "Bearer ui-fixture-tok", project_header: "freewill",
+    }
+    assert check_http_guard(ok, tok_cfg) is .None
+    // Static UI stays reachable so the operator can load the page and enter the token.
+    assert check_http_guard(gz_req("/", "gzip"), tok_cfg) is .None
+    let cross = HttpRequest { method: "POST", path: "/api/board/tasks", query: "", host_header: "127.0.0.1:8787", origin_header: "https://evil.example" }
+    let .Some(forbidden) = check_http_guard(cross, open_cfg) else { assert false; return }
+    assert forbidden.status == 403u16
+    assert !forbidden.extra_headers.contains("WWW-Authenticate")
+}
+
+test "mission control sends the bearer token and project header, never in urls" {
+    let .Some(js) = get_web_asset("/app.js") else { assert false; return }
+    assert js.body.contains("headers.Authorization = `Bearer ")
+    assert js.body.contains("headers[\"X-Freewill-Project\"]")
+    assert js.body.contains("sessionStorage")
+    assert js.body.contains("res.status === 401")
+    assert !js.body.contains("?token=")
+    assert !js.body.contains("access_token")
+    assert !js.body.contains("console.")
+    let .Some(crm) = get_web_asset("/crm.js") else { assert false; return }
+    assert crm.body.contains("project: S.project")
+    let .Some(html) = get_web_asset("/") else { assert false; return }
+    assert html.body.contains("id=\"auth-dialog\"")
+    assert html.body.contains("id=\"auth-banner\"")
+    assert html.body.contains("id=\"btn-token\"")
+    assert html.body.contains("method=\"dialog\"")
+    assert html.body.contains("type=\"password\"")
+    let hdr = http_wire_headers(HttpResponse { status: 200u16, body: "{}", cors_origin: "http://localhost:3000" })
+    assert hdr.contains("X-Freewill-Project")
+}

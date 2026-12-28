@@ -33,10 +33,19 @@
           <span>FOUR-STOPS LOCKED</span>
         </span>
         <button id="btn-kill-switch" class="btn btn-danger-outline" type="button" aria-pressed="false"><span id="kill-switch-label">Kill Switch: Off</span></button>
+        <button id="btn-token" class="btn btn-secondary btn-token" type="button" data-token="none" aria-haspopup="dialog" aria-controls="auth-dialog">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.4"/></svg>
+          <span>API Token</span><span class="token-dot" aria-hidden="true"></span>
+        </button>
         <button id="btn-theme" class="btn btn-secondary" type="button" aria-label="Toggle color theme"><span id="theme-label">Light Mode</span></button>
         <button id="btn-refresh" class="btn btn-primary" type="button">Refresh</button>
       </div>
     </header>
+
+    <div id="auth-banner" class="auth-banner" role="alert" hidden>
+      <p><strong>API token required.</strong> <span id="auth-banner-text">This server has FREEWILL_API_TOKEN set, so every panel stays locked until you enter it.</span></p>
+      <button id="auth-banner-btn" class="btn btn-primary btn-sm" type="button">Enter Token</button>
+    </div>
 
     <section class="kpi-strip" aria-label="System telemetry summary">
       <article class="kpi-card" data-jump-view="loops"><div class="kpi-label">Durable Loops</div><div class="kpi-value mono" id="kpi-loops">0 / 0</div><div class="kpi-sub">Active / Open DLQ</div></article>
@@ -316,6 +325,20 @@
   <dialog id="crm-dialog" class="crm-dialog" aria-labelledby="crm-dialog-title">
     <div class="crm-dialog-head"><h2 id="crm-dialog-title">Record</h2><button id="crm-dialog-close" class="icon-btn" type="button" aria-label="Close dialog"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="square"/></svg></button></div>
     <div id="crm-dialog-body" class="crm-dialog-body"></div>
+  </dialog>
+  <dialog id="auth-dialog" class="auth-dialog" aria-labelledby="auth-dialog-title" aria-describedby="auth-dialog-desc">
+    <form id="form-auth" class="auth-form" method="dialog" autocomplete="off" novalidate>
+      <h2 id="auth-dialog-title">API Token</h2>
+      <p id="auth-dialog-desc" class="auth-desc">Paste the FREEWILL_API_TOKEN this server was started with. It is sent only as an <span class="mono">Authorization: Bearer</span> header and is kept in this tab's session storage, or in local storage if you tick Remember.</p>
+      <label class="field"><span>Bearer token</span><input id="auth-token-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="512"></label>
+      <label class="check-field"><input id="auth-remember" type="checkbox"><span>Remember on this device</span></label>
+      <p id="auth-error" class="auth-error" role="alert" hidden></p>
+      <div class="auth-actions">
+        <button id="auth-forget" class="btn btn-secondary" type="button" hidden>Forget Token</button>
+        <button id="auth-cancel" class="btn btn-secondary" type="button">Cancel</button>
+        <button class="btn btn-primary" type="submit">Unlock</button>
+      </div>
+    </form>
   </dialog>
   <script src="/app.js" defer></script>
 </body>

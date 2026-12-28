@@ -26,6 +26,7 @@ pub struct HttpRequest {
     pub webhook_ts: str = ""
     pub project_header: str = ""
     pub mcp_protocol: str = ""
+    pub accept_encoding: str = ""
     pub keep_alive: bool = false
     pub body: str = ""
 }
@@ -35,6 +36,7 @@ pub struct HttpResponse {
     pub status_text: str = "OK"
     pub content_type: str = "application/json; charset=utf-8"
     pub body: str = ""
+    pub body_bytes: Option<std.bytes.Bytes> = .None
     pub cache: str = "no-cache"
     pub cors_origin: str = ""
     pub extra_headers: str = ""
@@ -53,6 +55,7 @@ pub struct ServerCache {
     pub last_tick_ms: i64 = 0i64
     pub mcp: McpRemoteState = McpRemoteState {}
     pub rollups: OtelRollupCache = OtelRollupCache {}
+    pub gzip_assets: GzipAssetCache = GzipAssetCache {}
 }
 
 priv struct HeadScan {
@@ -81,15 +84,34 @@ pub fn http_static(content_type: str, body: str, cache: str) -> HttpResponse {
     HttpResponse { status: 200u16, status_text: "OK", content_type: content_type.clone(), body: body.clone(), cache: if cache.is_empty() { "no-cache" } else { cache.clone() } }
 }
 
+pub fn http_static_gzip(content_type: str, move gz_bytes: std.bytes.Bytes, cache: str) -> HttpResponse {
+    HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: content_type.clone(),
+        body: "",
+        body_bytes: .Some(gz_bytes),
+        cache: if cache.is_empty() { "no-cache" } else { cache.clone() },
+        extra_headers: "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n",
+    }
+}
+
+pub fn http_response_body_len(res: HttpResponse) -> u64 {
+    match res.body_bytes {
+        .Some(bs) => bs.len()
+        .None => res.body.len()
+    }
+}
+
 priv fn encode_wire_headers(res: HttpResponse, keep_alive: bool) -> str {
     let cache = if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }
     let cors = if res.cors_origin.is_empty() {
         ""
     } else {
-        "Access-Control-Allow-Origin: ${res.cors_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Idempotency-Key\r\nVary: Origin\r\n"
+        "Access-Control-Allow-Origin: ${res.cors_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Idempotency-Key, X-Freewill-Project\r\nVary: Origin\r\n"
     }
     let conn = if keep_alive { "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=256" } else { "Connection: close" }
-    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}${cors}${res.extra_headers}Cache-Control: ${cache}\r\n${conn}\r\n\r\n"
+    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${http_response_body_len(res)}\r\n${SEC_HEADERS}${cors}${res.extra_headers}Cache-Control: ${cache}\r\n${conn}\r\n\r\n"
 }
 
 pub fn http_wire_headers(res: HttpResponse) -> str {
@@ -103,8 +125,13 @@ pub fn http_wire_headers_conn(res: HttpResponse, keep_alive: bool) -> str {
 priv fn send_http_response(conn: std.os.Fd, res: HttpResponse, keep_alive: bool) needs { std.sys.Net } fails { std.sys.IoError } {
     let hdr_str = if keep_alive { http_wire_headers_conn(res, true) } else { http_wire_headers(res) }
     let hdr = std.bytes.of_str(hdr_str)
-    let body = std.bytes.of_str(res.body)
-    let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), body.view_of())?
+    match res.body_bytes {
+        .Some(bs) => { let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), bs.view_of())? }
+        .None => {
+            let body = std.bytes.of_str(res.body)
+            let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), body.view_of())?
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -137,41 +164,106 @@ pub fn query_i64(query: str, key: str, fallback: i64) -> i64 {
 // HTTP/1.1 Header & Request Parsing (delegated to bloodkit.http)
 // ---------------------------------------------------------------------------
 
-priv fn extract_custom_headers(headers: [bloodkit.http.HttpHeader]) -> (str, str, str, str, str) {
-    let idem = ""
-    let wh_sig = ""
-    let wh_ts = ""
-    let proj = ""
-    let mcp_ver = ""
+priv fn q_value_is_positive(val: str) -> bool {
+    let v = val.trim()
+    if v.is_empty() { return true }
+    let first = v.byte(0u64)
+    if first == '1' { return true }
+    if first != '0' { return true }
+    for i in 1u64..v.len() {
+        let b = v.byte(i)
+        if b >= '1' && b <= '9' { return true }
+    }
+    false
+}
+
+priv fn encoding_params_positive(params: [str]) -> bool {
+    for i in 1u64..params.len() {
+        let p = params[i].trim()
+        if p.is_empty() { continue }
+        let eq_pos: Option<u64> = try { .Some(p.find("=")?) } catch { std.NotFound { .. } => .None }
+        if eq_pos is .Some(pos) {
+            if ascii_lower(p[0u64..pos].trim()) == "q" {
+                return q_value_is_positive(p[(pos + 1u64)..p.len()].clone())
+            }
+        }
+    }
+    true
+}
+
+pub fn accepts_gzip(accept_encoding: str) -> bool {
+    let raw = accept_encoding.trim()
+    if raw.is_empty() { return false }
+    let explicit_gzip: Option<bool> = .None
+    let wildcard: Option<bool> = .None
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() { continue }
+        let segs = trimmed.split(";")
+        let coding = ascii_lower(segs[0u64].trim())
+        if coding == "gzip" || coding == "x-gzip" {
+            let pos = encoding_params_positive(segs.view_of())
+            explicit_gzip = match explicit_gzip {
+                .Some(prev) => .Some(prev || pos)
+                .None => .Some(pos)
+            }
+        } else if coding == "*" {
+            wildcard = .Some(encoding_params_positive(segs.view_of()))
+        }
+    }
+    match explicit_gzip {
+        .Some(ok) => ok
+        .None => wildcard ?? false
+    }
+}
+
+priv struct CustomHeaders {
+    idem: str = ""
+    wh_sig: str = ""
+    wh_ts: str = ""
+    proj: str = ""
+    mcp_ver: str = ""
+    accept_enc: str = ""
+}
+
+priv fn apply_x_header(mut ch: CustomHeaders, name: str, val: str, nlen: u64) {
+    if nlen == 17u64 && name == "x-idempotency-key" && ch.idem.is_empty() { ch.idem = val.clone() }
+    else if nlen == 20u64 && name == "x-freewill-signature" { ch.wh_sig = val.clone() }
+    else if nlen == 19u64 && name == "x-hub-signature-256" && ch.wh_sig.is_empty() { ch.wh_sig = val.clone() }
+    else if nlen == 20u64 && name == "x-freewill-timestamp" { ch.wh_ts = val.clone() }
+    else if nlen == 18u64 && name == "x-freewill-project" { ch.proj = val.clone() }
+}
+
+priv fn extract_custom_headers(headers: [bloodkit.http.HttpHeader]) -> CustomHeaders {
+    let ch = CustomHeaders {}
     for h in headers {
         let nb: [u8] = h.name
         if nb.is_empty() { continue }
         let c0 = nb[0u64]
-        if c0 == 'i' && nb.len == 15u64 && h.name == "idempotency-key" {
-            idem = h.value.clone()
+        if c0 == 'a' && nb.len == 15u64 && h.name == "accept-encoding" {
+            ch.accept_enc = if ch.accept_enc.is_empty() { h.value.clone() } else { "${ch.accept_enc}, ${h.value}" }
+        } else if c0 == 'i' && nb.len == 15u64 && h.name == "idempotency-key" {
+            ch.idem = h.value.clone()
         } else if c0 == 'm' && nb.len == 20u64 && h.name == "mcp-protocol-version" {
-            mcp_ver = h.value.trim()
+            ch.mcp_ver = h.value.trim()
         } else if c0 == 'x' {
-            if nb.len == 17u64 && h.name == "x-idempotency-key" && idem.is_empty() { idem = h.value.clone() }
-            else if nb.len == 20u64 && h.name == "x-freewill-signature" { wh_sig = h.value.clone() }
-            else if nb.len == 19u64 && h.name == "x-hub-signature-256" && wh_sig.is_empty() { wh_sig = h.value.clone() }
-            else if nb.len == 20u64 && h.name == "x-freewill-timestamp" { wh_ts = h.value.clone() }
-            else if nb.len == 18u64 && h.name == "x-freewill-project" { proj = h.value.clone() }
+            apply_x_header(mut ch, h.name, h.value, nb.len)
         }
     }
-    (idem, wh_sig, wh_ts, proj, mcp_ver)
+    ch
 }
 
 priv fn from_bloodkit_request(bk: bloodkit.http.HttpRequest) -> Option<HttpRequest> {
     if !bloodkit.http.is_safe_request_path(bk.path) { return .None }
-    let (idem, wh_sig, wh_ts, proj, mcp_ver) = extract_custom_headers(bk.headers.view_of())
+    let ch = extract_custom_headers(bk.headers.view_of())
     let ctype = if bk.content_type.is_empty() { "" } else { ascii_lower(bk.content_type) }
     .Some(HttpRequest {
         method: bk.method.clone(), path: bk.path.clone(), query: bk.query.clone(),
         auth_header: bk.auth_header.clone(), host_header: bk.host.clone(), origin_header: bk.origin.clone(),
-        referer_header: bk.referer.clone(), fetch_site: bk.fetch_site.clone(), idempotency_key: idem,
-        content_type: ctype, webhook_sig: wh_sig, webhook_ts: wh_ts,
-        project_header: proj, mcp_protocol: mcp_ver, keep_alive: bk.keep_alive, body: bk.body.clone(),
+        referer_header: bk.referer.clone(), fetch_site: bk.fetch_site.clone(), idempotency_key: ch.idem,
+        content_type: ctype, webhook_sig: ch.wh_sig, webhook_ts: ch.wh_ts,
+        project_header: ch.proj, mcp_protocol: ch.mcp_ver, accept_encoding: ch.accept_enc,
+        keep_alive: bk.keep_alive, body: bk.body.clone(),
     })
 }
 
@@ -326,6 +418,17 @@ pub fn api_request_trusted(req: HttpRequest, cfg: HttpServerConfig) -> bool {
     bloodkit.http.is_trusted_origin_or_referer(to_bk_security_req(req), to_bk_server_cfg(cfg))
 }
 
+// With FREEWILL_API_TOKEN set, a missing or wrong Bearer is a 401 so Mission Control can ask
+// the operator for the token; without a token the loopback/Origin checks failed, which is a 403.
+pub fn untrusted_api_response(cfg: HttpServerConfig) -> HttpResponse {
+    if cfg.api_token.is_empty() {
+        return http_error(403u16, "Forbidden: untrusted Host, Origin, Referer, or missing Bearer token")
+    }
+    let res = http_error(401u16, "Unauthorized: valid Bearer token required")
+    res.extra_headers = "WWW-Authenticate: Bearer realm=\"freewill\"\r\n"
+    res
+}
+
 pub fn check_http_guard(req: HttpRequest, cfg: HttpServerConfig) -> Option<HttpResponse> {
     if req.path == MCP_REMOTE_PATH {
         // /mcp authenticates with its own scoped bearer tokens inside route_mcp_remote.
@@ -336,7 +439,7 @@ pub fn check_http_guard(req: HttpRequest, cfg: HttpServerConfig) -> Option<HttpR
     }
     let is_api = req.path.starts_with("/api/") || req.path.starts_with("/v1/") || req.path.starts_with("/webhooks/") || req.method != "GET"
     if is_api {
-        if !api_request_trusted(req, cfg) { return .Some(http_error(403u16, "Forbidden: untrusted Host, Origin, Referer, or missing Bearer token")) }
+        if !api_request_trusted(req, cfg) { return .Some(untrusted_api_response(cfg)) }
         return .None
     }
     if !api_host_allowed(req.host_header, cfg.port, cfg.bind_host, cfg.extra_hosts) {

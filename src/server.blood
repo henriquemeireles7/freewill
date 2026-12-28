@@ -75,11 +75,19 @@ priv struct RollbacksListPayload {
 // Static UI Assets & Health / Pulse
 // ---------------------------------------------------------------------------
 
-priv fn route_static(req: HttpRequest) -> Option<HttpResponse> {
+priv fn route_static(mut cache: ServerCache, req: HttpRequest) -> Option<HttpResponse> {
     if req.method != "GET" { return .None }
+    let cache_hdr = if req.path == "/" || req.path == "/index.html" { "no-cache" } else { "public, max-age=300" }
+    if accepts_gzip(req.accept_encoding) {
+        if get_web_asset_gzip_cached(mut cache.gzip_assets, req.path) is .Some((ctype, gz)) {
+            return .Some(http_static_gzip(ctype, move gz, cache_hdr))
+        }
+        return .None
+    }
     if get_web_asset(req.path) is .Some(asset) {
-        let cache = if req.path == "/" || req.path == "/index.html" { "no-cache" } else { "public, max-age=300" }
-        return .Some(http_static(asset.content_type, asset.body, cache))
+        let res = http_static(asset.content_type, asset.body, cache_hdr)
+        res.extra_headers = "Vary: Accept-Encoding\r\n"
+        return .Some(res)
     }
     .None
 }
@@ -559,7 +567,7 @@ priv fn route_http_core_pre(
         if route_health_pulse(mut db, mut cache, req, now) is .Some(res) { return .Some(res) }
         if req.path == "/api/otel/rollups" { return .Some(handle_otel_rollups_cached(mut db, mut cache.rollups, req)) }
         if !req.path.starts_with("/api/") && !req.path.starts_with("/v1/") {
-            if route_static(req) is .Some(res) { return .Some(res) }
+            if route_static(mut cache, req) is .Some(res) { return .Some(res) }
         }
         return .None
     }

@@ -83,16 +83,17 @@ pub fn web_asset_crm_js() -> str {
   }
   const emptyState = (title, hint) => h("div", { class: "crm-state" }, h("strong", null, title), hint ? h("span", null, hint) : null);
 
-  // ---------- API (same-origin, same auth as the rest of Mission Control) ----------
+  // ---------- API (same-origin, same Bearer token as the rest of Mission Control) ----------
+  // Every CRM call also names its project in X-Freewill-Project, matching the project_id it sends.
   function get(view, path, params) {
     const qs = new URLSearchParams({ project_id: S.project });
     for (const [k, v] of Object.entries(params || {})) { if (has(v)) qs.set(k, String(v)); }
     S.calls[view] = (S.calls[view] || 0) + 1;
-    return MC.api(`${path}?${qs}`);
+    return MC.api(`${path}?${qs}`, { project: S.project });
   }
   function post(view, path, body) {
     S.calls[view] = (S.calls[view] || 0) + 1;
-    return MC.api(path, { method: "POST", body: Object.assign({ project_id: S.project }, body) });
+    return MC.api(path, { method: "POST", project: S.project, body: Object.assign({ project_id: S.project }, body) });
   }
   const nextSeq = (k) => (S.seq[k] = (S.seq[k] || 0) + 1);
   const stale = (k, n) => S.seq[k] !== n;

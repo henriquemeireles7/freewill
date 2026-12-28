@@ -127,7 +127,7 @@ html, body {
 .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .field-wide { grid-column: span 2; }
 .field span { font-size: 12px; font-weight: 600; color: var(--ink-secondary); }
-input[type="text"], input[type="number"], input[type="search"], select {
+input[type="text"], input[type="number"], input[type="search"], input[type="password"], select {
   width: 100%; min-height: 44px; padding: 8px 11px; border-radius: 5px;
   border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink); font-family: inherit; font-size: 13px;
 }
@@ -180,6 +180,29 @@ input[type="text"], input[type="number"], input[type="search"], select {
 }
 .toast.is-error { border-color: var(--terracotta); background: var(--terracotta-soft); color: var(--terracotta-ink); }
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* ---------- API token ---------- */
+[hidden] { display: none !important; }
+.pill-locked { background: var(--amber-soft); color: var(--amber-ink); border-color: var(--amber); }
+.token-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--border-strong); }
+.btn-token[data-token="set"] .token-dot { background: var(--teal); }
+.btn-token[data-token="missing"] { border-color: var(--amber); }
+.btn-token[data-token="missing"] .token-dot { background: var(--amber); }
+.auth-banner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px;
+  padding: 10px 20px; background: var(--amber-soft); color: var(--amber-ink); border-bottom: 1px solid var(--amber); font-size: 13px;
+}
+.auth-banner p { margin: 0; }
+.auth-dialog {
+  width: min(460px, calc(100vw - 24px)); padding: 0; border-radius: 6px;
+  border: 1px solid var(--border-strong); background: var(--panel); color: var(--ink); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+.auth-dialog::backdrop { background: rgba(8, 11, 16, 0.62); }
+.auth-form { display: flex; flex-direction: column; gap: 12px; padding: 18px 20px 20px; }
+.auth-form h2 { margin: 0; font-size: 16px; }
+.auth-desc { margin: 0; color: var(--ink-secondary); font-size: 13px; }
+.auth-error { margin: 0; padding: 8px 10px; border-radius: 5px; border: 1px solid var(--terracotta); background: var(--terracotta-soft); color: var(--terracotta-ink); font-size: 13px; }
+.auth-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 
 @media (max-width: 1180px) {
   .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
