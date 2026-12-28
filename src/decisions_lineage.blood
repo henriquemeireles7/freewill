@@ -1,0 +1,304 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Decisions: Vote, Skip, Ask, Settings, Commit Receipts & End-to-Bottom Lineage
+// ---------------------------------------------------------------------------
+
+pub fn vote_decision(
+    mut db: bsqlite.Database, decision_id: str, vote: i64, reason: str, now: i64,
+) -> VoteResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    if vote != 1i64 && vote != -1i64 {
+        fail dec_err("invalid_vote", "vote must be 1 (upvote) or -1 (downvote)", "Pass vote: 1 or vote: -1")
+    }
+    let clean_reason = normalize_vote_reason(reason)?
+    let dec = fetch_decision(mut db, decision_id)?
+    let vid = make_id("dvt")
+    let vp: Vec<bsqlite.OwnedVal> = [
+        sql_text(vid.clone()), sql_text(dec.id.clone()), sql_text(dec.template_id.clone()),
+        sql_int(vote), sql_text(clean_reason.clone()), sql_int(now),
+    ]
+    let _ = dec_db_exec(mut db, "INSERT INTO fw_decision_votes (id, decision_id, template_id, vote, reason, created_at) VALUES (?1,?2,?3,?4,?5,?6)", vp.view_of())?
+    let net: i64 = vote
+    let downs: i64 = if vote < 0i64 { 1i64 } else { 0i64 }
+    if !dec.template_id.is_empty() {
+        let tp: Vec<bsqlite.OwnedVal> = [sql_text(dec.template_id.clone())]
+        let rs = dec_db_query(mut db, "SELECT COALESCE(SUM(vote), 0), COALESCE(SUM(CASE WHEN vote < 0 THEN 1 ELSE 0 END), 0) FROM fw_decision_votes WHERE template_id = ?1", tp.view_of())?
+        if !rs.rows.is_empty() { net = row_i64(rs.rows[0u64], 0u64); downs = row_i64(rs.rows[0u64], 1u64) }
+    }
+    let suppressed = !is_money_locked_decision(dec.format, dec.bucket, dec.approval_id) && !dec.template_id.is_empty() && downs >= 3i64 && net <= -3i64
+    VoteResult {
+        ok: true,
+        vote: DecisionVoteRecord { id: vid, decision_id: dec.id, template_id: dec.template_id, vote: vote, reason: clean_reason, created_at: now },
+        template_net_score: net, template_downvotes: downs, template_suppressed: suppressed,
+    }
+}
+
+pub fn skip_decision(mut db: bsqlite.Database, decision_id: str, now: i64) -> DecisionRecord needs { std.sys.Fs } fails { DecisionError } {
+    let dec = fetch_decision(mut db, decision_id)?
+    if dec.status != "open" {
+        fail dec_err("not_open", "cannot skip decision ${dec.id} with status ${dec.status}", "Only open decisions can be skipped")
+    }
+    let p: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_text(dec.id.clone())]
+    let _ = dec_db_exec(mut db, "UPDATE fw_decisions SET skip_count = skip_count + 1, updated_at = ?1 WHERE id = ?2", p.view_of())?
+    let out = dec
+    out.skip_count += 1i64
+    out.updated_at = now
+    out
+}
+
+pub fn ask_decision(
+    mut db: bsqlite.Database, project_id: str, app_id: str, title: str, context: str,
+    bucket: str, proposer_agent: str, now: i64,
+) -> AskResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let clean_ctx = if context.trim().is_empty() { "Founder ASK: research options and return a 3-option CHOICE decision card." } else { context.clone() }
+    let agent = if proposer_agent.trim().is_empty() { "founder" } else { proposer_agent.clone() }
+    let empty_opts: Vec<DecisionOptionInput> = []
+    let prop = propose_decision(mut db, project_id.clone(), app_id, "ASK", bucket, title, clean_ctx, agent, "founder_ask", "", 0.8, empty_opts.view_of(), "", now)?
+    let task = try {
+        create_task_for_decision(
+            mut db, project_id, "", "Research & propose 3 options: ${prop.decision.title}",
+            "", 80i64, "research,decision-options", "", "Founder ASK ${prop.decision.id}: ${prop.decision.context}",
+            prop.decision.id, now,
+        )?
+    } catch { BoardError { message } => fail dec_err("task_spawn_failed", message, "Verify project_id") }
+    AskResult { ok: true, decision: prop.decision, task: task }
+}
+
+pub fn get_decision_settings(mut db: bsqlite.Database) -> DecisionSettingsRecord needs { std.sys.Fs } fails { DecisionError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = dec_db_query(
+        mut db,
+        "SELECT id, target_features, target_quality, target_speed_safety, target_approvals, autonomy_json, updated_at FROM fw_decision_settings WHERE id = 'default' LIMIT 1",
+        empty.view_of(),
+    )?
+    if rs.rows.is_empty() { return DecisionSettingsRecord {} }
+    let r = rs.rows[0u64]
+    DecisionSettingsRecord {
+        id: row_str(r, 0u64), target_features: row_i64(r, 1u64), target_quality: row_i64(r, 2u64),
+        target_speed_safety: row_i64(r, 3u64), target_approvals: row_i64(r, 4u64),
+        autonomy_json: row_str(r, 5u64), updated_at: row_i64(r, 6u64),
+    }
+}
+
+pub fn update_decision_settings(
+    mut db: bsqlite.Database, target_features: i64, target_quality: i64,
+    target_speed_safety: i64, target_approvals: i64, autonomy_json: str, now: i64,
+) -> DecisionSettingsRecord needs { std.sys.Fs } fails { DecisionError } {
+    if target_features < 0i64 || target_quality < 0i64 || target_speed_safety < 0i64 || target_approvals < 0i64 {
+        fail dec_err("invalid_targets", "bucket targets must be non-negative", "Provide non-negative target percentages summing to 100")
+    }
+    let sum = target_features + target_quality + target_speed_safety + target_approvals
+    if sum != 100i64 {
+        fail dec_err("invalid_targets_sum", "bucket targets must sum to 100 (got ${sum})", "Adjust target_features + target_quality + target_speed_safety + target_approvals to equal 100")
+    }
+    let clean_auto = sanitize_text(autonomy_json, 2048u64)
+    let auto_val = if clean_auto.is_empty() { "{}" } else { clean_auto }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_int(target_features), sql_int(target_quality), sql_int(target_speed_safety),
+        sql_int(target_approvals), sql_text(auto_val.clone()), sql_int(now),
+    ]
+    let _ = dec_db_exec(
+        mut db,
+        "INSERT OR REPLACE INTO fw_decision_settings (id, target_features, target_quality, target_speed_safety, target_approvals, autonomy_json, updated_at) VALUES ('default', ?1, ?2, ?3, ?4, ?5, ?6)",
+        p.view_of(),
+    )?
+    DecisionSettingsRecord {
+        id: "default", target_features: target_features, target_quality: target_quality,
+        target_speed_safety: target_speed_safety, target_approvals: target_approvals,
+        autonomy_json: auto_val, updated_at: now,
+    }
+}
+
+pub fn record_commit_receipt(
+    mut db: bsqlite.Database, sha: str, project_id: str, task_id: str, decision_id: str,
+    agent: str, verified_json: str, latency_ms: i64, revenue_delta_cents: i64, now: i64,
+) -> CommitReceiptRecord needs { std.sys.Fs } fails { DecisionError } {
+    let clean_sha = sanitize_text(sha, 128u64)
+    if clean_sha.is_empty() { fail dec_err("missing_sha", "commit sha is required", "Pass the landed clot commit SHA") }
+    if !is_valid_project_id(project_id) { fail dec_err("invalid_project_id", "invalid project_id '${project_id}'", "Pass a valid lowercase project_id") }
+    let clean_task = sanitize_text(task_id, 128u64)
+    let clean_dec = sanitize_text(decision_id, 128u64)
+    if clean_dec.is_empty() && !clean_task.is_empty() {
+        let tp: Vec<bsqlite.OwnedVal> = [sql_text(clean_task.clone())]
+        let trs = dec_db_query(mut db, "SELECT decision_id FROM fw_tasks WHERE id = ?1", tp.view_of())?
+        if !trs.rows.is_empty() { clean_dec = row_str(trs.rows[0u64], 0u64) }
+    }
+    let clean_agent = sanitize_text(agent, 96u64)
+    let raw_ver = sanitize_text(verified_json, 2048u64)
+    let ver = if raw_ver.is_empty() { "{}" } else { raw_ver }
+    let lat = if latency_ms < 0i64 { 0i64 } else { latency_ms }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(clean_sha.clone()), sql_text(project_id.clone()), sql_text(clean_task.clone()),
+        sql_text(clean_dec.clone()), sql_text(clean_agent.clone()), sql_text(ver.clone()),
+        sql_int(lat), sql_int(revenue_delta_cents), sql_int(now),
+    ]
+    let _ = dec_db_exec(
+        mut db,
+        "INSERT OR REPLACE INTO fw_commit_receipts (sha, project_id, task_id, decision_id, agent, verified_json, latency_ms, revenue_delta_cents, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        p.view_of(),
+    )?
+    CommitReceiptRecord {
+        sha: clean_sha, project_id: project_id.clone(), task_id: clean_task, decision_id: clean_dec,
+        agent: clean_agent, verified_json: ver, latency_ms: lat, revenue_delta_cents: revenue_delta_cents, created_at: now,
+    }
+}
+
+priv fn lineage_otel_summary(mut db: bsqlite.Database, project_id: str, since_ms: i64) -> LineageOtelSummary needs { std.sys.Fs } fails { DecisionError } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_int(since_ms)]
+    let sp_rs = dec_db_query(mut db, "SELECT status, duration_ms FROM fw_otel_spans WHERE project_id = ?1 AND ts_ms >= ?2", p.view_of())?
+    let durs: Vec<f64> = Vec.with_capacity(sp_rs.rows.len())
+    let sum: f64 = 0.0
+    let errs: i64 = 0i64
+    for row in sp_rs.rows {
+        let st = ascii_lower(row_str(row, 0u64))
+        if st == "error" || st == "err" { errs += 1i64 }
+        let d = row_f64(row, 1u64)
+        durs.push(d)
+        sum += d
+    }
+    let avg = if durs.is_empty() { 0.0 } else { round4(sum / durs.len().to_f64()) }
+    let p95 = if durs.is_empty() {
+        0.0
+    } else {
+        durs.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+        let idx = std.f64.floor(0.95 * (durs.len() - 1u64).to_f64()).to_u64()
+        round4(durs[if idx < durs.len() { idx } else { durs.len() - 1u64 }])
+    }
+    let eg_rs = dec_db_query(mut db, "SELECT COUNT(*) FROM fw_otel_errors WHERE project_id = ?1 AND last_seen_ms >= ?2", p.view_of())?
+    let err_groups = if eg_rs.rows.is_empty() { 0i64 } else { row_i64(eg_rs.rows[0u64], 0u64) }
+    LineageOtelSummary { span_count: durs.len().to_i64(), error_count: errs, avg_ms: avg, p95_ms: p95, error_groups: err_groups }
+}
+
+priv fn lineage_experiments_and_rev(
+    mut db: bsqlite.Database, project_id: str, since_ms: i64,
+) -> (Vec<ExperimentRecord>, i64) needs { std.sys.Fs } fails { DecisionError } {
+    let ep: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_int(since_ms)]
+    let exp_rs = dec_db_query(
+        mut db,
+        "SELECT e.id, e.project_id, e.name, e.surface, e.metric, e.alpha, e.min_per_arm, e.max_visitors, e.control_weight, e.treatment_weight, e.status, e.winner, e.created_ms, COALESCE(SUM(CASE WHEN o.arm = 'treatment' THEN o.revenue_cents ELSE 0 END), 0), COALESCE(SUM(CASE WHEN o.arm = 'control' THEN o.revenue_cents ELSE 0 END), 0) FROM fw_experiments e LEFT JOIN fw_exp_observations o ON o.experiment_id = e.id WHERE e.project_id = ?1 AND e.created_ms >= ?2 GROUP BY e.id ORDER BY e.created_ms DESC LIMIT 20",
+        ep.view_of(),
+    )?
+    let exps: Vec<ExperimentRecord> = Vec.with_capacity(exp_rs.rows.len())
+    let rev_delta: i64 = 0i64
+    for row in exp_rs.rows {
+        exps.push(row_to_experiment(row))
+        rev_delta += row_i64(row, 13u64) - row_i64(row, 14u64)
+    }
+    (exps, rev_delta)
+}
+
+pub fn get_decision_lineage(mut db: bsqlite.Database, decision_id: str) -> DecisionLineage needs { std.sys.Fs } fails { DecisionError } {
+    let dec = fetch_decision(mut db, decision_id)?
+    let options = list_decision_options(mut db, dec.id)?
+    let dp: Vec<bsqlite.OwnedVal> = [sql_text(dec.id.clone())]
+    let v_rs = dec_db_query(mut db, "SELECT id, decision_id, template_id, vote, reason, created_at FROM fw_decision_votes WHERE decision_id = ?1 ORDER BY created_at DESC", dp.view_of())?
+    let votes: Vec<DecisionVoteRecord> = Vec.with_capacity(v_rs.rows.len())
+    for row in v_rs.rows {
+        votes.push(DecisionVoteRecord { id: row_str(row, 0u64), decision_id: row_str(row, 1u64), template_id: row_str(row, 2u64), vote: row_i64(row, 3u64), reason: row_str(row, 4u64), created_at: row_i64(row, 5u64) })
+    }
+    let tr_opt: Option<TasteRuleRecord> = if dec.decided_at > 0i64 {
+        let trp: Vec<bsqlite.OwnedVal> = [sql_text(dec.app_id.clone()), sql_text(dec.bucket.clone()), sql_int(dec.decided_at)]
+        let tr_rs = dec_db_query(mut db, "SELECT id, project_id, app_id, bucket, template_id, rule_text, chosen_summary, rejected_summary, confidence, created_at FROM fw_taste_rules WHERE app_id = ?1 AND bucket = ?2 AND created_at = ?3 ORDER BY id DESC LIMIT 1", trp.view_of())?
+        if tr_rs.rows.is_empty() { .None } else { .Some(row_to_taste_rule(tr_rs.rows[0u64])) }
+    } else { .None }
+    let tasks = try { list_tasks_by_decision(mut db, dec.id)? } catch { BoardError { message } => fail dec_err("db_error", message, "Retry lineage lookup") }
+    let rc_rs = dec_db_query(
+        mut db,
+        "SELECT sha, project_id, task_id, decision_id, agent, verified_json, latency_ms, revenue_delta_cents, created_at FROM fw_commit_receipts WHERE decision_id = ?1 OR task_id IN (SELECT id FROM fw_tasks WHERE decision_id = ?1) ORDER BY created_at DESC",
+        dp.view_of(),
+    )?
+    let receipts: Vec<CommitReceiptRecord> = Vec.with_capacity(rc_rs.rows.len())
+    let rev_cents: i64 = 0i64
+    for row in rc_rs.rows {
+        let r = row_to_receipt(row)
+        rev_cents += r.revenue_delta_cents
+        receipts.push(r)
+    }
+    let otel = lineage_otel_summary(mut db, dec.project_id, dec.created_at)?
+    let (exps, exp_rev) = lineage_experiments_and_rev(mut db, dec.project_id, dec.created_at)?
+    DecisionLineage {
+        ok: true, decision: dec, options: options, votes: votes, taste_rule: tr_opt,
+        tasks: tasks, commit_receipts: receipts, otel_summary: otel, experiments: exps,
+        financial_return_cents: rev_cents + exp_rev,
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DecisionsBenchResult {
+    pub ok: bool = true
+    pub seeded_open: i64 = 100i64
+    pub feed_iters: i64 = 20i64
+    pub feed_avg_us: i64 = 0i64
+    pub decide_iters: i64 = 20i64
+    pub decide_avg_us: i64 = 0i64
+    pub lineage_iters: i64 = 20i64
+    pub lineage_avg_us: i64 = 0i64
+}
+
+priv fn bench_bucket_for(i: i64) -> str {
+    let m = i % 4i64
+    if m == 0i64 { "FEATURES" } else if m == 1i64 { "QUALITY" } else if m == 2i64 { "SPEED_SAFETY" } else { "FEATURES" }
+}
+
+priv fn seed_decisions_bench(mut db: bsqlite.Database, base_ts: i64) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let opts: Vec<DecisionOptionInput> = [
+        DecisionOptionInput { id: "", label: "A", title: "Fast native path", summary: "Sub-5ms compiled Blood hot path", spawned_task_title: "Ship native path", spawned_task_tags: "perf,core" },
+        DecisionOptionInput { id: "", label: "B", title: "Cached fallback", summary: "Keep existing path with memoization" },
+        DecisionOptionInput { id: "", label: "C", title: "Defer to next sprint", summary: "Monitor telemetry first" },
+    ]
+    let open_ids: Vec<str> = []
+    let lineage_id = ""
+    for i in 0i64..120i64 {
+        let b = bench_bucket_for(i)
+        let p = propose_decision(mut db, "eddy", "eddy", "CHOICE", b, "Bench decision ${i}", "Measured workload context ${i}", "eddy-ceo", "tpl_${i % 10i64}", "A", 0.5 + (i % 10i64).to_f64() * 0.1, opts.view_of(), "", base_ts + i)?
+        if i < 20i64 {
+            let d = decide_decision(mut db, p.decision.id, "A", "Native speed wins", "", "founder", true, false, base_ts + 500i64 + i)?
+            if i == 0i64 {
+                lineage_id = p.decision.id.clone()
+                let _ = vote_decision(mut db, lineage_id, 1i64, "great_question", base_ts + 600i64)?
+                if !d.spawned_tasks.is_empty() {
+                    let _ = record_commit_receipt(mut db, "benchsha0001", "eddy", d.spawned_tasks[0u64].id, lineage_id, "eddy-ceo", "{\"ok\":true}", 4i64, 25_000i64, base_ts + 610i64)?
+                }
+            }
+        } else {
+            open_ids.push(p.decision.id)
+        }
+    }
+    try {
+        for s in 0i64..20i64 { let _ = ingest_span(mut db, "eddy", "tr_${s}", "", "api", "feed", "ok", 2.0 + s.to_f64(), "{}", base_ts + 700i64 + s)? }
+        let exp = create_experiment(mut db, "eddy", "bench-exp", "feed", "conversion", 0.05, 50i64, 1000i64, 50i64, 50i64, base_ts + 750i64)?
+        let _ = record_experiment_obs(mut db, exp.id, "eddy", "treatment", 100i64, 100i64, 20i64, 5000i64, base_ts + 760i64)?
+    } catch { _ => () }
+    (open_ids, lineage_id)
+}
+
+pub fn run_decisions_bench(mut db: bsqlite.Database) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let base_ts = now_ms() - 10_000i64
+    let seeded = try seed_decisions_bench(mut db, base_ts)
+    let (open_ids, lineage_id) = match seeded { .Ok(v) => v, .Err(e) => return dec_err_json(e) }
+    let t0 = std.sys.Clock.wall().ns
+    for i in 0i64..20i64 {
+        let r = try get_decisions_feed(mut db, "", "", 10i64, false, base_ts + 2000i64 + i)
+        if r is .Err(e) { return dec_err_json(e) }
+    }
+    let feed_us = (std.sys.Clock.wall().ns - t0) / 20_000i64
+
+    let t1 = std.sys.Clock.wall().ns
+    for i in 0u64..20u64 {
+        let r = try decide_decision(mut db, open_ids[i], "A", "Bench decide", "", "founder", true, false, base_ts + 3000i64 + i.to_i64())
+        if r is .Err(e) { return dec_err_json(e) }
+    }
+    let dec_us = (std.sys.Clock.wall().ns - t1) / 20_000i64
+
+    let t2 = std.sys.Clock.wall().ns
+    for _ in 0i64..20i64 {
+        let r = try get_decision_lineage(mut db, lineage_id)
+        if r is .Err(e) { return dec_err_json(e) }
+    }
+    let lin_us = (std.sys.Clock.wall().ns - t2) / 20_000i64
+
+    std.json.encode(DecisionsBenchResult {
+        ok: true, seeded_open: 100i64, feed_iters: 20i64, feed_avg_us: feed_us,
+        decide_iters: 20i64, decide_avg_us: dec_us, lineage_iters: 20i64, lineage_avg_us: lin_us,
+    })
+}

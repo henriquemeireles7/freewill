@@ -19,9 +19,25 @@ priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     let _ = db.exec("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000")?
 }
 
+priv fn ensure_tasks_decision_id_column(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let info = db.query("PRAGMA table_info(fw_tasks)")?
+    let has_col = false
+    for row in info.rows {
+        if row_str(row, 1u64) == "decision_id" {
+            has_col = true
+            break
+        }
+    }
+    if !has_col {
+        let _ = db.exec("ALTER TABLE fw_tasks ADD COLUMN decision_id TEXT NOT NULL DEFAULT ''")?
+    }
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_fw_tasks_decision ON fw_tasks(decision_id)")?
+}
+
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('fw_workflows','fw_tasks','fw_otel_spans','fw_experiments','fw_gen3_findings','fw_health_probes','fw_rollbacks')) OR (type = 'index' AND name IN ('idx_fw_spans_rollup','idx_fw_tasks_proj_prio'))")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 9i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('fw_workflows','fw_tasks','fw_otel_spans','fw_experiments','fw_gen3_findings','fw_health_probes','fw_rollbacks','fw_decisions','fw_decision_options','fw_decision_votes','fw_taste_rules','fw_decision_settings','fw_commit_receipts')) OR (type = 'index' AND name IN ('idx_fw_spans_rollup','idx_fw_tasks_proj_prio'))")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 15i64 {
+        ensure_tasks_decision_id_column(mut db)?
         return
     }
     let ddl = """
@@ -94,6 +110,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             result TEXT NOT NULL DEFAULT '',
             proof_sha TEXT NOT NULL DEFAULT '',
             unchecked TEXT NOT NULL DEFAULT '',
+            decision_id TEXT NOT NULL DEFAULT '',
             created_ms INTEGER NOT NULL DEFAULT 0,
             updated_ms INTEGER NOT NULL DEFAULT 0,
             closed_ms INTEGER NOT NULL DEFAULT 0
@@ -316,9 +333,107 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             ts_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_fw_rollbacks_proj ON fw_rollbacks(project_id, ts_ms DESC);
+        CREATE TABLE IF NOT EXISTS fw_decisions (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            app_id TEXT NOT NULL DEFAULT '',
+            format TEXT NOT NULL DEFAULT 'CHOICE',
+            bucket TEXT NOT NULL DEFAULT 'FEATURES',
+            title TEXT NOT NULL,
+            context TEXT NOT NULL DEFAULT '',
+            proposer_agent TEXT NOT NULL DEFAULT '',
+            template_id TEXT NOT NULL DEFAULT '',
+            recommended_option_id TEXT NOT NULL DEFAULT '',
+            expected_impact REAL NOT NULL DEFAULT 0.5,
+            taste_uncertainty REAL NOT NULL DEFAULT 1.0,
+            status TEXT NOT NULL DEFAULT 'open',
+            chosen_option_id TEXT NOT NULL DEFAULT '',
+            founder_why TEXT NOT NULL DEFAULT '',
+            shadow_predicted_option_id TEXT NOT NULL DEFAULT '',
+            shadow_agreed INTEGER NOT NULL DEFAULT 0,
+            approval_id TEXT NOT NULL DEFAULT '',
+            skip_count INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            decided_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_status_app ON fw_decisions(status, app_id, bucket, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_proj ON fw_decisions(project_id, status, decided_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_approval ON fw_decisions(approval_id);
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_template ON fw_decisions(template_id, status);
+
+        CREATE TABLE IF NOT EXISTS fw_decision_options (
+            id TEXT NOT NULL,
+            decision_id TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT 'A',
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            evidence_json TEXT NOT NULL DEFAULT '{}',
+            preview_type TEXT NOT NULL DEFAULT 'text',
+            preview_data TEXT NOT NULL DEFAULT '',
+            is_recommended INTEGER NOT NULL DEFAULT 0,
+            spawned_task_title TEXT NOT NULL DEFAULT '',
+            spawned_task_tags TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (decision_id, id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_opts_dec ON fw_decision_options(decision_id, label ASC);
+
+        CREATE TABLE IF NOT EXISTS fw_decision_votes (
+            id TEXT PRIMARY KEY,
+            decision_id TEXT NOT NULL,
+            template_id TEXT NOT NULL DEFAULT '',
+            vote INTEGER NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_votes_dec ON fw_decision_votes(decision_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_votes_tpl ON fw_decision_votes(template_id);
+
+        CREATE TABLE IF NOT EXISTS fw_taste_rules (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            app_id TEXT NOT NULL DEFAULT '',
+            bucket TEXT NOT NULL DEFAULT '',
+            template_id TEXT NOT NULL DEFAULT '',
+            rule_text TEXT NOT NULL,
+            chosen_summary TEXT NOT NULL DEFAULT '',
+            rejected_summary TEXT NOT NULL DEFAULT '',
+            confidence REAL NOT NULL DEFAULT 0.5,
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_taste_lookup ON fw_taste_rules(app_id, bucket, template_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_decision_settings (
+            id TEXT PRIMARY KEY,
+            target_features INTEGER NOT NULL DEFAULT 40,
+            target_quality INTEGER NOT NULL DEFAULT 25,
+            target_speed_safety INTEGER NOT NULL DEFAULT 20,
+            target_approvals INTEGER NOT NULL DEFAULT 15,
+            autonomy_json TEXT NOT NULL DEFAULT '{}',
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO fw_decision_settings (id, target_features, target_quality, target_speed_safety, target_approvals, autonomy_json, updated_at)
+        VALUES ('default', 40, 25, 20, 15, '{}', 0);
+
+        CREATE TABLE IF NOT EXISTS fw_commit_receipts (
+            sha TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            task_id TEXT NOT NULL DEFAULT '',
+            decision_id TEXT NOT NULL DEFAULT '',
+            agent TEXT NOT NULL DEFAULT '',
+            verified_json TEXT NOT NULL DEFAULT '{}',
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            revenue_delta_cents INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_fw_receipts_dec ON fw_commit_receipts(decision_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_receipts_task ON fw_commit_receipts(task_id);
+        CREATE INDEX IF NOT EXISTS idx_fw_spans_proj_ts ON fw_otel_spans(project_id, ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_fw_exp_proj_ts ON fw_experiments(project_id, created_ms DESC);
         COMMIT;
     """
     let _ = db.exec(ddl)?
+    ensure_tasks_decision_id_column(mut db)?
 }
 
 priv fn open_rw_keyed(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {

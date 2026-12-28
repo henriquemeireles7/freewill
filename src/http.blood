@@ -40,6 +40,7 @@ pub struct HttpResponse {
     pub content_type: str = "application/json; charset=utf-8"
     pub body: str = ""
     pub cache: str = "no-cache"
+    pub cors_origin: str = ""
 }
 
 pub struct HttpServerConfig {
@@ -107,13 +108,23 @@ pub fn http_static(content_type: str, body: str, cache: str) -> HttpResponse {
 
 pub fn http_wire_headers(res: HttpResponse) -> str {
     let cache = if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }
-    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}Cache-Control: ${cache}\r\nConnection: close\r\n\r\n"
+    let cors = if res.cors_origin.is_empty() {
+        ""
+    } else {
+        "Access-Control-Allow-Origin: ${res.cors_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Idempotency-Key\r\nVary: Origin\r\n"
+    }
+    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}${cors}Cache-Control: ${cache}\r\nConnection: close\r\n\r\n"
 }
 
 pub fn http_wire_headers_conn(res: HttpResponse, keep_alive: bool) -> str {
     if !keep_alive { return http_wire_headers(res) }
     let cache = if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }
-    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}Cache-Control: ${cache}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=15, max=256\r\n\r\n"
+    let cors = if res.cors_origin.is_empty() {
+        ""
+    } else {
+        "Access-Control-Allow-Origin: ${res.cors_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Idempotency-Key\r\nVary: Origin\r\n"
+    }
+    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\n${SEC_HEADERS}${cors}Cache-Control: ${cache}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=15, max=256\r\n\r\n"
 }
 
 priv fn send_http_response(conn: std.os.Fd, res: HttpResponse, keep_alive: bool) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -376,10 +387,34 @@ pub fn verify_webhook_signature(secret: str, sig_header: str, ts_header: str, bo
     ct_eq(sig_hex, expected)
 }
 
+priv fn is_valid_port_digits(s: str) -> bool {
+    if s.is_empty() || s.len() > 5u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+pub fn is_local_decisions_origin(origin: str) -> bool {
+    let orig = ascii_lower(origin.trim())
+    if !orig.starts_with("http://") { return false }
+    let authority = orig[7u64..orig.len()].trim()
+    if authority.is_empty() || authority.contains("/") || authority.contains("@") { return false }
+    if authority == "localhost" || authority == "127.0.0.1" || authority == "[::1]" { return true }
+    if authority.starts_with("localhost:") { return is_valid_port_digits(authority[10u64..authority.len()].clone()) }
+    if authority.starts_with("127.0.0.1:") { return is_valid_port_digits(authority[10u64..authority.len()].clone()) }
+    if authority.starts_with("[::1]:") { return is_valid_port_digits(authority[6u64..authority.len()].clone()) }
+    false
+}
+
 pub fn api_request_trusted(req: HttpRequest, cfg: HttpServerConfig) -> bool {
     if !cfg.api_token.is_empty() && bearer_matches(req.auth_header, cfg.api_token) { return true }
     if !cfg.api_token.is_empty() && !is_loopback_bind(cfg.bind_host) { return false }
     if !api_host_allowed(req.host_header, cfg.port, cfg.bind_host, cfg.extra_hosts) { return false }
+    if req.path.starts_with("/api/decisions") && !req.origin_header.is_empty() && is_local_decisions_origin(req.origin_header) {
+        return true
+    }
     let fs = ascii_lower(req.fetch_site.trim())
     if fs == "cross-site" || fs == "same-site" { return false }
     if !req.referer_header.is_empty() && !api_referer_allowed(req.referer_header, cfg.port, cfg.bind_host, cfg.extra_hosts) {

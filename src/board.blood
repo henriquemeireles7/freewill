@@ -26,6 +26,7 @@ pub struct BoardTask {
     pub result: str
     pub proof_sha: str
     pub unchecked: str
+    pub decision_id: str = ""
     pub created_ms: i64
     pub updated_ms: i64
     pub closed_ms: i64
@@ -65,7 +66,7 @@ pub struct BoardSearchResult {
     pub query_ms: i64
 }
 
-const TASK_COLS: str = "id, project_id, parent_id, title, owner, status, priority, tags_csv, surface, why, result, proof_sha, unchecked, created_ms, updated_ms, closed_ms"
+const TASK_COLS: str = "id, project_id, parent_id, title, owner, status, priority, tags_csv, surface, why, result, proof_sha, unchecked, decision_id, created_ms, updated_ms, closed_ms"
 
 priv fn board_err(msg: str) -> BoardError {
     BoardError { message: msg.clone() }
@@ -85,8 +86,8 @@ priv fn row_to_task(row: bsqlite.OutRow) -> BoardTask {
         title: row_str(row, 3u64), owner: row_str(row, 4u64), status: row_str(row, 5u64),
         priority: row_i64(row, 6u64), tags_csv: row_str(row, 7u64), surface: row_str(row, 8u64),
         why: row_str(row, 9u64), result: row_str(row, 10u64), proof_sha: row_str(row, 11u64),
-        unchecked: row_str(row, 12u64), created_ms: row_i64(row, 13u64),
-        updated_ms: row_i64(row, 14u64), closed_ms: row_i64(row, 15u64),
+        unchecked: row_str(row, 12u64), decision_id: row_str(row, 13u64), created_ms: row_i64(row, 14u64),
+        updated_ms: row_i64(row, 15u64), closed_ms: row_i64(row, 16u64),
     }
 }
 
@@ -125,9 +126,19 @@ pub fn list_subtasks(mut db: bsqlite.Database, parent_id: str) -> Vec<BoardTask>
     out
 }
 
-pub fn create_task(
+pub fn list_tasks_by_decision(mut db: bsqlite.Database, decision_id: str) -> Vec<BoardTask> needs { std.sys.Fs } fails { BoardError } {
+    let did = decision_id.trim()
+    if did.is_empty() { return [] }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(did)]
+    let rs = db_query_board(mut db, "SELECT ${TASK_COLS} FROM fw_tasks WHERE decision_id = ?1 ORDER BY created_ms ASC, id ASC", params.view_of())?
+    let out: Vec<BoardTask> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows { out.push(row_to_task(row)) }
+    out
+}
+
+pub fn create_task_for_decision(
     mut db: bsqlite.Database, project_id: str, parent_id: str, title: str,
-    owner: str, priority: i64, tags_csv: str, surface: str, why: str, now: i64,
+    owner: str, priority: i64, tags_csv: str, surface: str, why: str, decision_id: str, now: i64,
 ) -> BoardTask needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { BoardError } {
     if !is_valid_project_id(project_id) { fail board_err("invalid project_id: ${project_id}") }
     let clean_title = sanitize_text(title, 240u64)
@@ -141,21 +152,29 @@ pub fn create_task(
     let clean_tags = sanitize_text(tags_csv, 400u64)
     let clean_surface = sanitize_text(surface, 200u64)
     let clean_why = sanitize_text(why, 1000u64)
+    let clean_dec = sanitize_text(decision_id, 128u64)
     let id = make_id("tsk")
-    let sql = "INSERT INTO fw_tasks (id, project_id, parent_id, title, owner, status, priority, tags_csv, surface, why, result, proof_sha, unchecked, created_ms, updated_ms, closed_ms) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, '', '', '', ?10, ?11, 0)"
+    let sql = "INSERT INTO fw_tasks (id, project_id, parent_id, title, owner, status, priority, tags_csv, surface, why, result, proof_sha, unchecked, decision_id, created_ms, updated_ms, closed_ms) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, '', '', '', ?10, ?11, ?12, 0)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(id.clone()), sql_text(project_id.clone()), sql_text(clean_parent.clone()),
         sql_text(clean_title.clone()), sql_text(clean_owner.clone()), sql_int(priority),
         sql_text(clean_tags.clone()), sql_text(clean_surface.clone()), sql_text(clean_why.clone()),
-        sql_int(now), sql_int(now),
+        sql_text(clean_dec.clone()), sql_int(now), sql_int(now),
     ]
     let _ = db_exec_board(mut db, sql, params.view_of())?
     BoardTask {
         id: id, project_id: project_id.clone(), parent_id: clean_parent, title: clean_title,
         owner: clean_owner, status: "open", priority: priority, tags_csv: clean_tags,
         surface: clean_surface, why: clean_why, result: "", proof_sha: "", unchecked: "",
-        created_ms: now, updated_ms: now, closed_ms: 0i64,
+        decision_id: clean_dec, created_ms: now, updated_ms: now, closed_ms: 0i64,
     }
+}
+
+pub fn create_task(
+    mut db: bsqlite.Database, project_id: str, parent_id: str, title: str,
+    owner: str, priority: i64, tags_csv: str, surface: str, why: str, now: i64,
+) -> BoardTask needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { BoardError } {
+    create_task_for_decision(mut db, project_id, parent_id, title, owner, priority, tags_csv, surface, why, "", now)?
 }
 
 priv fn has_dep_path(mut db: bsqlite.Database, start_id: str, target_id: str) -> bool needs { std.sys.Fs } fails { BoardError } {

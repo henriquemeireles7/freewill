@@ -34,7 +34,7 @@ priv fn mcp_tool_result_json(ok: bool, text: str) -> str {
     w.finish()
 }
 
-priv fn push_tool_spec(mut w: std.json.Writer, name: str, desc: str, schema_raw: str) {
+pub fn push_tool_spec(mut w: std.json.Writer, name: str, desc: str, schema_raw: str) {
     w.begin_object()
     w.field_str("name", name)
     w.field_str("description", desc)
@@ -103,6 +103,7 @@ priv fn mcp_tools_list_result() -> str {
     push_tools_board_otel(mut w)
     push_tools_exp_gen3(mut w)
     push_tools_health_support(mut w)
+    push_tools_decisions(mut w)
     w.end_array()
     w.end_object()
     w.finish()

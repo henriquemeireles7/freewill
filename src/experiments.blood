@@ -250,7 +250,7 @@ pub fn create_experiment(
     }
 }
 
-priv fn row_to_experiment(row: bsqlite.OutRow) -> ExperimentRecord {
+pub fn row_to_experiment(row: bsqlite.OutRow) -> ExperimentRecord {
     ExperimentRecord {
         id: row_str(row, 0u64), project_id: row_str(row, 1u64), name: row_str(row, 2u64),
         surface: row_str(row, 3u64), metric: row_str(row, 4u64), alpha: row_f64(row, 5u64),

@@ -557,6 +557,7 @@ priv fn route_support(
 pub fn route_server_api(
     mut db: bsqlite.Database, req: HttpRequest, now: i64,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if route_decisions_api(mut db, req, now) is .Some(res) { return .Some(res) }
     if route_otel_ingest(mut db, req, now) is .Some(res) { return .Some(res) }
     if route_otel_query(mut db, req) is .Some(res) { return .Some(res) }
     if route_experiments(mut db, req, now) is .Some(res) { return .Some(res) }

@@ -1,0 +1,336 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// For-You Feed Ranking Algorithm, 4-Bucket Balance Boost, Template Quality,
+// Shadow CEO Agreement %, Autonomy Readiness & Decisions Log
+// ---------------------------------------------------------------------------
+
+const FEED_URGENCY_P0: f64 = 100.0
+const FEED_SKIP_DECAY_WEIGHT: f64 = 15.0
+const FEED_BALANCE_SCALE: f64 = 0.5
+const FEED_TEMPLATE_SCALE: f64 = 2.0
+const DEFAULT_AUTONOMY_MIN_DECIDED: i64 = 10i64
+const DEFAULT_AUTONOMY_MIN_AGREEMENT: f64 = 95.0
+
+@derive(std.Json, Eq, Show)
+pub struct FeedScoreBreakdown {
+    pub urgency_weight: f64 = 0.0
+    pub impact_score: f64 = 0.0
+    pub bucket_balance_boost: f64 = 0.0
+    pub template_quality_score: f64 = 0.0
+    pub skip_decay: f64 = 0.0
+    pub total_score: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DecisionFeedItem {
+    pub decision: DecisionRecord
+    pub options: Vec<DecisionOptionRecord>
+    pub score: f64 = 0.0
+    pub score_breakdown: FeedScoreBreakdown
+    pub suppressed: bool = false
+    pub auto_delegatable: bool = false
+    pub locked_human: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BucketMixStat {
+    pub bucket: str
+    pub target_pct: i64 = 0i64
+    pub actual_pct: f64 = 0.0
+    pub recent_count: i64 = 0i64
+    pub balance_boost: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ShadowBucketStat {
+    pub app_id: str
+    pub bucket: str
+    pub decided_count: i64 = 0i64
+    pub agreed_count: i64 = 0i64
+    pub agreement_pct: f64 = 0.0
+    pub autonomy_ready: bool = false
+    pub locked_human: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DecisionFeedResult {
+    pub ok: bool = true
+    pub items: Vec<DecisionFeedItem>
+    pub total_open: i64 = 0i64
+    pub suppressed_count: i64 = 0i64
+    pub bucket_mix: Vec<BucketMixStat>
+    pub shadow_stats: Vec<ShadowBucketStat>
+    pub query_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DecisionLogResult {
+    pub ok: bool = true
+    pub decisions: Vec<DecisionRecord>
+    pub total: i64 = 0i64
+    pub query_ms: i64 = 0i64
+}
+
+priv struct TemplateVoteAgg {
+    pub template_id: str
+    pub net_score: i64 = 0i64
+    pub downvotes: i64 = 0i64
+}
+
+priv struct BucketCounts {
+    pub features: i64 = 0i64
+    pub quality: i64 = 0i64
+    pub speed_safety: i64 = 0i64
+    pub approvals: i64 = 0i64
+    pub total: i64 = 0i64
+}
+
+priv fn load_recent_bucket_counts(mut db: bsqlite.Database) -> BucketCounts needs { std.sys.Fs } fails { DecisionError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = dec_db_query(
+        mut db,
+        "SELECT bucket FROM fw_decisions WHERE status IN ('decided', 'auto_decided') ORDER BY decided_at DESC LIMIT 20",
+        empty.view_of(),
+    )?
+    let c = BucketCounts {}
+    for row in rs.rows {
+        let b = row_str(row, 0u64)
+        c.total += 1i64
+        if b == "FEATURES" { c.features += 1i64 }
+        else if b == "QUALITY" { c.quality += 1i64 }
+        else if b == "SPEED_SAFETY" { c.speed_safety += 1i64 }
+        else if b == "APPROVALS" { c.approvals += 1i64 }
+    }
+    c
+}
+
+priv fn make_bucket_stat(name: str, target: i64, recent: i64, total: i64) -> BucketMixStat {
+    let actual = if total > 0i64 { round4((recent.to_f64() * 100.0) / total.to_f64()) } else { target.to_f64() }
+    let boost = if total > 0i64 { round4((target.to_f64() - actual) * FEED_BALANCE_SCALE) } else { 0.0 }
+    BucketMixStat { bucket: name.clone(), target_pct: target, actual_pct: actual, recent_count: recent, balance_boost: boost }
+}
+
+priv fn compute_bucket_mix(settings: DecisionSettingsRecord, counts: BucketCounts) -> Vec<BucketMixStat> {
+    [
+        make_bucket_stat("FEATURES", settings.target_features, counts.features, counts.total),
+        make_bucket_stat("QUALITY", settings.target_quality, counts.quality, counts.total),
+        make_bucket_stat("SPEED_SAFETY", settings.target_speed_safety, counts.speed_safety, counts.total),
+        make_bucket_stat("APPROVALS", settings.target_approvals, counts.approvals, counts.total),
+    ]
+}
+
+priv fn boost_for_bucket(mix: [BucketMixStat], bucket: str) -> f64 {
+    if bucket == "FEATURES" && mix.len() > 0u64 { return mix[0u64].balance_boost }
+    if bucket == "QUALITY" && mix.len() > 1u64 { return mix[1u64].balance_boost }
+    if bucket == "SPEED_SAFETY" && mix.len() > 2u64 { return mix[2u64].balance_boost }
+    if bucket == "APPROVALS" && mix.len() > 3u64 { return mix[3u64].balance_boost }
+    0.0
+}
+
+priv fn load_template_vote_aggs(mut db: bsqlite.Database) -> Vec<TemplateVoteAgg> needs { std.sys.Fs } fails { DecisionError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = dec_db_query(
+        mut db,
+        "SELECT template_id, COALESCE(SUM(vote), 0), COALESCE(SUM(CASE WHEN vote < 0 THEN 1 ELSE 0 END), 0) FROM fw_decision_votes WHERE template_id != '' GROUP BY template_id",
+        empty.view_of(),
+    )?
+    let out: Vec<TemplateVoteAgg> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        out.push(TemplateVoteAgg { template_id: row_str(row, 0u64), net_score: row_i64(row, 1u64), downvotes: row_i64(row, 2u64) })
+    }
+    out
+}
+
+priv fn lookup_template_agg(aggs: [TemplateVoteAgg], template_id: str) -> (i64, i64) {
+    if template_id.is_empty() { return (0i64, 0i64) }
+    for a in aggs {
+        if a.template_id == template_id { return (a.net_score, a.downvotes) }
+    }
+    (0i64, 0i64)
+}
+
+pub fn compute_shadow_stats(
+    mut db: bsqlite.Database, settings: DecisionSettingsRecord,
+) -> Vec<ShadowBucketStat> needs { std.sys.Fs } fails { DecisionError } {
+    let min_decided = json_get_i64(settings.autonomy_json, "min_decided", DEFAULT_AUTONOMY_MIN_DECIDED)
+    let min_agr = json_get_f64(settings.autonomy_json, "min_agreement_pct", DEFAULT_AUTONOMY_MIN_AGREEMENT)
+    let use_min_dec = if min_decided > 0i64 { min_decided } else { DEFAULT_AUTONOMY_MIN_DECIDED }
+    let use_min_agr = if std.f64.is_finite(min_agr) && min_agr > 0.0 { min_agr } else { DEFAULT_AUTONOMY_MIN_AGREEMENT }
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = dec_db_query(
+        mut db,
+        "SELECT app_id, bucket, COUNT(*), COALESCE(SUM(shadow_agreed), 0) FROM fw_decisions WHERE status IN ('decided', 'auto_decided') GROUP BY app_id, bucket ORDER BY app_id ASC, bucket ASC",
+        empty.view_of(),
+    )?
+    let out: Vec<ShadowBucketStat> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        let app = row_str(row, 0u64)
+        let b = row_str(row, 1u64)
+        let total = row_i64(row, 2u64)
+        let agreed = row_i64(row, 3u64)
+        let pct = if total > 0i64 { round4((agreed.to_f64() * 100.0) / total.to_f64()) } else { 0.0 }
+        let locked = b == "APPROVALS"
+        let ready = !locked && total >= use_min_dec && pct >= use_min_agr
+        out.push(ShadowBucketStat {
+            app_id: app, bucket: b, decided_count: total, agreed_count: agreed,
+            agreement_pct: pct, autonomy_ready: ready, locked_human: locked,
+        })
+    }
+    out
+}
+
+priv struct ScoredRow {
+    pub row_idx: u64
+    pub id: str
+    pub created_at: i64
+    pub score: f64
+    pub breakdown: FeedScoreBreakdown
+    pub suppressed: bool
+    pub locked: bool
+}
+
+priv fn cmp_scored_row_desc(a: ScoredRow, b: ScoredRow) -> std.Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.created_at > b.created_at { return .Less }
+    if a.created_at < b.created_at { return .Greater }
+    if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+}
+
+priv fn build_open_decisions_query(app_filter: str, bucket_filter: str) -> (str, Vec<bsqlite.OwnedVal>) {
+    let clauses: Vec<str> = ["status = 'open'"]
+    let params: Vec<bsqlite.OwnedVal> = []
+    if !app_filter.is_empty() {
+        params.push(sql_text(app_filter.clone()))
+        clauses.push("(app_id = ?${params.len()} OR project_id = ?${params.len()})")
+    }
+    if !bucket_filter.is_empty() {
+        params.push(sql_text(bucket_filter.clone()))
+        clauses.push("bucket = ?${params.len()}")
+    }
+    ("SELECT ${DECISION_COLS} FROM fw_decisions WHERE ${std.text.join(clauses, " AND ")}", params)
+}
+
+priv fn fetch_options_batch(
+    mut db: bsqlite.Database, dec_ids: [str],
+) -> Vec<DecisionOptionRecord> needs { std.sys.Fs } fails { DecisionError } {
+    if dec_ids.is_empty() { return [] }
+    let phs: Vec<str> = Vec.with_capacity(dec_ids.len())
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(dec_ids.len())
+    for i in 0u64..dec_ids.len() {
+        params.push(sql_text(dec_ids[i].clone()))
+        phs.push("?${i + 1u64}")
+    }
+    let sql = "SELECT ${OPTION_COLS} FROM fw_decision_options WHERE decision_id IN (${std.text.join(phs, ",")}) ORDER BY label ASC"
+    let rs = dec_db_query(mut db, sql, params.view_of())?
+    let out: Vec<DecisionOptionRecord> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows { out.push(row_to_option(row)) }
+    out
+}
+
+priv fn attach_options_to_items(mut items: Vec<DecisionFeedItem>, all_opts: [DecisionOptionRecord]) {
+    for o in all_opts {
+        for i in 0u64..items.len() {
+            if items[i].decision.id == o.decision_id {
+                items[i].options.push(o.clone())
+                break
+            }
+        }
+    }
+}
+
+pub fn get_decisions_feed(
+    mut db: bsqlite.Database, app_filter: str, bucket_filter: str,
+    limit: i64, include_suppressed: bool, now: i64,
+) -> DecisionFeedResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let timer = std.time.Timer.start()
+    let _synced = sync_approvals_to_decisions(mut db, now)?
+    let cap: u64 = if limit <= 0i64 { 10u64 } else if limit > 200i64 { 200u64 } else { limit.to_u64() }
+    let clean_app = app_filter.trim()
+    let clean_bucket = if bucket_filter.trim().is_empty() { "" } else { ascii_upper(bucket_filter.trim()) }
+    let settings = get_decision_settings(mut db)?
+    let counts = load_recent_bucket_counts(mut db)?
+    let bucket_mix = compute_bucket_mix(settings.clone(), counts)
+    let vote_aggs = load_template_vote_aggs(mut db)?
+    let shadow_stats = compute_shadow_stats(mut db, settings)?
+    let (sql, params) = build_open_decisions_query(clean_app, clean_bucket)
+    let rs = dec_db_query(mut db, sql, params.view_of())?
+    let scored: Vec<ScoredRow> = Vec.with_capacity(rs.rows.len())
+    let suppressed_count: i64 = 0i64
+    let total_open: i64 = rs.rows.len().to_i64()
+    let has_votes = !vote_aggs.is_empty()
+    for r_idx in 0u64..rs.rows.len() {
+        let row = rs.rows[r_idx]
+        let fmt = row_str(row, 3u64)
+        let bkt = row_str(row, 4u64)
+        let apr_id = row_str(row, 17u64)
+        let locked = is_money_locked_decision(fmt, bkt, apr_id)
+        let tpl_id = if has_votes { row_str(row, 8u64) } else { "" }
+        let (tpl_net, tpl_downs) = if has_votes { lookup_template_agg(vote_aggs.view_of(), tpl_id) } else { (0i64, 0i64) }
+        let suppressed = !locked && !tpl_id.is_empty() && tpl_downs >= 3i64 && tpl_net <= -3i64
+        if suppressed {
+            suppressed_count += 1i64
+            if !include_suppressed { continue }
+        }
+        let urgency = if locked { FEED_URGENCY_P0 } else { 0.0 }
+        let impact = round4(row_f64(row, 10u64) * row_f64(row, 11u64))
+        let balance = boost_for_bucket(bucket_mix.view_of(), bkt)
+        let tpl_score = round4(tpl_net.to_f64() * FEED_TEMPLATE_SCALE)
+        let skip_dec = round4(row_i64(row, 18u64).to_f64() * FEED_SKIP_DECAY_WEIGHT)
+        let total_sc = round4(urgency + impact + balance + tpl_score - skip_dec)
+        scored.push(ScoredRow {
+            row_idx: r_idx, id: row_str(row, 0u64), created_at: row_i64(row, 19u64), score: total_sc,
+            breakdown: FeedScoreBreakdown {
+                urgency_weight: urgency, impact_score: impact, bucket_balance_boost: balance,
+                template_quality_score: tpl_score, skip_decay: skip_dec, total_score: total_sc,
+            },
+            suppressed: suppressed, locked: locked,
+        })
+    }
+    scored.sort_by(cmp_scored_row_desc)
+    let keep = if scored.len() < cap { scored.len() } else { cap }
+    let items: Vec<DecisionFeedItem> = Vec.with_capacity(keep)
+    let top_ids: Vec<str> = Vec.with_capacity(keep)
+    for i in 0u64..keep {
+        let sr = scored[i]
+        top_ids.push(sr.id.clone())
+        items.push(DecisionFeedItem {
+            decision: row_to_decision(rs.rows[sr.row_idx]), options: [], score: sr.score,
+            score_breakdown: sr.breakdown.clone(), suppressed: sr.suppressed,
+            auto_delegatable: sr.suppressed, locked_human: sr.locked,
+        })
+    }
+    let batch_opts = fetch_options_batch(mut db, top_ids.view_of())?
+    attach_options_to_items(mut items, batch_opts.view_of())
+    DecisionFeedResult {
+        ok: true, items: items, total_open: total_open, suppressed_count: suppressed_count,
+        bucket_mix: bucket_mix, shadow_stats: shadow_stats, query_ms: timer.elapsed_ms().to_i64(),
+    }
+}
+
+pub fn list_decisions_log(
+    mut db: bsqlite.Database, status_filter: str, app_filter: str, limit: i64,
+) -> DecisionLogResult needs { std.sys.Fs, std.sys.Clock } fails { DecisionError } {
+    let timer = std.time.Timer.start()
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 500i64 { 500i64 } else { limit }
+    let clauses: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    let st = ascii_lower(status_filter.trim())
+    if !st.is_empty() {
+        params.push(sql_text(st))
+        clauses.push("status = ?${params.len()}")
+    }
+    let app = app_filter.trim()
+    if !app.is_empty() {
+        params.push(sql_text(app))
+        clauses.push("(app_id = ?${params.len()} OR project_id = ?${params.len()})")
+    }
+    let where_part = if clauses.is_empty() { "" } else { " WHERE ${std.text.join(clauses, " AND ")}" }
+    params.push(sql_int(lim))
+    let sql = "SELECT ${DECISION_COLS} FROM fw_decisions${where_part} ORDER BY CASE WHEN decided_at > 0 THEN decided_at ELSE updated_at END DESC, created_at DESC LIMIT ?${params.len()}"
+    let rs = dec_db_query(mut db, sql, params.view_of())?
+    let out: Vec<DecisionRecord> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows { out.push(row_to_decision(row)) }
+    DecisionLogResult { ok: true, decisions: out, total: rs.rows.len().to_i64(), query_ms: timer.elapsed_ms().to_i64() }
+}

@@ -4,11 +4,11 @@ namespace freewill
 // Stdio JSON-RPC 2.0 MCP Server & getzeny Wire Contract Tests
 // ---------------------------------------------------------------------------
 
-priv fn mcp_call_req(id: i64, name: str, args_raw: str) -> str {
+pub fn mcp_call_req(id: i64, name: str, args_raw: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(id)},\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args_raw}}}"
 }
 
-priv fn mcp_extract_result(resp: str) -> (bool, str) {
+pub fn mcp_extract_result(resp: str) -> (bool, str) {
     try {
         let root = std.json.Cursor.new(resp)
         let res = root.field("result")?

@@ -4,20 +4,20 @@ namespace freewill
 // MCP Tool Argument Helpers & Subsystem Dispatchers
 // ---------------------------------------------------------------------------
 
-priv fn d_str(args: Option<std.json.Cursor>, key: str, fallback: str) -> str {
+pub fn d_str(args: Option<std.json.Cursor>, key: str, fallback: str) -> str {
     match args {
         .Some(c) => try { c.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
         .None => fallback.clone()
     }
 }
 
-priv fn d_str2(args: Option<std.json.Cursor>, k1: str, k2: str, fallback: str) -> str {
+pub fn d_str2(args: Option<std.json.Cursor>, k1: str, k2: str, fallback: str) -> str {
     let v = d_str(args, k1, "")
     if !v.trim().is_empty() { return v }
     d_str(args, k2, fallback)
 }
 
-priv fn d_i64(args: Option<std.json.Cursor>, key: str, fallback: i64) -> i64 {
+pub fn d_i64(args: Option<std.json.Cursor>, key: str, fallback: i64) -> i64 {
     match args {
         .Some(c) => try { c.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
         .None => fallback
@@ -31,7 +31,7 @@ priv fn d_i64_alt(args: Option<std.json.Cursor>, k1: str, k2: str, fallback: i64
     d_i64(args, k2, fallback)
 }
 
-priv fn d_f64(args: Option<std.json.Cursor>, key: str, fallback: f64) -> f64 {
+pub fn d_f64(args: Option<std.json.Cursor>, key: str, fallback: f64) -> f64 {
     match args {
         .Some(c) => try {
             match c.get_field(key)? {
@@ -45,7 +45,7 @@ priv fn d_f64(args: Option<std.json.Cursor>, key: str, fallback: f64) -> f64 {
     }
 }
 
-priv fn d_bool(args: Option<std.json.Cursor>, key: str, fallback: bool) -> bool {
+pub fn d_bool(args: Option<std.json.Cursor>, key: str, fallback: bool) -> bool {
     match args {
         .Some(c) => try { c.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
         .None => fallback
@@ -529,5 +529,6 @@ pub fn dispatch_mcp_tool(
     if dispatch_mcp_board_otel(mut db, tool_name, args, ts) is .Some(r) { return r }
     if dispatch_mcp_exp(mut db, tool_name, args, ts) is .Some(r) { return r }
     if dispatch_mcp_gen3_health(mut db, tool_name, args, ts) is .Some(r) { return r }
+    if dispatch_mcp_decisions(mut db, tool_name, args, ts) is .Some(r) { return r }
     (false, "unknown tool: ${tool_name}")
 }

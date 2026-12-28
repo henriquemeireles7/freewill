@@ -81,6 +81,8 @@ priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys
         .Ok(db) => {
             let out = if cmd == "pulse" {
                 try { std.json.encode(build_pulse(mut db, now_ms())?) } catch { e => std.json.encode(ErrorPayload { ok: false, error: "${e}" }) }
+            } else if cmd == "bench-decisions" {
+                run_decisions_bench(mut db)
             } else if dispatch_loops_health(mut db, cmd, clean_rest.view_of()) is .Some(res) {
                 res
             } else if dispatch_board(mut db, cmd, clean_rest.view_of()) is .Some(res) {

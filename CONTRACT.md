@@ -16,6 +16,7 @@ Parallel subagents must use isolated `clot wt open --name <slug>` worktrees and 
 | `src/experiments.blood`, `src/experiments_tests.blood` | Wave 1: `otel-exp-gen3` | Deterministic SHA-256 bucketing, explicit-assignment SRM, Beta-Binomial/O'Brien-Fleming sequential stopping, Bayesian Axiom engine |
 | `src/gen3.blood`, `src/gen3_tests.blood` | Wave 1: `otel-exp-gen3` | Gen 3 `$0` -> `$0` heal -> small triage -> strong wake + Q0..Q4 Meta-Review + Four-Stops money guardrails |
 | `src/hook_ui.blood`, `web/*`, `src/web_assets.blood`, `docs/*`, `README.md` | Wave 1: `ui-docs` | Dark/light WCAG AA Mission Control web dashboard embedded in Blood + OSS Quickstart/Architecture/MCP docs |
+| `src/decisions.blood`, `src/decisions_lineage.blood`, `src/decisions_feed.blood`, `src/decisions_api.blood`, `src/decisions_tests.blood` | Wave 3: `decisions-engine` | Decisions, Question Gatekeeper, Unified Four-Stops Approvals, For-You Feed (`<5ms`), Taste Rules, Shadow CEO agreement, Ask, Commit Receipts & End-to-Bottom Lineage (HTTP CORS + MCP) |
 | `src/http.blood`, `src/server.blood`, `src/server_tests.blood` | Wave 2: Integration | Non-blocking `std.sys.Poll` HTTP/1.1 API + OTel/Webhook endpoints + embedded Mission Control UI |
 | `src/mcp.blood`, `src/mcp_tests.blood`, `src/main.blood` | Wave 2: Integration | Stdio JSON-RPC 2.0 MCP server exposing all 6 subsystems + CLI (`doctor`, `serve`, `mcp`, `tick`, `bench`) |
 
@@ -24,3 +25,4 @@ Parallel subagents must use isolated `clot wt open --name <slug>` worktrees and 
 2. **Gen 3 Escalation Ladder:** `$0` deterministic check -> `$0` verified self-heal (non-money only) -> small AI triage -> strong AI wake with structured context packet + Q0..Q4 Meta-Review.
 3. **Storage:** Pure-Blood `bsqlite` (WAL mode, 5000ms busy timeout) with strict `project_id` tenant isolation.
 4. **Zero Secrets:** Never log, store unredacted, or commit API keys, tokens, cookies, or PII.
+5. **Decisions Engine & Question Gatekeeper:** `CHOICE` cards require 2-3 options, a matching `recommended_option_id`, and non-empty `context` (else structured `{violation, why, fix}`). `APPROVAL` / Four-Stops items receive `+100.0` P0 urgency, are always `locked_human: true`, can never be `auto_decided` or template-suppressed, and deciding atomically records a `fw_taste_rules` entry + spawns linked `fw_tasks` with `decision_id`.

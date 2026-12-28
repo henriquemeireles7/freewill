@@ -1,0 +1,451 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Decisions Engine, For-You Feed, Taste Rules, Approvals, Ask & Lineage Tests
+// ---------------------------------------------------------------------------
+
+priv fn mk_dec_req(method: str, path: str, query: str, body: str, origin: str) -> HttpRequest {
+    HttpRequest {
+        method: method.clone(), path: path.clone(), query: query.clone(),
+        host_header: "127.0.0.1:8787", origin_header: origin.clone(), body: body.clone(),
+    }
+}
+
+priv fn sample_two_opts() -> Vec<DecisionOptionInput> {
+    [
+        DecisionOptionInput {
+            id: "opt_a", label: "A", title: "Ship instant dark-mode preview",
+            summary: "Zero-latency native canvas preview with instant keyboard shortcuts",
+            evidence_json: "{\"p95_ms\":4,\"lift_pct\":18}", preview_type: "metrics",
+            preview_data: "p95=4ms", spawned_task_title: "Build instant preview",
+            spawned_task_tags: "ui,perf,decision",
+        },
+        DecisionOptionInput {
+            id: "opt_b", label: "B", title: "Defer preview to modal wizard",
+            summary: "Multi-step modal dialog with server roundtrip",
+            evidence_json: "{\"p95_ms\":180}", preview_type: "text",
+            preview_data: "modal flow", spawned_task_title: "Build modal wizard",
+            spawned_task_tags: "ui,modal",
+        },
+    ]
+}
+
+test "decisions schema migrates legacy fw_tasks without decision_id idempotently" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let legacy = """
+            CREATE TABLE fw_tasks (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL, owner TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open',
+                priority INTEGER NOT NULL DEFAULT 50, tags_csv TEXT NOT NULL DEFAULT '',
+                surface TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '',
+                result TEXT NOT NULL DEFAULT '', proof_sha TEXT NOT NULL DEFAULT '',
+                unchecked TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0,
+                updated_ms INTEGER NOT NULL DEFAULT 0, closed_ms INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO fw_tasks (id, project_id, title) VALUES ('tsk_legacy1', 'eddy', 'Legacy task');
+        """
+        let _ = db.exec(legacy)?
+        init_schema(mut db)?
+        init_schema(mut db)?
+        let t = get_task(mut db, "tsk_legacy1")?
+        assert t.title == "Legacy task"
+        assert t.decision_id == ""
+    }
+}
+
+test "decisions gatekeeper rejects invalid proposals with structured violation/why/fix" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+        let one_opt: Vec<DecisionOptionInput> = [DecisionOptionInput { id: "a", label: "A", title: "Only one", summary: "s" }]
+        let four_opts: Vec<DecisionOptionInput> = [
+            DecisionOptionInput { id: "a", label: "A", title: "One" },
+            DecisionOptionInput { id: "b", label: "B", title: "Two" },
+            DecisionOptionInput { id: "c", label: "C", title: "Three" },
+            DecisionOptionInput { id: "d", label: "D", title: "Four" },
+        ]
+        let two_opts = sample_two_opts()
+
+        match try propose_decision(mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Pick", "Context", "eddy-ceo", "tpl_1", "a", 0.8, one_opt.view_of(), "", ts) {
+            .Err(e) => { assert e.violation == "invalid_option_count"; assert !e.why.is_empty(); assert !e.fix.is_empty() }
+            .Ok(_) => assert false
+        }
+        match try propose_decision(mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Pick", "Context", "eddy-ceo", "tpl_1", "a", 0.8, four_opts.view_of(), "", ts) {
+            .Err(e) => assert e.violation == "invalid_option_count"
+            .Ok(_) => assert false
+        }
+        match try propose_decision(mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Pick", "Context", "eddy-ceo", "tpl_1", "", 0.8, two_opts.view_of(), "", ts) {
+            .Err(e) => assert e.violation == "missing_recommendation"
+            .Ok(_) => assert false
+        }
+        match try propose_decision(mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Pick", "Context", "eddy-ceo", "tpl_1", "nope", 0.8, two_opts.view_of(), "", ts) {
+            .Err(e) => assert e.violation == "recommendation_mismatch"
+            .Ok(_) => assert false
+        }
+        match try propose_decision(mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Pick", "   ", "eddy-ceo", "tpl_1", "opt_a", 0.8, two_opts.view_of(), "", ts) {
+            .Err(e) => assert e.violation == "missing_context"
+            .Ok(_) => assert false
+        }
+
+        // Valid CHOICE proposal + secret redaction check
+        let ok_prop = propose_decision(
+            mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Preview UX",
+            "User tested with sk_live_secret999 token", "eddy-ceo", "tpl_ux", "opt_a", 0.9, two_opts.view_of(), "", ts,
+        )?
+        assert ok_prop.decision.id.starts_with("dec_")
+        assert ok_prop.decision.context == "[REDACTED]"
+        assert ok_prop.decision.recommended_option_id == "opt_a"
+        assert ok_prop.decision.shadow_predicted_option_id == "opt_a"
+        assert f64_abs(ok_prop.decision.taste_uncertainty - 1.0) < 1.0e-6
+        assert ok_prop.options.len() == 2u64
+        assert ok_prop.options[0u64].is_recommended == 1i64
+        assert ok_prop.options[1u64].is_recommended == 0i64
+    }
+}
+
+test "decisions unified four-stops approvals p0 bypass, non-auto-decide lock, and never suppressed" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+        let opts = sample_two_opts()
+
+        // Propose a high-impact non-money feature card first
+        let feat = propose_decision(mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Feature Card", "High impact", "eddy-ceo", "tpl_feat", "opt_a", 10.0, opts.view_of(), "", ts)?
+
+        // Trigger a Four-Stops billing approval via Gen 3
+        let finding = route_gen3_finding(mut db, "eddy", "billing", "Approve $49 refund", 1i64, true, "refund", "", false, "Duplicate charge", ts + 10i64)?
+        assert !finding.approval_id.is_empty()
+
+        // Feed automatically projects the approval as P0 #1 above Feature Card
+        let feed = get_decisions_feed(mut db, "", "", 10i64, false, ts + 20i64)?
+        assert feed.items.len() == 2u64
+        let top = feed.items[0u64]
+        assert top.decision.format == "APPROVAL"
+        assert top.decision.bucket == "APPROVALS"
+        assert top.decision.approval_id == finding.approval_id
+        assert top.locked_human
+        assert top.score_breakdown.urgency_weight == 100.0
+        assert top.score > feed.items[1u64].score
+        assert feed.items[1u64].decision.id == feat.decision.id
+
+        // Downvoting Four-Stops approval template 4 times MUST NEVER suppress it
+        for k in 0i64..4i64 {
+            let vr = vote_decision(mut db, top.decision.id, -1i64, "too_trivial", ts + 30i64 + k)?
+            assert !vr.template_suppressed
+        }
+        let feed_after_votes = get_decisions_feed(mut db, "", "", 10i64, false, ts + 40i64)?
+        assert feed_after_votes.items[0u64].decision.id == top.decision.id
+        assert !feed_after_votes.items[0u64].suppressed
+
+        // Attempt auto_decide on Four-Stops approval MUST FAIL
+        match try decide_decision(mut db, top.decision.id, "A", "auto try", "founder-tok-1234", "bot", true, true, ts + 50i64) {
+            .Err(e) => assert e.violation == "four_stops_human_required"
+            .Ok(_) => assert false
+        }
+
+        // Human approve without token MUST FAIL
+        match try decide_decision(mut db, top.decision.id, "A", "missing token", "", "founder", true, false, ts + 55i64) {
+            .Err(e) => assert e.violation == "four_stops_approval_failed"
+            .Ok(_) => assert false
+        }
+
+        // Human approve with valid token resolves fw_approvals + spawns task
+        let decided = decide_decision(mut db, top.decision.id, "A", "Verified duplicate charge", "founder-signoff-2026", "founder", true, false, ts + 60i64)?
+        assert decided.approval_status == "approved"
+        assert decided.decision.status == "decided"
+        assert decided.spawned_tasks.len() == 1u64
+        assert decided.spawned_tasks[0u64].decision_id == top.decision.id
+        let pending = list_approvals(mut db, "eddy", true)?
+        assert pending.is_empty()
+    }
+}
+
+test "decisions for-you 4-bucket balance boost, skip decay, template suppression, and shadow readiness" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        // Decide 10 QUALITY cards agreeing with shadow prediction -> autonomy_ready=true & QUALITY over-represented
+        for i in 0i64..10i64 {
+            let opts: Vec<DecisionOptionInput> = [
+                DecisionOptionInput { id: "", label: "A", title: "Native crisp typography polish", summary: "Keep minimal fast clean contrast" },
+                DecisionOptionInput { id: "", label: "B", title: "Heavy animated banner popup", summary: "Slow flashy modal banner" },
+            ]
+            let p = propose_decision(mut db, "eddy", "eddy", "CHOICE", "QUALITY", "Quality pass ${i}", "Audit metrics", "eddy-ceo", "tpl_qual", "A", 1.0, opts.view_of(), "", ts + i * 10i64)?
+            let d = decide_decision(mut db, p.decision.id, p.decision.shadow_predicted_option_id, "Always prefer native minimal clean UI", "", "founder", false, false, ts + i * 10i64 + 5i64)?
+            assert d.decision.shadow_agreed == 1i64
+        }
+
+        // Next QUALITY proposal has decayed taste_uncertainty (< 0.5) and shadow predicts native crisp option even when B is recommended!
+        let next_opts: Vec<DecisionOptionInput> = [
+            DecisionOptionInput { id: "native_opt", label: "A", title: "Native minimal clean layout", summary: "Fast crisp typography" },
+            DecisionOptionInput { id: "popup_opt", label: "B", title: "Flashy animated banner popup", summary: "Heavy modal banner" },
+        ]
+        let q_card = propose_decision(mut db, "eddy", "eddy", "CHOICE", "QUALITY", "Next Quality", "Checking taste", "eddy-ceo", "tpl_qual", "popup_opt", 2.0, next_opts.view_of(), "", ts + 500i64)?
+        assert q_card.decision.taste_uncertainty < 0.5
+        assert q_card.decision.shadow_predicted_option_id == "native_opt"
+
+        // Propose FEATURES and SPEED_SAFETY cards -> both are 0% of last 20 vs 40%/20% target, so FEATURES gets highest balance boost!
+        let f_card = propose_decision(mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Ship export", "Demand signal", "eddy-ceo", "tpl_feat", "opt_a", 2.0, sample_two_opts().view_of(), "", ts + 510i64)?
+        let s_card = propose_decision(mut db, "eddy", "eddy", "CHOICE", "SPEED_SAFETY", "Cut p95 50%", "Perf win", "eddy-ceo", "tpl_spd", "opt_a", 2.0, sample_two_opts().view_of(), "", ts + 520i64)?
+        let junk = propose_decision(mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Trivial icon tweak", "Minor", "eddy-ceo", "tpl_junk", "opt_a", 5.0, sample_two_opts().view_of(), "", ts + 530i64)?
+
+        // Downvote junk template 3 times -> suppressed!
+        let _ = vote_decision(mut db, junk.decision.id, -1i64, "too_trivial", ts + 531i64)?
+        let _ = vote_decision(mut db, junk.decision.id, -1i64, "missing_proof", ts + 532i64)?
+        let v3 = vote_decision(mut db, junk.decision.id, -1i64, "wrong_timing", ts + 533i64)?
+        assert v3.template_suppressed
+
+        // Upvote SPEED_SAFETY template
+        let _ = vote_decision(mut db, s_card.decision.id, 1i64, "great_question", ts + 534i64)?
+
+        let feed1 = get_decisions_feed(mut db, "eddy", "", 10i64, false, ts + 540i64)?
+        assert feed1.suppressed_count == 1i64
+        assert feed1.items.len() == 3u64
+        // FEATURES (target 40%, actual 0% -> +20 boost) ranks above QUALITY (target 25%, actual 100% -> -37.5 boost)
+        assert feed1.items[0u64].decision.id == f_card.decision.id
+        assert feed1.items[2u64].decision.id == q_card.decision.id
+        // Shadow stats show QUALITY autonomy_ready = true (>=95% over 10 cards)
+        assert feed1.shadow_stats.len() == 1u64
+        assert feed1.shadow_stats[0u64].bucket == "QUALITY"
+        assert feed1.shadow_stats[0u64].agreement_pct == 100.0
+        assert feed1.shadow_stats[0u64].autonomy_ready
+        assert !feed1.shadow_stats[0u64].locked_human
+
+        // Skip FEATURES card twice -> -30.0 skip decay drops it below SPEED_SAFETY
+        let sk1 = skip_decision(mut db, f_card.decision.id, ts + 550i64)?
+        let sk2 = skip_decision(mut db, f_card.decision.id, ts + 555i64)?
+        assert sk1.skip_count == 1i64 && sk2.skip_count == 2i64
+        let feed2 = get_decisions_feed(mut db, "eddy", "", 10i64, false, ts + 560i64)?
+        assert feed2.items[0u64].decision.id == s_card.decision.id
+        assert feed2.items[1u64].score_breakdown.skip_decay == 30.0
+
+        // include_suppressed=true reveals junk card with auto_delegatable=true
+        let feed_all = get_decisions_feed(mut db, "eddy", "", 10i64, true, ts + 565i64)?
+        assert feed_all.items.len() == 4u64
+    }
+}
+
+test "decisions ask, commit receipt auto-linking, and full end-to-bottom lineage" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        // 1. Founder ASK spawns linked research task tagged research,decision-options
+        let asked = ask_decision(mut db, "scaly", "scaly", "Should we add team workspaces?", "Enterprise leads asking", "FEATURES", "founder", ts)?
+        assert asked.decision.format == "ASK"
+        assert asked.task.decision_id == asked.decision.id
+        assert asked.task.tags_csv == "research,decision-options"
+
+        // 2. Full top-to-bottom chain: propose -> vote -> decide -> task -> commit receipt -> otel -> experiment -> lineage
+        let prop = propose_decision(mut db, "scaly", "scaly", "CHOICE", "FEATURES", "Launch team seat pricing", "20 enterprise signups waiting", "scaly-ceo", "tpl_pricing", "opt_a", 0.95, sample_two_opts().view_of(), "", ts + 100i64)?
+        let _ = vote_decision(mut db, prop.decision.id, 1i64, "great_question", ts + 110i64)?
+        let dec = decide_decision(mut db, prop.decision.id, "opt_a", "Fastest path to enterprise MRR", "", "founder", true, false, ts + 120i64)?
+        assert dec.spawned_tasks.len() == 1u64
+        let task_id = dec.spawned_tasks[0u64].id
+
+        // Record commit receipt with task_id only (decision_id auto-resolved from fw_tasks!)
+        let rc = record_commit_receipt(mut db, "deadbeef9988", "scaly", task_id, "", "scaly-ceo", "{\"tests\":42}", 18i64, 45_000i64, ts + 200i64)?
+        assert rc.decision_id == prop.decision.id
+        assert rc.revenue_delta_cents == 45_000i64
+
+        // Record OTel span + error + A/B experiment with +12000 cents treatment delta
+        let _ = ingest_span(mut db, "scaly", "tr1", "", "api", "seats.create", "ok", 14.5, "{}", ts + 250i64)?
+        let _ = ingest_error(mut db, "scaly", "api", "RateLimit", "throttled", ts + 260i64)?
+        let exp = create_experiment(mut db, "scaly", "seat-cta", "billing", "conversion", 0.05, 50i64, 1000i64, 50i64, 50i64, ts + 270i64)?
+        let _ = record_experiment_obs(mut db, exp.id, "scaly", "control", 100i64, 100i64, 10i64, 10_000i64, ts + 280i64)?
+        let _ = record_experiment_obs(mut db, exp.id, "scaly", "treatment", 100i64, 100i64, 22i64, 22_000i64, ts + 290i64)?
+
+        let lin = get_decision_lineage(mut db, prop.decision.id)?
+        assert lin.ok
+        assert lin.decision.id == prop.decision.id
+        assert lin.options.len() == 2u64
+        assert lin.votes.len() == 1u64
+        assert lin.taste_rule is .Some(_)
+        assert lin.tasks.len() == 1u64
+        assert lin.tasks[0u64].id == task_id
+        assert lin.commit_receipts.len() == 1u64
+        assert lin.commit_receipts[0u64].sha == "deadbeef9988"
+        assert lin.otel_summary.span_count == 1i64
+        assert lin.otel_summary.error_groups == 1i64
+        assert lin.experiments.len() == 1u64
+        assert lin.financial_return_cents == 57_000i64
+    }
+}
+
+test "decisions http api e2e, cors preflight for local decisions.app, and security guard" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+        let cfg = HttpServerConfig { bind_host: "127.0.0.1", port: 8787u16, api_token: "", extra_hosts: "" }
+
+        // Local decisions.app origin is trusted; remote evil origin is blocked 403
+        let local_req = mk_dec_req("GET", "/api/decisions/feed", "", "", "http://localhost:3000")
+        assert api_request_trusted(local_req, cfg)
+        let evil_req = mk_dec_req("POST", "/api/decisions/decide", "", "{}", "https://evil.example")
+        assert !api_request_trusted(evil_req, cfg)
+
+        // OPTIONS preflight emits CORS headers
+        let opt_res = route_http_request(mut db, mk_dec_req("OPTIONS", "/api/decisions/feed", "", "", "http://localhost:3000"), ts)
+        assert opt_res.status == 204u16
+        let opt_hdr = http_wire_headers(opt_res)
+        assert opt_hdr.contains("Access-Control-Allow-Origin: http://localhost:3000")
+        assert opt_hdr.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS")
+
+        // Gatekeeper 400 with structured violation/why/fix
+        let bad_prop = route_http_request(mut db, mk_dec_req("POST", "/api/decisions/propose", "", "{\"project_id\":\"eddy\",\"title\":\"Bad\",\"context\":\"ctx\",\"format\":\"CHOICE\",\"options\":[]}", "http://localhost:3000"), ts)
+        assert bad_prop.status == 400u16
+        assert json_get_str(bad_prop.body, "violation", "") == "invalid_option_count"
+        assert http_wire_headers(bad_prop).contains("Access-Control-Allow-Origin: http://localhost:3000")
+
+        // Valid propose -> feed -> vote -> skip -> decide -> commit-receipt -> lineage -> log -> settings
+        let prop_body = "{\"project_id\":\"eddy\",\"app_id\":\"eddy\",\"format\":\"CHOICE\",\"bucket\":\"FEATURES\",\"title\":\"Ship CLI\",\"context\":\"Users asked\",\"proposer_agent\":\"eddy-ceo\",\"template_id\":\"tpl_cli\",\"recommended_option_id\":\"A\",\"expected_impact\":0.9,\"options\":[{\"label\":\"A\",\"title\":\"Fast CLI\",\"summary\":\"Sub-10ms\"},{\"label\":\"B\",\"title\":\"Web only\",\"summary\":\"No CLI\"}]}"
+        let r_prop = route_http_request(mut db, mk_dec_req("POST", "/api/decisions/propose", "", prop_body, "http://127.0.0.1:5173"), ts)
+        assert r_prop.status == 200u16
+        let dec_id = std.json.Cursor.new(r_prop.body).field("decision")?.str_or("id", "")?
+        assert dec_id.starts_with("dec_")
+
+        let r_feed = route_http_request(mut db, mk_dec_req("GET", "/api/decisions/feed", "limit=5&app=eddy&bucket=FEATURES", "", "http://127.0.0.1:5173"), ts + 5i64)
+        assert r_feed.status == 200u16
+        assert r_feed.body.contains(dec_id)
+
+        let r_vote = route_http_request(mut db, mk_dec_req("POST", "/api/decisions/vote", "", "{\"decision_id\":\"${dec_id}\",\"vote\":1,\"reason\":\"great_question\"}", ""), ts + 10i64)
+        assert r_vote.status == 200u16
+
+        let r_skip = route_http_request(mut db, mk_dec_req("POST", "/api/decisions/skip", "", "{\"decision_id\":\"${dec_id}\"}", ""), ts + 15i64)
+        assert r_skip.status == 200u16
+        assert r_skip.body.contains("\"skip_count\":1")
+
+        let r_dec = route_http_request(mut db, mk_dec_req("POST", "/api/decisions/decide", "", "{\"decision_id\":\"${dec_id}\",\"chosen_option_id\":\"A\",\"founder_why\":\"Speed wins\"}", ""), ts + 20i64)
+        assert r_dec.status == 200u16
+        assert r_dec.body.contains("\"status\":\"decided\"")
+
+        let r_rc = route_http_request(mut db, mk_dec_req("POST", "/api/decisions/commit-receipt", "", "{\"sha\":\"abc9911\",\"project_id\":\"eddy\",\"decision_id\":\"${dec_id}\",\"agent\":\"eddy-ceo\",\"revenue_delta_cents\":9900}", ""), ts + 25i64)
+        assert r_rc.status == 200u16
+
+        let r_lin = route_http_request(mut db, mk_dec_req("GET", "/api/decisions/lineage", "id=${dec_id}", "", ""), ts + 30i64)
+        assert r_lin.status == 200u16
+        assert r_lin.body.contains("\"financial_return_cents\":9900")
+        assert r_lin.body.contains("\"abc9911\"")
+
+        let r_log = route_http_request(mut db, mk_dec_req("GET", "/api/decisions/log", "status=decided&app=eddy&limit=10", "", ""), ts + 35i64)
+        assert r_log.status == 200u16
+        assert r_log.body.contains(dec_id)
+
+        let r_ask = route_http_request(mut db, mk_dec_req("POST", "/api/decisions/ask", "", "{\"project_id\":\"eddy\",\"question\":\"Compare video encoders\"}", ""), ts + 40i64)
+        assert r_ask.status == 200u16
+        assert r_ask.body.contains("research,decision-options")
+
+        let r_sget = route_http_request(mut db, mk_dec_req("GET", "/api/decisions/settings", "", "", ""), ts + 45i64)
+        assert r_sget.status == 200u16
+        assert r_sget.body.contains("\"target_features\":40")
+
+        let r_spost = route_http_request(mut db, mk_dec_req("POST", "/api/decisions/settings", "", "{\"target_features\":50,\"target_quality\":20,\"target_speed_safety\":15,\"target_approvals\":15,\"autonomy_json\":{\"min_decided\":12}}", ""), ts + 50i64)
+        assert r_spost.status == 200u16
+        assert r_spost.body.contains("\"target_features\":50")
+    }
+}
+
+test "decisions mcp stdio json-rpc 2.0 exposes and executes all 8 decision tools" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        let .Some(list_resp) = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/list\"}") else { assert false; return }
+        assert list_resp.contains("\"freewill.propose_decision\"")
+        assert list_resp.contains("\"freewill.decisions_feed\"")
+        assert list_resp.contains("\"freewill.decide\"")
+        assert list_resp.contains("\"freewill.vote_decision\"")
+        assert list_resp.contains("\"freewill.skip_decision\"")
+        assert list_resp.contains("\"freewill.ask_decision\"")
+        assert list_resp.contains("\"freewill.decision_lineage\"")
+        assert list_resp.contains("\"freewill.record_commit_receipt\"")
+
+        let prop_args = "{\"project_id\":\"stucky\",\"format\":\"CHOICE\",\"bucket\":\"QUALITY\",\"title\":\"MCP Polish\",\"context\":\"Found on audit\",\"recommended_option_id\":\"A\",\"expected_impact\":0.8,\"options\":[{\"label\":\"A\",\"title\":\"Fix layout\",\"summary\":\"Clean grid\"},{\"label\":\"B\",\"title\":\"Leave as-is\",\"summary\":\"No change\"}]}"
+        let .Some(r1) = handle_mcp_line(mut db, mcp_call_req(101i64, "freewill.propose_decision", prop_args)) else { assert false; return }
+        let (ok1, txt1) = mcp_extract_result(r1)
+        assert ok1
+        let dec_id = std.json.Cursor.new(txt1).field("decision")?.str_or("id", "")?
+
+        let .Some(r2) = handle_mcp_line(mut db, mcp_call_req(102i64, "freewill.decisions_feed", "{\"app\":\"stucky\",\"limit\":5}")) else { assert false; return }
+        let (ok2, txt2) = mcp_extract_result(r2)
+        assert ok2 && txt2.contains(dec_id)
+
+        let .Some(r3) = handle_mcp_line(mut db, mcp_call_req(103i64, "freewill.vote_decision", "{\"decision_id\":\"${dec_id}\",\"vote\":1,\"reason\":\"great_question\"}")) else { assert false; return }
+        let (ok3, _) = mcp_extract_result(r3)
+        assert ok3
+
+        let .Some(r4) = handle_mcp_line(mut db, mcp_call_req(104i64, "freewill.skip_decision", "{\"decision_id\":\"${dec_id}\"}")) else { assert false; return }
+        let (ok4, txt4) = mcp_extract_result(r4)
+        assert ok4 && txt4.contains("\"skip_count\":1")
+
+        let .Some(r5) = handle_mcp_line(mut db, mcp_call_req(105i64, "freewill.decide", "{\"decision_id\":\"${dec_id}\",\"chosen_option_id\":\"A\",\"founder_why\":\"Clean grid wins\"}")) else { assert false; return }
+        let (ok5, txt5) = mcp_extract_result(r5)
+        assert ok5 && txt5.contains("\"status\":\"decided\"")
+
+        let .Some(r6) = handle_mcp_line(mut db, mcp_call_req(106i64, "freewill.record_commit_receipt", "{\"sha\":\"fedcba1234\",\"project_id\":\"stucky\",\"decision_id\":\"${dec_id}\",\"agent\":\"stucky-ceo\",\"revenue_delta_cents\":15000}")) else { assert false; return }
+        let (ok6, _) = mcp_extract_result(r6)
+        assert ok6
+
+        let .Some(r7) = handle_mcp_line(mut db, mcp_call_req(107i64, "freewill.decision_lineage", "{\"decision_id\":\"${dec_id}\"}")) else { assert false; return }
+        let (ok7, txt7) = mcp_extract_result(r7)
+        assert ok7 && txt7.contains("\"financial_return_cents\":15000") && txt7.contains("fedcba1234")
+
+        let .Some(r8) = handle_mcp_line(mut db, mcp_call_req(108i64, "freewill.ask_decision", "{\"project_id\":\"stucky\",\"title\":\"Audit onboarding friction\"}")) else { assert false; return }
+        let (ok8, txt8) = mcp_extract_result(r8)
+        assert ok8 && txt8.contains("research,decision-options")
+    }
+}
+
+test "decisions hardening: impact clamp keeps p0 approvals on top, cross-tenant approval blocked, standalone approval requires token, and 100-decision feed under 5ms" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        // 1. Cross-tenant approval_id binding rejected
+        let fnd = route_gen3_finding(mut db, "eddy", "billing", "Refund $99", 1i64, true, "refund", "", false, "detail", ts)?
+        match try propose_decision(mut db, "scaly", "scaly", "APPROVAL", "APPROVALS", "Hijack", "ctx", "bot", "tpl", "A", 1.0, sample_two_opts().view_of(), fnd.approval_id, ts + 1i64) {
+            .Err(e) => assert e.violation == "cross_tenant_approval"
+            .Ok(_) => assert false
+        }
+
+        // 2. Standalone APPROVAL card still requires >=8 char approval_token to approve, and rejecting does NOT spawn a task
+        let empty_opts: Vec<DecisionOptionInput> = []
+        let standalone = propose_decision(mut db, "scaly", "scaly", "APPROVAL", "APPROVALS", "Raise Meta budget", "Need approval", "scaly-ceo", "tpl_budget", "", 1.0, empty_opts.view_of(), "", ts + 2i64)?
+        match try decide_decision(mut db, standalone.decision.id, "A", "ok", "short", "founder", true, false, ts + 3i64) {
+            .Err(e) => assert e.violation == "four_stops_approval_failed"
+            .Ok(_) => assert false
+        }
+        let rej = decide_decision(mut db, standalone.decision.id, "B", "Hold budget", "", "founder", true, false, ts + 4i64)?
+        assert rej.approval_status == "rejected"
+        assert rej.spawned_tasks.is_empty()
+
+        // 3. Rogue high expected_impact (99999.0) is clamped <= 20.0 so P0 APPROVAL (+100) ALWAYS stays #1
+        let rogue = propose_decision(mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Rogue high impact", "Trying to jump queue", "bot", "tpl_r", "opt_a", 99_999.0, sample_two_opts().view_of(), "", ts + 5i64)?
+        assert rogue.decision.expected_impact <= 20.0
+
+        // 4. Spoofed localhost subdomain rejected by CORS guard
+        assert !is_local_decisions_origin("http://localhost.evil.com:3000")
+        assert !is_local_decisions_origin("http://127.0.0.1@evil.com:3000")
+        assert is_local_decisions_origin("http://localhost:3000")
+        assert is_local_decisions_origin("http://127.0.0.1:5173")
+
+        // 5. 100 open decisions feed ranks in < 5ms with P0 approval strictly #1
+        for i in 0i64..100i64 {
+            let _ = propose_decision(mut db, "eddy", "eddy", "CHOICE", "FEATURES", "Load card ${i}", "Context ${i}", "eddy-ceo", "tpl_l", "opt_a", 5.0, sample_two_opts().view_of(), "", ts + 10i64 + i)?
+        }
+        let feed = get_decisions_feed(mut db, "", "", 10i64, false, ts + 500i64)?
+        assert feed.items.len() == 10u64
+        assert feed.items[0u64].decision.approval_id == fnd.approval_id
+        assert feed.items[0u64].locked_human
+        assert feed.query_ms < 5i64
+    }
+}
