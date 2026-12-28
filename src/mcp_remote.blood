@@ -23,8 +23,11 @@ pub const MCP_SCOPE_CRM_WRITE: u64 = 2u64
 pub const MCP_SCOPE_OPS_READ: u64 = 4u64
 pub const MCP_SCOPE_OPS_WRITE: u64 = 8u64
 
-const MCP_TOOLS_CRM_READ: str = "freewill.crm_lookup_contact,freewill.crm_eval_segment,freewill.crm_gdpr_export,freewill.crm_top_feedback"
-const MCP_TOOLS_CRM_WRITE: str = "freewill.crm_upsert_contact,freewill.crm_record_consent,freewill.crm_ingest_message,freewill.crm_record_revenue,freewill.crm_gdpr_forget,freewill.crm_queue_campaign,freewill.crm_queue_content"
+// Pillar tools are classed by what their code does: any tool that can write (pipeline_list seeds a default
+// pipeline, ticket_sla_scan marks breaches, ticket_csat records a rating) is crm:write. Money-gated pillar
+// tools follow the crm_queue_* precedent: mapped, with the Four-Stops lock kept inside the tool.
+const MCP_TOOLS_CRM_READ: str = "freewill.crm_lookup_contact,freewill.crm_eval_segment,freewill.crm_gdpr_export,freewill.crm_top_feedback,freewill.crm_account_get,freewill.crm_owner_list,freewill.crm_deal_list,freewill.crm_lead_inbox,freewill.crm_forecast,freewill.crm_ticket_list"
+const MCP_TOOLS_CRM_WRITE: str = "freewill.crm_upsert_contact,freewill.crm_record_consent,freewill.crm_ingest_message,freewill.crm_record_revenue,freewill.crm_gdpr_forget,freewill.crm_queue_campaign,freewill.crm_queue_content,freewill.crm_account_upsert,freewill.crm_account_link,freewill.crm_owner_assign,freewill.crm_field_define,freewill.crm_field_set,freewill.crm_pipeline_list,freewill.crm_deal_create,freewill.crm_deal_move,freewill.crm_deal_update,freewill.crm_lead_convert,freewill.crm_ticket_open,freewill.crm_ticket_update,freewill.crm_ticket_reply,freewill.crm_ticket_sla_scan,freewill.crm_macro_apply,freewill.crm_ticket_csat,freewill.crm_ticket_feedback"
 const MCP_TOOLS_OPS_READ: str = "workflow_list,board_task_list,board_locks_list,otel_rollups,otel_errors,axiom_list,approvals_list,health_incidents_list,freewill.decisions_feed"
 const MCP_TOOLS_OPS_WRITE: str = "board_task_create,experiment_create,axiom_create,gen3_report_finding,freewill.ask_decision"
 
@@ -149,8 +152,12 @@ pub fn mcp_tool_scope(tool: str) -> u64 {
 
 /// Empty when the token may call the tool, else the fixed JSON-RPC denial message.
 pub fn mcp_tool_denial(tool: str, mask: u64) -> str {
+    mcp_scoped_denial(tool, mcp_tool_scope(tool), mask)
+}
+
+/// `mcp_tool_denial` with the tool's scope bit (`need`) already looked up.
+priv fn mcp_scoped_denial(tool: str, need: u64, mask: u64) -> str {
     if mcp_tool_never_remote(tool) { return MCP_DENY_HUMAN_ONLY }
-    let need = mcp_tool_scope(tool)
     if need == 0u64 || (mask & need) == 0u64 { return MCP_DENY_TOOL }
     ""
 }
@@ -308,8 +315,8 @@ priv fn mcp_audit(mut db: bsqlite.Database, token_id: str, tool: str, ok: bool, 
     let _ = try db.exec_params("INSERT INTO fw_mcp_audit (token_id, tool, ok, code, ms, ts_s) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", p.view_of())
 }
 
-priv fn mcp_audit_label(tool: str) -> str {
-    if mcp_tool_scope(tool) != 0u64 || tool == "approval_decide" || tool == "freewill.decide" { tool.clone() } else { "unlisted" }
+priv fn mcp_audit_label(tool: str, need: u64) -> str {
+    if need != 0u64 || tool == "approval_decide" || tool == "freewill.decide" { tool.clone() } else { "unlisted" }
 }
 
 priv fn ensure_mcp_server(mut st: McpRemoteState, mask: u64) {
@@ -367,8 +374,9 @@ priv fn mcp_remote_tool_call(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, auth: McpAuth, rpc: bloodkit.mcp.McpRequest, now: i64,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let started = now_ms()
-    let label = mcp_audit_label(rpc.tool_name)
-    let tool_denial = mcp_tool_denial(rpc.tool_name, auth.scope_mask)
+    let need = mcp_tool_scope(rpc.tool_name)
+    let label = mcp_audit_label(rpc.tool_name, need)
+    let tool_denial = mcp_scoped_denial(rpc.tool_name, need, auth.scope_mask)
     let denial = if !tool_denial.is_empty() {
         tool_denial
     } else if !mcp_project_permitted(auth.projects_csv, rpc.args_json) {

@@ -72,16 +72,16 @@ A tool can be called remotely only if it is listed below and the token holds tha
 
 | Scope | Tools |
 |---|---|
-| `crm:read` | `freewill.crm_lookup_contact`, `freewill.crm_eval_segment`, `freewill.crm_gdpr_export`, `freewill.crm_top_feedback` |
-| `crm:write` | `freewill.crm_upsert_contact`, `freewill.crm_record_consent`, `freewill.crm_ingest_message`, `freewill.crm_record_revenue`, `freewill.crm_gdpr_forget`, `freewill.crm_queue_campaign`, `freewill.crm_queue_content` |
+| `crm:read` | `freewill.crm_lookup_contact`, `freewill.crm_eval_segment`, `freewill.crm_gdpr_export`, `freewill.crm_top_feedback`, `freewill.crm_account_get`, `freewill.crm_owner_list`, `freewill.crm_deal_list`, `freewill.crm_lead_inbox`, `freewill.crm_forecast`, `freewill.crm_ticket_list` |
+| `crm:write` | `freewill.crm_upsert_contact`, `freewill.crm_record_consent`, `freewill.crm_ingest_message`, `freewill.crm_record_revenue`, `freewill.crm_gdpr_forget`, `freewill.crm_queue_campaign`, `freewill.crm_queue_content`, `freewill.crm_account_upsert`, `freewill.crm_account_link`, `freewill.crm_owner_assign`, `freewill.crm_field_define`, `freewill.crm_field_set`, `freewill.crm_pipeline_list`, `freewill.crm_deal_create`, `freewill.crm_deal_move`, `freewill.crm_deal_update`, `freewill.crm_lead_convert`, `freewill.crm_ticket_open`, `freewill.crm_ticket_update`, `freewill.crm_ticket_reply`, `freewill.crm_ticket_sla_scan`, `freewill.crm_macro_apply`, `freewill.crm_ticket_csat`, `freewill.crm_ticket_feedback` |
 | `ops:read` | `workflow_list`, `board_task_list`, `board_locks_list`, `otel_rollups`, `otel_errors`, `axiom_list`, `approvals_list`, `health_incidents_list`, `freewill.decisions_feed` |
 | `ops:write` | `board_task_create`, `experiment_create`, `axiom_create`, `gen3_report_finding`, `freewill.ask_decision` |
 
 - Scopes are independent: `crm:write` does not include `crm:read`.
-- Money-gated tools keep their Four-Stops approval lock. Gated sends become `pending_approval` and wait for a human.
+- Money-gated tools keep their Four-Stops approval lock. Gated sends become `pending_approval` and wait for a human. Remote `freewill.crm_ticket_open`, `freewill.crm_ticket_update` and `freewill.crm_macro_apply` keep the ticket solve lock: solving a money-gated ticket returns `four_stops_approval_required` and opens a pending approval.
+- Tools are placed by what their code does. `freewill.crm_pipeline_list` (seeds a default pipeline), `freewill.crm_ticket_sla_scan` (marks breaches) and `freewill.crm_ticket_csat` (records ratings) write, so they need `crm:write`.
 - `approval_decide`, `freewill.decide` and any `*_decide` or `approve` tool can never be called remotely, whatever the token's scopes. Calls to them get `-32003` with `Forbidden: approval decisions are human-only`.
-- **The accounts, sales and support CRM tools are not mapped to any scope yet, so remote MCP denies all 23 of them** (`freewill.crm_account_*`, `freewill.crm_owner_*`, `freewill.crm_field_*`, `freewill.crm_pipeline_list`, `freewill.crm_deal_*`, `freewill.crm_lead_*`, `freewill.crm_forecast`, `freewill.crm_ticket_*` and `freewill.crm_macro_apply`). They do not appear in a remote `tools/list`, and calls to them get `-32003` with `Forbidden: tool not permitted for this token`. Use them over stdio (`freewill mcp`) or HTTP for now. Mapping them is in progress (cl-7c2e).
-- The other unlisted tools are denied the same way, for example `freewill_pulse`, `workflow_register`, `freewill.propose_decision` and `freewill.support.ingest`.
+- Unlisted tools are denied, for example `freewill_pulse`, `workflow_register`, `freewill.propose_decision` and `freewill.support.ingest`. They do not appear in a remote `tools/list`, and calls to them get `-32003` with `Forbidden: tool not permitted for this token`.
 
 ### Project scoping
 

@@ -250,8 +250,15 @@ test "sec-27: tools/list shows only the tools the token may call" {
         let (_r, tok_read) = create_mcp_token(mut db, "r", "crm:read", "eddy", 30i64, now / 1000i64)?
         let read_res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_read, mcp_rpc_req(1i64, "tools/list")), now)
         let read_tools = mcp_listed_tools(read_res.body)
-        assert read_tools.len() == 4u64
+        assert read_tools.len() == 10u64
         for name in read_tools { assert mcp_tool_scope(name) == MCP_SCOPE_CRM_READ }
+        let per_scope: Vec<(str, u64, u64)> = [("crm:write", MCP_SCOPE_CRM_WRITE, 24u64), ("ops:read", MCP_SCOPE_OPS_READ, 9u64), ("ops:write", MCP_SCOPE_OPS_WRITE, 5u64)]
+        for (scope, bit, want) in per_scope {
+            let (_s, tok_s) = create_mcp_token(mut db, scope, scope, "eddy", 30i64, now / 1000i64)?
+            let listed = mcp_listed_tools(route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_s, mcp_rpc_req(3i64, "tools/list")), now).body)
+            assert listed.len() == want
+            for name in listed { assert mcp_tool_scope(name) == bit }
+        }
 
         let (_all, tok_all) = create_mcp_token(mut db, "all", "crm:read,crm:write,ops:read,ops:write", "eddy", 30i64, now / 1000i64)?
         let all_res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_all, mcp_rpc_req(2i64, "tools/list")), now)
@@ -268,7 +275,7 @@ test "sec-27: tools/list shows only the tools the token may call" {
             }
         }
         assert all_tools.len() == mapped
-        assert mapped == 25u64
+        assert mapped == 48u64
     }
 }
 
@@ -421,5 +428,197 @@ test "sec-33: a v5 ops store upgrades to v6 with the token and audit tables, ide
         assert row_i64(rs.rows[0u64], 0u64) == 3i64
         let uv = db.query("PRAGMA user_version")?
         assert row_i64(uv.rows[0u64], 0u64) == 6i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRM Pillar Tools (Accounts, Sales, Support) over Remote MCP (SEC-34 .. SEC-38)
+// ---------------------------------------------------------------------------
+
+const PILLAR_TOOLS: str = "freewill.crm_account_upsert,freewill.crm_account_get,freewill.crm_account_link,freewill.crm_owner_assign,freewill.crm_owner_list,freewill.crm_field_define,freewill.crm_field_set,freewill.crm_pipeline_list,freewill.crm_deal_create,freewill.crm_deal_move,freewill.crm_deal_update,freewill.crm_deal_list,freewill.crm_lead_inbox,freewill.crm_lead_convert,freewill.crm_forecast,freewill.crm_ticket_open,freewill.crm_ticket_list,freewill.crm_ticket_update,freewill.crm_ticket_reply,freewill.crm_ticket_sla_scan,freewill.crm_macro_apply,freewill.crm_ticket_csat,freewill.crm_ticket_feedback"
+
+priv fn pillar_contact(mut crm_db: bsqlite.Database, proj: str, email: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    upsert_contact(mut crm_db, CrmContactInput { project_id: proj.clone(), full_name: "Fake Pillar", email: email.clone() }, crm_now_s())?.id
+}
+
+priv fn pillar_ticket(mut crm_db: bsqlite.Database, proj: str, cid: str, category: str) -> CrmTicket needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    open_ticket(mut crm_db, CrmTicketInput { project_id: proj.clone(), contact_id: cid.clone(), channel: "email", body_text: "Fake ${category} issue", category: category.clone() }, crm_now_s())?
+}
+
+test "sec-34: every pillar tool is mapped, takes project_id, and is never human-only" {
+    let catalog = build_freewill_mcp_server()
+    let seen: u64 = 0u64
+    for name in PILLAR_TOOLS.split(",") {
+        let need = mcp_tool_scope(name)
+        assert need == MCP_SCOPE_CRM_READ || need == MCP_SCOPE_CRM_WRITE
+        assert !mcp_tool_never_remote(name)
+        for t in catalog.tools {
+            if t.name == name {
+                seen += 1u64
+                assert t.input_schema_json.contains("\"required\":[\"project_id\"")
+                if t.money_gated { assert need == MCP_SCOPE_CRM_WRITE }
+            }
+        }
+    }
+    assert seen == 23u64
+}
+
+test "sec-35: a crm:read token reads each pillar but gets -32003 on each pillar write" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let cid = pillar_contact(mut crm_db, "eddy", "reader@example.com")?
+        let tkt = pillar_ticket(mut crm_db, "eddy", cid, "question")?
+        let (_info, tok) = create_mcp_token(mut db, "ro", "crm:read", "eddy", 30i64, now / 1000i64)?
+        let reads: Vec<(str, str)> = [
+            ("freewill.crm_account_get", "{\"project_id\":\"eddy\"}"),
+            ("freewill.crm_deal_list", "{\"project_id\":\"eddy\"}"),
+            ("freewill.crm_ticket_list", "{\"project_id\":\"eddy\",\"ticket_id\":\"${tkt.id}\"}"),
+        ]
+        for (name, args) in reads {
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, mcp_call_req(1i64, name, args)), now)
+            assert !is_forbidden_rpc(res)
+            let (ok, _text) = mcp_extract_result(res.body)
+            assert ok
+        }
+        let writes: Vec<(str, str)> = [
+            ("freewill.crm_account_upsert", "{\"project_id\":\"eddy\",\"name\":\"Fake Writer Co\",\"domain\":\"writer.example\"}"),
+            ("freewill.crm_deal_create", "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\",\"title\":\"Fake Deal\"}"),
+            ("freewill.crm_ticket_open", "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\",\"thread_id\":\"${tkt.thread_id}\"}"),
+            ("freewill.crm_ticket_sla_scan", "{\"project_id\":\"eddy\"}"),
+            ("freewill.crm_pipeline_list", "{\"project_id\":\"eddy\"}"),
+        ]
+        for (name, args) in writes {
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, mcp_call_req(2i64, name, args)), now)
+            assert is_forbidden_rpc(res)
+        }
+        for table in ["fw_accounts", "fw_deals", "fw_pipelines"] {
+            let rs = crm_db.query("SELECT COUNT(*) FROM ${table}")?
+            assert row_i64(rs.rows[0u64], 0u64) == 0i64
+        }
+        let tickets = crm_db.query("SELECT COUNT(*) FROM fw_tickets")?
+        assert row_i64(tickets.rows[0u64], 0u64) == 1i64
+    }
+}
+
+test "sec-36: money-gated pillar tools need crm:write and keep the Four-Stops solve lock remotely" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let cid = pillar_contact(mut crm_db, "eddy", "payer@example.com")?
+        let (_n, tok_no_write) = create_mcp_token(mut db, "nw", "crm:read,ops:read,ops:write", "eddy", 30i64, now / 1000i64)?
+        let (_w, tok_write) = create_mcp_token(mut db, "w", "crm:write", "eddy", 30i64, now / 1000i64)?
+        let open_args = "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\",\"channel\":\"email\",\"body_text\":\"Fake refund please\",\"category\":\"billing\"}"
+        for name in ["freewill.crm_ticket_open", "freewill.crm_ticket_update", "freewill.crm_macro_apply"] {
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_no_write, mcp_call_req(1i64, name, open_args)), now)
+            assert is_forbidden_rpc(res)
+        }
+        assert row_i64(crm_db.query("SELECT COUNT(*) FROM fw_tickets")?.rows[0u64], 0u64) == 0i64
+
+        let opened = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_write, mcp_call_req(2i64, "freewill.crm_ticket_open", open_args)), now)
+        let (ok_open, _t) = mcp_extract_result(opened.body)
+        assert ok_open
+        let tl = list_tickets(mut crm_db, CrmTicketFilter { project_id: "eddy", limit: 10i64 })?
+        assert tl.len() == 1u64 && tl[0u64].money_gated
+        let tid = tl[0u64].id.clone()
+        let mac = create_macro(mut crm_db, "eddy", "Fake solve", "Hi {{contact.first_name}}", "solved", "", "", crm_now_s())?
+        let calls: Vec<(str, str)> = [
+            ("freewill.crm_ticket_update", "{\"project_id\":\"eddy\",\"ticket_id\":\"${tid}\",\"status\":\"solved\"}"),
+            ("freewill.crm_macro_apply", "{\"project_id\":\"eddy\",\"ticket_id\":\"${tid}\",\"macro_id\":\"${mac.id}\"}"),
+        ]
+        for (name, args) in calls {
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_write, mcp_call_req(3i64, name, args)), now)
+            assert !is_forbidden_rpc(res)
+            let (ok, text) = mcp_extract_result(res.body)
+            assert !ok && text.contains("four_stops_approval_required")
+            assert get_ticket(mut crm_db, "eddy", tid)?.status != "solved"
+        }
+        let apr = db.query("SELECT COUNT(*) FROM fw_approvals WHERE project_id = 'eddy' AND status = 'pending' AND action_kind = 'crm_ticket_solve'")?
+        assert row_i64(apr.rows[0u64], 0u64) == 1i64
+        let decide = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_write, mcp_call_req(4i64, "approval_decide", "{\"project_id\":\"eddy\",\"decision\":\"approve\"}")), now)
+        assert is_forbidden_rpc(decide) && decide.body.contains(MCP_DENY_HUMAN_ONLY)
+    }
+}
+
+test "sec-37: pillar tools deny cross-project calls and never read another project's records" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let other = pillar_contact(mut crm_db, "scaly", "neighbour@example.com")?
+        let acc = upsert_account(mut crm_db, CrmAccountInput { project_id: "scaly", name: "Fake Neighbour Co", domain: "neighbour.example" }, crm_now_s())?
+        let deal = create_deal(mut crm_db, CrmDealInput { project_id: "scaly", contact_id: other.clone(), title: "Fake Neighbour Deal" }, crm_now_s())?
+        let tkt = pillar_ticket(mut crm_db, "scaly", other, "question")?
+        let (_info, tok) = create_mcp_token(mut db, "eddy-only", "crm:read,crm:write", "eddy", 30i64, now / 1000i64)?
+        for name in PILLAR_TOOLS.split(",") {
+            let args = "{\"project_id\":\"scaly\",\"contact_id\":\"${other}\",\"account_id\":\"${acc.id}\",\"deal_id\":\"${deal.id}\",\"ticket_id\":\"${tkt.id}\",\"title\":\"Fake\"}"
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, mcp_call_req(1i64, name, args)), now)
+            assert is_forbidden_rpc(res)
+            assert !res.body.contains("Neighbour") && !res.body.contains(other)
+        }
+        let probes: Vec<(str, str)> = [
+            ("freewill.crm_account_get", "{\"project_id\":\"eddy\",\"account_id\":\"${acc.id}\"}"),
+            ("freewill.crm_deal_list", "{\"project_id\":\"eddy\",\"deal_id\":\"${deal.id}\"}"),
+            ("freewill.crm_ticket_list", "{\"project_id\":\"eddy\",\"ticket_id\":\"${tkt.id}\"}"),
+            ("freewill.crm_ticket_update", "{\"project_id\":\"eddy\",\"ticket_id\":\"${tkt.id}\",\"status\":\"solved\"}"),
+        ]
+        for (name, args) in probes {
+            let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, mcp_call_req(2i64, name, args)), now)
+            let (ok, text) = mcp_extract_result(res.body)
+            assert !ok && !text.contains("Neighbour") && !text.contains(other)
+        }
+        assert get_ticket(mut crm_db, "scaly", tkt.id)?.status == "new"
+    }
+}
+
+priv fn remote_bench_median(mut xs: Vec<f64>) -> f64 {
+    xs.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    xs[xs.len() / 2u64]
+}
+
+@tag("bench")
+test "sec-38 bench: remote tools/call auth+guard+dispatch for crm_ticket_list on file stores (5-run medians)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fw-mcp-bench")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let db = open_store(dir.join("ops.db"))?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(dir.join("crm.db"))?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache { mcp: McpRemoteState { rate_per_min: 1_000_000u64 } }
+        let now = now_ms()
+        let cid = pillar_contact(mut crm_db, "eddy", "bench@example.com")?
+        let tkt = pillar_ticket(mut crm_db, "eddy", cid, "question")?
+        let (_info, tok) = create_mcp_token(mut db, "bench", "crm:read", "eddy", 30i64, now / 1000i64)?
+        let body = mcp_call_req(1i64, "freewill.crm_ticket_list", "{\"project_id\":\"eddy\",\"ticket_id\":\"${tkt.id}\"}")
+        let server = build_freewill_mcp_server()
+        let remote_runs: Vec<f64> = []
+        let stdio_runs: Vec<f64> = []
+        for _ in 0u64..5u64 {
+            let t0 = std.sys.Clock.wall().ns
+            for _ in 0u64..400u64 {
+                let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, body), now)
+                assert res.status == 200u16
+            }
+            remote_runs.push((std.sys.Clock.wall().ns - t0).to_f64() / 400000.0)
+            let t1 = std.sys.Clock.wall().ns
+            for _ in 0u64..400u64 { let _ = handle_mcp_line_with_crm(mut db, mut crm_db, server, body) }
+            stdio_runs.push((std.sys.Clock.wall().ns - t1).to_f64() / 400000.0)
+        }
+        let remote_us = remote_bench_median(mut remote_runs)
+        let stdio_us = remote_bench_median(mut stdio_runs)
+        std.sys.Stdio.eprintln("mcp_remote_bench call_us=${round4(remote_us)} stdio_us=${round4(stdio_us)} overhead_us=${round4(remote_us - stdio_us)}")
+        assert remote_us > 0.0 && stdio_us > 0.0
     }
 }
