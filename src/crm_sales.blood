@@ -408,6 +408,12 @@ priv fn write_new_deal(mut db: bsqlite.Database, d: CrmDeal) needs { std.sys.Fs,
 pub fn create_deal(mut db: bsqlite.Database, inp: CrmDealInput, now_s: i64) -> CrmDeal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
     let proj = inp.project_id.trim()
     if !contact_exists(mut db, proj.clone(), inp.contact_id)? { fail crm_err_code(404u16, "contact not found for project") }
+    let account_id = crm_norm_id(inp.account_id)
+    if !account_id.is_empty() {
+        let ap: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(account_id.clone())]
+        let ars = db.query_params("SELECT 1 FROM fw_accounts WHERE project_id = ?1 AND id = ?2 LIMIT 1", ap.view_of())?
+        if ars.rows.is_empty() { fail crm_err_code(404u16, "account not found for project") }
+    }
     let title = crm_clean_text(inp.title, 200u64)
     if title.is_empty() { fail crm_err("deal title is required") }
     if inp.amount_cents < 0i64 || inp.amount_cents > DEAL_MAX_AMOUNT_CENTS { fail crm_err("amount_cents must be between 0 and ${DEAL_MAX_AMOUNT_CENTS}") }
@@ -419,7 +425,7 @@ pub fn create_deal(mut db: bsqlite.Database, inp: CrmDealInput, now_s: i64) -> C
     let cur = ascii_upper(crm_clean_text(inp.currency, 8u64))
     let deal = CrmDeal {
         id: make_id("deal"), project_id: proj, pipeline_id: pipeline_id, stage_key: stage.key.clone(),
-        status: "open", title: title, contact_id: inp.contact_id.trim(), account_id: crm_norm_id(inp.account_id),
+        status: "open", title: title, contact_id: inp.contact_id.trim(), account_id: account_id,
         owner_id: crm_norm_id(inp.owner_id), amount_cents: inp.amount_cents, currency: if cur.is_empty() { "USD" } else { cur },
         expected_close_s: inp.expected_close_s, next_step: crm_clean_text(inp.next_step, 500u64),
         next_step_due_s: inp.next_step_due_s, source: crm_clean_text(inp.source, 64u64),

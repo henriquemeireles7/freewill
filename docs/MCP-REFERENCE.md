@@ -122,7 +122,7 @@ Contacts, identities, consent and suppression, companies/accounts, owners, custo
 | `freewill.crm_gdpr_export` | — | `project_id`, `contact_id` | — | Export a complete portable GDPR/LGPD JSON bundle for a contact (incl. `account_links`, `record_owners`, `custom_fields`, `deals` with stage `history`, `tickets`) with SHA-256 audit receipt |
 | `freewill.crm_gdpr_forget` | — | `project_id`, `contact_id` | — | Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt |
 
-Today the export bundle holds the contact, consents, messages, timeline, attributions, revenue events and feedback. Adding account links, owners, custom fields, deals and tickets is in progress (cl-ea1b).
+The export bundle holds the contact, consents, messages, timeline, attributions, revenue events, feedback, account links, record owners, custom fields, deals with stage history, and tickets (cl-ea1b, `1da5b00`). Two gaps are in progress (cl-6062): the timeline section is capped at 200 events, and custom fields on the contact's deals and tickets are not exported yet.
 
 ### 1.2 Sales
 

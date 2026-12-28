@@ -179,6 +179,14 @@ test "crm sales hostile: cross-project, invalid stages, lost reason, amounts, in
         assert cross_pipe is .None
         let pd = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: cid.clone(), title: "Partner", pipeline_id: pl.id.clone() }, t0)?
         assert pd.stage_key == "intro"
+        let foreign_acct = upsert_account(mut crm, CrmAccountInput { project_id: "stucky", domain: "foreign.example.com" }, t0)?
+        let cross_acct: Option<CrmDeal> = try create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: cid.clone(), title: "x", account_id: foreign_acct.id.clone() }, t0)
+        assert cross_acct is .None
+        let ghost_acct: Option<CrmDeal> = try create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: cid.clone(), title: "x", account_id: "acct_missing" }, t0)
+        assert ghost_acct is .None
+        let own_acct = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", domain: "own.example.com" }, t0)?
+        let ad = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: cid.clone(), title: "Own account", account_id: own_acct.id.clone() }, t0)?
+        assert ad.account_id == own_acct.id
         let wrong_pipe_stage: Option<CrmDeal> = try move_deal_stage(mut crm, "eddy", pd.id.clone(), "demo", "", t0)
         assert wrong_pipe_stage is .None
         assert close_deal(mut crm, "eddy", pd.id.clone(), "won", "", t0 + 5i64)?.stage_key == "closed_won"

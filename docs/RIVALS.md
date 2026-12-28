@@ -21,9 +21,9 @@ prove the rival lacks the feature. `WIP` = a sibling agent was building it at `c
 | Companies/accounts, owners, typed custom fields | Landed in `89da1f5` |
 | Deals, pipelines, lead inbox, weighted forecast | Landed in `a6a2031` (cl-d2d3) |
 | Tickets, SLA timers and policies, macros, CSAT | Landed in `ea3d8f5` (cl-5d61) |
-| Remote MCP over HTTP | Partial: `f6bd699` (cl-11b2) ships `POST /mcp` with static scoped bearer tokens. OAuth is not supported. The account, sales and support tools are not in a remote scope yet (cl-7c2e). |
+| Remote MCP over HTTP | Partial: `f6bd699` (cl-11b2) ships `POST /mcp` with static scoped bearer tokens. OAuth is not supported. `e966222` (cl-7c2e) maps the account, sales and support tools to `crm:read` and `crm:write`. |
 | CRM screens in Mission Control | Still open (cl-5dd4) |
-| GDPR export of account links, owners, custom fields, deals and tickets | Still open (cl-ea1b) |
+| GDPR export of account links, owners, custom fields, deals and tickets | Landed in `1da5b00` (cl-ea1b); full timeline and deal/ticket custom fields still open (cl-6062) |
 
 Custom objects, outbound webhooks, email and calendar sync, and a help center are still not built.
 
@@ -368,7 +368,7 @@ Custom objects, outbound webhooks, email and calendar sync, and a help center ar
    Twenty all host one [S2][S13][S18][S21][S34]. freewill's "MCP-first" pitch fails in Claude.ai or ChatGPT
    connectors today, because it is stdio only. The fix is cheap: the HTTP server, token auth, and MCP
    dispatcher already exist. No sibling card owns it. *Since then:* landed in `f6bd699` (cl-11b2) with static
-   bearer tokens; OAuth is not supported, and cl-7c2e maps the remaining CRM tools to scopes.
+   bearer tokens; OAuth is not supported; `e966222` (cl-7c2e) mapped the remaining CRM tools to scopes.
 2. **Support tickets + SLA + CSAT** (WIP stub; *since then* landed in `ea3d8f5`) — Zendesk, Intercom, Plain, and HubSpot ship them
    [S25][S20][S29][S5]. For consumer apps, support is the highest-volume customer touchpoint. freewill
    already has threads, messages, LTV, and an approval lock, so tickets turn existing data into work someone
@@ -434,7 +434,7 @@ exist; that was not checked in this repo.
   the right contacts. A bad type gets a 422. GDPR forget wipes the field values.
 
 ### Phase 2: HubSpot (`Direct`) — Remote MCP over HTTP with scoped tokens
-- **Status:** landed in `f6bd699` (cl-11b2) as `POST /mcp` with static scoped bearer tokens (`fw_mcp_tokens`, not `fw_api_tokens`). Mapping the account, sales and support tools to scopes is in progress (cl-7c2e). The acceptance bar below was not re-checked.
+- **Status:** landed in `f6bd699` (cl-11b2) as `POST /mcp` with static scoped bearer tokens (`fw_mcp_tokens`, not `fw_api_tokens`). `e966222` (cl-7c2e) mapped the account, sales and support tools to scopes. The acceptance bar below was not re-checked.
 - **Strategic Rationale:** this is the gap with the most leverage. Every hosted AI client expects a remote
   endpoint [S2][S21].
 - **Capabilities to Harvest (80/20 Scope + Cuts):** a Streamable-HTTP `/mcp` route on the existing server,
