@@ -266,13 +266,22 @@ priv fn may_contain_secret_or_pii(bs: [u8]) -> bool {
     false
 }
 
-/// Detects API keys, bearer tokens, PEM blocks, keyed secrets, and PII using
-/// `clot.lib.redact` + `bloodkit.vault.redact_secrets` with a zero-alloc prefilter.
-pub fn contains_sensitive_data(text: str) -> bool {
+// TEMP(freewill:cl-48e0): set to true to fall back to the pre-cl-1360 local prefilter for one release, then delete it.
+pub const SENSITIVE_SCAN_LEGACY: bool = false
+
+/// Pre-cl-1360 path: local byte prefilter, then `has_secret`, then an allocating redact-and-compare.
+pub fn contains_sensitive_data_legacy(text: str) -> bool {
     let bs: [u8] = text
     if !may_contain_secret_or_pii(bs) { return false }
     if clot.lib.redact.has_secret(text) { return true }
     bloodkit.vault.redact_secrets(text) != text
+}
+
+/// Detects API keys, bearer tokens, PEM blocks, keyed secrets, emails and payment cards with the
+/// shared scanners only: `bloodkit.vault.needs_redaction` (zero-alloc trigger LUT) and `clot.lib.redact`.
+pub fn contains_sensitive_data(text: str) -> bool {
+    if SENSITIVE_SCAN_LEGACY { return contains_sensitive_data_legacy(text) }
+    bloodkit.vault.needs_redaction(text) || clot.lib.redact.has_secret(text)
 }
 
 priv fn is_clean_printable_ascii(text: str) -> bool {

@@ -289,6 +289,8 @@ pub struct CoreBenchResult {
     pub http_rps: i64 = 0i64
     pub mcp_iters: i64 = 0i64
     pub mcp_avg_us: f64 = 0.0
+    pub sanitize_iters: i64 = 0i64
+    pub sanitize_avg_ns: f64 = 0.0
 }
 
 pub fn run_core_bench(
@@ -335,8 +337,19 @@ pub fn run_core_bench(
     let mcp_ns = std.num.max(1i64, std.sys.Clock.wall().ns - t2)
     let mcp_us = round4(mcp_ns.to_f64() / (mcp_iters.to_f64() * 1000.0))
 
+    // 4. Secret/PII scan on the sanitize path (mostly clean ops text, as ingest sees it)
+    let samples: [str] = ["GET /items", "trc-000123", "upstream deadline exceeded", "health-sweep", "Test Person", "probe:all", "t@example.com", "token sk_live_abc1234567890"]
+    let san_iters: i64 = 40_000i64
+    let hits: i64 = 0i64
+    let t3 = std.sys.Clock.wall().ns
+    for i in 0i64..san_iters {
+        if contains_sensitive_data(samples[i.to_u64() % samples.len()]) { hits += 1i64 }
+    }
+    let san_ns = std.num.max(1i64, std.sys.Clock.wall().ns - t3)
+    let san_avg = round4(san_ns.to_f64() / san_iters.to_f64())
+
     std.json.encode(CoreBenchResult {
-        ok: ingested == 10_000i64,
+        ok: ingested == 10_000i64 && hits == san_iters / 4i64,
         otel_spans: ingested,
         otel_ms: otel_ms,
         otel_spans_per_sec: otel_sps,
@@ -345,6 +358,8 @@ pub fn run_core_bench(
         http_rps: http_rps,
         mcp_iters: mcp_iters,
         mcp_avg_us: mcp_us,
+        sanitize_iters: san_iters,
+        sanitize_avg_ns: san_avg,
     })
 }
 

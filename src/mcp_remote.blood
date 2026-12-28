@@ -399,9 +399,12 @@ priv fn mcp_remote_rpc(
     if body.trim().starts_with("[") {
         return mcp_reply(400u16, bloodkit.mcp.encode_jsonrpc_error("null", -32600i64, "Invalid Request: batch requests are not supported"))
     }
-    let rpc = match bloodkit.mcp.parse_rpc_line(body) {
+    let rpc = match bloodkit.mcp.parse_rpc_line_detailed(body) {
         .Ok(r) => r
-        .Err(e) => return mcp_reply(400u16, bloodkit.mcp.encode_jsonrpc_error("null", e.error_code, e.error_message))
+        .Err(f) => return match bloodkit.mcp.encode_rpc_parse_error(f) {
+            .Some(s) => mcp_reply(400u16, s)
+            .None => HttpResponse { status: 202u16, status_text: "Accepted", body: "" }
+        }
     }
     if rpc.method.starts_with("notifications/") || !rpc.has_id {
         return HttpResponse { status: 202u16, status_text: "Accepted", body: "" }

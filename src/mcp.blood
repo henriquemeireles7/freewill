@@ -110,9 +110,14 @@ priv enum McpLineAction {
 
 priv fn mcp_decode_line(server: bloodkit.mcp.McpServer, line: str) -> McpLineAction {
     if line.trim().is_empty() { return .Ignore }
-    let req = match bloodkit.mcp.parse_rpc_line(line) {
+    // Detailed parse keeps the request id on params errors so the reply echoes it,
+    // and a bad notification gets no reply (JSON-RPC 2.0 section 5).
+    let req = match bloodkit.mcp.parse_rpc_line_detailed(line) {
         .Ok(r) => r
-        .Err(err) => return .Reply(bloodkit.mcp.encode_jsonrpc_error("null", err.error_code, err.error_message))
+        .Err(f) => return match bloodkit.mcp.encode_rpc_parse_error(f) {
+            .Some(s) => .Reply(s)
+            .None => .Ignore
+        }
     }
     if req.method != "tools/call" {
         return match bloodkit.mcp.dispatch_rpc_line(server, line, noop_mcp_handler) {

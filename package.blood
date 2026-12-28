@@ -7,15 +7,15 @@ Package {
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", tag: "v0.11.0", path: "lib" }, caps: [] }
-        Dep { name: "bloodkit.http", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.2.0", path: "packages/http" }, caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
-        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.2.0", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] }
-        Dep { name: "bloodkit.mcp", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.2.0", path: "packages/mcp" }, caps: [.Stdio] }
-        Dep { name: "bloodkit.otel_sink", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.2.0", path: "packages/otel-sink" }, caps: [.Fs, .Clock, .Random] }
-        Dep { name: "bloodkit.proc", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.2.0", path: "packages/proc" }, caps: [.Fs, .Env, .Process, .Clock] }
-        Dep { name: "bloodkit.resilience", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.2.0", path: "packages/resilience" }, caps: [.Clock, .Fs, .Random, .Stdio] }
-        Dep { name: "bloodkit.vault", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.2.0", path: "packages/vault" }, caps: [.Fs, .Random] }
-        Dep { name: "bloodkit.search", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.2.0", path: "packages/search" }, caps: [.Fs, .Clock, .Random, .Stdio] }
-        Dep { name: "bloodkit.queue", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.2.0", path: "packages/queue" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "bloodkit.http", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "bdfc321bf08595da533dcf9f30ae104cf1a39535", path: "packages/http" }, caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
+        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "bdfc321bf08595da533dcf9f30ae104cf1a39535", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "bloodkit.mcp", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "bdfc321bf08595da533dcf9f30ae104cf1a39535", path: "packages/mcp" }, caps: [.Stdio] }
+        Dep { name: "bloodkit.otel_sink", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "bdfc321bf08595da533dcf9f30ae104cf1a39535", path: "packages/otel-sink" }, caps: [.Fs, .Clock, .Random] }
+        Dep { name: "bloodkit.proc", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "bdfc321bf08595da533dcf9f30ae104cf1a39535", path: "packages/proc" }, caps: [.Fs, .Env, .Process, .Clock] }
+        Dep { name: "bloodkit.resilience", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "bdfc321bf08595da533dcf9f30ae104cf1a39535", path: "packages/resilience" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "bloodkit.vault", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "bdfc321bf08595da533dcf9f30ae104cf1a39535", path: "packages/vault" }, caps: [.Fs, .Random] }
+        Dep { name: "bloodkit.search", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "bdfc321bf08595da533dcf9f30ae104cf1a39535", path: "packages/search" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "bloodkit.queue", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "bdfc321bf08595da533dcf9f30ae104cf1a39535", path: "packages/queue" }, caps: [.Fs, .Clock, .Random, .Stdio] }
     ]
     grants: [
         Grant { via: ["bloodkit.http", "tls"], caps: [.Fs] }

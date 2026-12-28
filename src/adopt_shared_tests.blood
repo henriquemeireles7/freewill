@@ -1,0 +1,99 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// cl-1360: parity of the shared secret/PII scan against the legacy local
+// prefilter, and JSON-RPC id echo on -32602 from bloodkit.mcp (14d262a).
+// ---------------------------------------------------------------------------
+
+priv fn parity_corpus() -> Vec<str> {
+    let pk = "PRIVATE KEY"
+    [
+        "", "ok", "GET /api/items", "trc-000123", "POST /v1/otel/jsonl", "health-sweep",
+        "Test Person", "upstream deadline exceeded", "probe:all", "ts 1798496180741",
+        "user-42 signed up", "Mission Control initialized", "a.b.c", "k=v", "x:y",
+        "t@example.com", "contact me at jane.doe@example.org", "phone +15555550123",
+        "card 4242 4242 4242 4242", "card 4242424242424242", "bearer my_secret_token_123",
+        "Bearer tok12345", "Authorization: Basic dXNlcjpwYXNz", "password=supersecret",
+        "api_key=abcd1234efgh", "x-api-key: abcdef123456", "token sk_live_abc1234567890",
+        "sk-ant-api03-abcdefghijklmnop", "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "xoxb-123456-abcdef", "xoxa-123456-abcdef", "AKIAABCDEFGHIJKLMNOP",
+        "https://user:pass@example.com/x", "https://[REDACTED]@example.com/x",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijk",
+        "-----BEGIN ${pk}-----\nMIIabc\n-----END ${pk}-----",
+        "email..x@example.com", "4242424242424242Authorization: Bearer abcdefgh",
+        "ünïcødé text with no secrets", "日本語のテキスト", "emoji 🎉 party",
+    ]
+}
+
+priv fn xorshift(s: u64) -> u64 {
+    let a = s ^ (s << 13u64)
+    let b = a ^ (a >> 7u64)
+    b ^ (b << 17u64)
+}
+
+test "cl-1360: shared scan flags everything the legacy prefilter flagged" {
+    for text in parity_corpus() {
+        if contains_sensitive_data_legacy(text) { assert contains_sensitive_data(text) }
+    }
+    let parts: Vec<str> = ["GET ", "/api/", "t@", "example.com", "sk_live_", "abc123", " Bearer ", "4242", "=", ":", "-", "_", ".", "user", "pass@", "AKIA", "0123456789"]
+    let seed: u64 = 0x9E3779B97F4A7C15u64
+    for _ in 0u64..600u64 {
+        seed = xorshift(seed)
+        let n = 1u64 + seed % 6u64
+        let s = ""
+        let k: u64 = 0u64
+        while k < n {
+            seed = xorshift(seed)
+            s = "${s}${parts[seed % parts.len()]}"
+            k += 1u64
+        }
+        if contains_sensitive_data_legacy(s) { assert contains_sensitive_data(s) }
+    }
+}
+
+test "cl-1360: shared scan keeps the clean/secret verdicts freewill relies on" {
+    for clean in ["", "ok", "GET /api/items", "trc-000123", "health-sweep", "Test Person", "probe:all", "ts 1798496180741"] {
+        assert !contains_sensitive_data(clean)
+        assert sanitize_text(clean, 256u64) == clean.trim()
+    }
+    for secret in ["t@example.com", "bearer my_secret_token_123", "token sk_live_abc1234567890", "password=supersecret", "card 4242424242424242", "xoxb-123456-abcdef"] {
+        assert contains_sensitive_data(secret)
+        assert sanitize_text(secret, 256u64) == "[REDACTED]"
+    }
+}
+
+test "cl-1360: stdio MCP echoes the request id on -32602 and stays silent for bad notifications" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let r = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":\"bad\"}") ?? ""
+        assert r.contains("\"id\":7")
+        assert r.contains("-32602")
+        assert handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":5}") is .None
+        let bad_json = handle_mcp_line(mut db, "{not json") ?? ""
+        assert bad_json.contains("\"id\":null")
+    }
+}
+
+test "cl-1360: remote MCP echoes the request id on -32602 and accepts bad notifications with 202" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let (_info, tok) = create_mcp_token(mut db, "t", "crm:read", "eddy", 1i64, now / 1000i64)?
+        let req = HttpRequest {
+            method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787", auth_header: "Bearer ${tok}",
+            content_type: "application/json", body: "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":\"bad\"}",
+        }
+        let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, req.clone(), now)
+        assert res.status == 400u16
+        assert res.body.contains("\"id\":9")
+        req.body = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":5}"
+        let res2 = route_http_cached_with_crm(mut db, mut crm_db, mut cache, req, now)
+        assert res2.status == 202u16
+        assert res2.body.is_empty()
+    }
+}
