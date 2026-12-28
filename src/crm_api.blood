@@ -231,10 +231,7 @@ priv fn route_crm_attr_gdpr(
         } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
     }
     if (req.method == "GET" || req.method == "POST") && req.path == "/api/crm/gdpr/export" {
-        let cid = if req.method == "GET" { query_param(req.query, "contact_id") } else { d_str2(c, "contact_id", "id", "") }
-        return .Some(try {
-            http_json(200u16, "OK", std.json.encode(export_contact(mut crm_db, proj, cid, now_s)?))
-        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+        return .Some(handle_gdpr_export_http(mut crm_db, proj, req, c, now_s))
     }
     if req.method == "POST" && req.path == "/api/crm/gdpr/forget" {
         return .Some(try {
@@ -332,7 +329,7 @@ pub fn push_tools_crm(mut tools: Vec<bloodkit.mcp.McpTool>) {
     add_mcp_tool(mut tools, "freewill.crm_eval_segment", "Evaluate a saved or ad-hoc customer segment with parameterized SQL respecting consents and suppressions", r#"{"type":"object","properties":{"project_id":{"type":"string"},"segment_id":{"type":"string"},"stage_filter":{"type":"string"},"tag_filter":{"type":"string"},"channel_filter":{"type":"string"},"min_ltv_cents":{"type":"integer"}},"required":["project_id"]}"#, false)
     add_mcp_tool(mut tools, "freewill.crm_queue_campaign", "Queue a campaign send with Four-Stops approval gate for bulk (>1) or cold outbound broadcasts", r#"{"type":"object","properties":{"project_id":{"type":"string"},"campaign_id":{"type":"string"},"is_cold_outbound":{"type":"boolean"}},"required":["project_id","campaign_id"]}"#, true)
     add_mcp_tool(mut tools, "freewill.crm_record_revenue", "Record an idempotent Stripe or Lastlink revenue event and atomically update contact LTV", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"provider":{"type":"string"},"external_event_id":{"type":"string"},"amount_cents":{"type":"integer"},"currency":{"type":"string"},"status":{"type":"string"}},"required":["project_id","contact_id","provider","external_event_id","amount_cents"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_gdpr_export", "Export a complete portable GDPR/LGPD JSON bundle for a contact with SHA-256 audit receipt", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_gdpr_export", "Export a complete portable GDPR/LGPD JSON bundle for a contact with SHA-256 audit receipt; over the 4 MiB cap it fails with per-section totals, then page with section/offset/limit", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"section":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["project_id","contact_id"]}"#, false)
     add_mcp_tool(mut tools, "freewill.crm_gdpr_forget", "Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
     add_mcp_tool(mut tools, "freewill.crm_top_feedback", "Rank customer feature requests by summed voter LTV cents", r#"{"type":"object","properties":{"project_id":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
     push_tools_crm_accounts(mut tools)
@@ -414,9 +411,7 @@ pub fn dispatch_mcp_crm(
         } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
     }
     if name == "freewill.crm_gdpr_export" {
-        return .Some(try {
-            (true, std.json.encode(export_contact(mut crm_db, proj, d_str2(args, "contact_id", "id", ""), now_s)?))
-        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+        return .Some(mcp_gdpr_export(mut crm_db, proj, args, now_s))
     }
     if name == "freewill.crm_gdpr_forget" {
         return .Some(try {

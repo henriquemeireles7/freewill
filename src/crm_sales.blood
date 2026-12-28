@@ -720,7 +720,7 @@ pub struct CrmDealExport {
 // forward pass hands each deal its own history rows. The IN shape walks
 // idx_crm_deal_hist in (deal_id, at_s) order with no temp sort, so cost
 // follows this contact's deals rather than every history row in the project.
-// export_contact runs this inside one transaction, so both reads see the same
+// The GDPR export runs this inside one transaction, so both reads see the same
 // deal set; the merge matches on deal id and never mixes up two deals.
 pub fn export_contact_deals(mut db: bsqlite.Database, project_id: str, contact_id: str) -> Vec<CrmDealExport> needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]

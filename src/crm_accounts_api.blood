@@ -422,15 +422,20 @@ pub fn export_contact_accounts(
 // the tickets scrubbed: the deal/ticket field values are found through the
 // contact_id those records still carry at this point. Owner rows of those
 // deals and tickets stay: they hold only the record id and a staff owner_id.
+// Returns rows erased per section, for the forget receipt.
 pub fn forget_contact_accounts(
     mut db: bsqlite.Database, project_id: str, contact_id: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Vec<CrmGdprSectionCount> needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
-    let _ = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND ${DEAL_FIELDS_OF_CONTACT}", p.view_of())?
-    let _ = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND ${TICKET_FIELDS_OF_CONTACT}", p.view_of())?
-    let _ = db.exec_params("DELETE FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-    let _ = db.exec_params("DELETE FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
-    let _ = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
+    let dcf = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND ${DEAL_FIELDS_OF_CONTACT}", p.view_of())?
+    let tcf = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND ${TICKET_FIELDS_OF_CONTACT}", p.view_of())?
+    let links = db.exec_params("DELETE FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let owners = db.exec_params("DELETE FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
+    let fields = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
+    [
+        gdpr_section_count("deal_ticket_custom_fields", dcf + tcf), gdpr_section_count("account_links", links),
+        gdpr_section_count("record_owners", owners), gdpr_section_count("custom_fields", fields),
+    ]
 }
 
 // ---------------------------------------------------------------------------

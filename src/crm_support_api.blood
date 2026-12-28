@@ -398,9 +398,9 @@ pub fn scrub_contact_tickets(
     mut db: bsqlite.Database,
     project_id: str,
     contact_id: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
-    let _ = db.exec_params("UPDATE fw_tickets SET subject = '', csat_comment = '', external_ref = '' WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    db.exec_params("UPDATE fw_tickets SET subject = '', csat_comment = '', external_ref = '' WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
 }
 
 // ---------------------------------------------------------------------------

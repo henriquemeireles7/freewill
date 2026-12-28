@@ -1,0 +1,238 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// GDPR Export Responses: Byte Cap, 413 With Totals, Paged Section Continuation
+// ---------------------------------------------------------------------------
+//
+// A whole bundle is sent only if its JSON fits the cap. Otherwise the caller
+// gets a 413 with the row count of every section and no receipt is stored,
+// since nothing was delivered. Each section can then be fetched in pages that
+// carry total, offset, count, next_offset and complete, so a short page is
+// never mistaken for the whole section. A page holds as many rows as fit the
+// cap, and at least one, so paging always moves forward; a single row is
+// never split. Pages read but do not write receipts.
+
+pub const GDPR_EXPORT_MAX_BYTES: u64 = 4_194_304u64
+pub const GDPR_EXPORT_MIN_BYTES: u64 = 1024u64
+pub const GDPR_PAGE_LIMIT_DEFAULT: i64 = 500i64
+pub const GDPR_PAGE_LIMIT_MAX: i64 = 5000i64
+
+// Room for the page head's numbers growing between the probe and the final encode.
+const GDPR_PAGE_HEAD_SLACK: u64 = 96u64
+
+@derive(std.Json, Eq, Show)
+pub struct CrmGdprExportTooLarge {
+    pub ok: bool = false
+    pub error: str = "gdpr_export_too_large"
+    pub message: str = ""
+    pub project_id: str
+    pub contact_id: str
+    pub bytes: u64 = 0u64
+    pub max_bytes: u64 = 0u64
+    pub sections: Vec<CrmGdprSectionCount> = []
+    pub page_sections: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmGdprPageHead {
+    pub ok: bool = true
+    pub project_id: str
+    pub contact_id: str
+    pub section: str
+    pub total: u64 = 0u64
+    pub offset: u64 = 0u64
+    pub count: u64 = 0u64
+    pub next_offset: i64 = -1i64
+    pub complete: bool = true
+    pub max_bytes: u64 = 0u64
+}
+
+pub enum CrmGdprHttpExport {
+    Full(str),
+    TooLarge(CrmGdprExportTooLarge),
+}
+
+pub fn gdpr_page_sections() -> Vec<str> {
+    [
+        "contact", "consents", "messages", "timeline", "attributions", "revenue_events", "feedback",
+        "account_links", "record_owners", "custom_fields", "deals", "tickets", "deal_ticket_custom_fields",
+    ]
+}
+
+// A caller may lower the cap, never raise it; 0 or less means the default.
+pub fn gdpr_export_cap(raw: i64) -> u64 {
+    if raw <= 0i64 { return GDPR_EXPORT_MAX_BYTES }
+    let v = raw.to_u64()
+    if v < GDPR_EXPORT_MIN_BYTES { GDPR_EXPORT_MIN_BYTES } else if v > GDPR_EXPORT_MAX_BYTES { GDPR_EXPORT_MAX_BYTES } else { v }
+}
+
+// One snapshot transaction reads every section and builds the receipt; the
+// receipt is stored only when the encoded bundle fits max_bytes.
+pub fn export_contact_json_capped(
+    mut db: bsqlite.Database, project_id: str, contact_id: str, now_s: i64, max_bytes: u64,
+) -> CrmGdprHttpExport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<CrmGdprHttpExport, bsqlite.Error> = try {
+        let exp = gdpr_read_export_bundle(mut db, c.clone())?
+        let counts = gdpr_export_section_counts(exp)
+        exp.receipt = gdpr_new_receipt(c.project_id.clone(), c.id.clone(), "export", counts.clone(), now_s)
+        let js = std.json.encode(exp)
+        if js.len() > max_bytes {
+            .Ok(.TooLarge(CrmGdprExportTooLarge {
+                message: "export is ${js.len()} bytes, over the ${max_bytes} byte cap; nothing was sent or recorded. Fetch each of page_sections with section=<name>&offset=<n> until complete is true",
+                project_id: c.project_id.clone(), contact_id: c.id.clone(), bytes: js.len(), max_bytes: max_bytes,
+                sections: counts, page_sections: gdpr_page_sections(),
+            }))
+        } else {
+            gdpr_insert_receipt(mut db, exp.receipt)?
+            .Ok(.Full(js))
+        }
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(r) => { gdpr_commit_or_rollback(mut db)?; r }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
+
+priv fn gdpr_enc_all<T: std.Json>(xs: Vec<T>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(std.json.encode(x)) }
+    out
+}
+
+priv fn gdpr_core_items(mut db: bsqlite.Database, c: CrmContact, section: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let proj = c.project_id.clone()
+    let cid = c.id.clone()
+    match section {
+        "contact" => .Some([std.json.encode(c)])
+        "consents" => .Some(gdpr_enc_all(load_contact_consents(mut db, proj, cid)?))
+        "messages" => .Some(gdpr_enc_all(load_contact_messages(mut db, proj, cid)?))
+        "timeline" => .Some(gdpr_enc_all(load_contact_timeline_all(mut db, proj, cid)?))
+        "attributions" => .Some(gdpr_enc_all(load_contact_attrs_rev_fb(mut db, proj, cid)?.0))
+        "revenue_events" => .Some(gdpr_enc_all(load_contact_attrs_rev_fb(mut db, proj, cid)?.1))
+        "feedback" => .Some(gdpr_enc_all(load_contact_attrs_rev_fb(mut db, proj, cid)?.2))
+        _ => .None
+    }
+}
+
+priv fn gdpr_pillar_items(mut db: bsqlite.Database, c: CrmContact, section: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let proj = c.project_id.clone()
+    let cid = c.id.clone()
+    match section {
+        "account_links" => .Some(gdpr_enc_all(export_contact_accounts(mut db, proj, cid)?.account_links))
+        "record_owners" => .Some(gdpr_enc_all(export_contact_accounts(mut db, proj, cid)?.record_owners))
+        "custom_fields" => .Some(gdpr_enc_all(load_field_values(mut db, proj, "contact", cid)?))
+        "deal_ticket_custom_fields" => .Some(gdpr_enc_all(export_contact_record_fields(mut db, proj, cid)?))
+        "deals" => .Some(gdpr_enc_all(export_contact_deals(mut db, proj, cid)?))
+        "tickets" => .Some(gdpr_enc_all(export_contact_tickets(mut db, proj, cid)?))
+        _ => .None
+    }
+}
+
+// Packs items[offset..] into one JSON page: rows are added while the page
+// stays within head.max_bytes and limit, and the first row always goes in.
+pub fn gdpr_pack_page(move head: CrmGdprPageHead, items: Vec<str>, limit: u64) -> str {
+    let total = items.len()
+    let start = if head.offset < total { head.offset } else { total }
+    let reserve = std.json.encode(head).len() + GDPR_PAGE_HEAD_SLACK
+    let budget = if head.max_bytes > reserve { head.max_bytes - reserve } else { 0u64 }
+    let end = start
+    let used = 0u64
+    while end < total && end - start < limit {
+        let add = if end > start { items[end].len() + 1u64 } else { items[end].len() }
+        if end > start && used + add > budget { break }
+        used += add
+        end += 1u64
+    }
+    head.total = total
+    head.offset = start
+    head.count = end - start
+    head.complete = end >= total
+    head.next_offset = if end >= total { -1i64 } else { end.to_i64() }
+    let hj = std.json.encode(head)
+    let out = hj[0u64..hj.len() - 1u64].clone()
+    out.push(",\"items\":[")
+    for i in start..end {
+        if i > start { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]}")
+    out
+}
+
+pub fn export_contact_section_page(
+    mut db: bsqlite.Database, project_id: str, contact_id: str, section: str, offset: i64, limit: i64, max_bytes: u64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let sec = ascii_lower(section.trim())
+    let lim = if limit <= 0i64 { GDPR_PAGE_LIMIT_DEFAULT } else if limit > GDPR_PAGE_LIMIT_MAX { GDPR_PAGE_LIMIT_MAX } else { limit }
+    // One snapshot per page; BEGIN (deferred) takes no write lock for a read.
+    let _ = db.exec("BEGIN")?
+    let got: Result<Option<Vec<str>>, bsqlite.Error> = try {
+        let core = gdpr_core_items(mut db, c.clone(), sec.clone())?
+        .Ok(if core is .Some(_) { core } else { gdpr_pillar_items(mut db, c.clone(), sec.clone())? })
+    } catch { e => .Err(e) }
+    let _ = try db.exec("COMMIT")
+    let .Some(items) = got? else {
+        fail crm_err("section must be one of: ${std.text.join(gdpr_page_sections(), ", ")}")
+    }
+    let head = CrmGdprPageHead {
+        project_id: c.project_id.clone(), contact_id: c.id.clone(), section: sec,
+        offset: if offset > 0i64 { offset.to_u64() } else { 0u64 }, max_bytes: max_bytes,
+    }
+    gdpr_pack_page(move head, items, lim.to_u64())
+}
+
+// Body field first, then query string, so GET and POST read the same names.
+priv fn gdpr_arg(req: HttpRequest, c: Option<std.json.Cursor>, key: str) -> str {
+    let v = d_str(c, key, "")
+    if v.trim().is_empty() { query_param(req.query, key) } else { v }
+}
+
+priv fn gdpr_arg_i64(req: HttpRequest, c: Option<std.json.Cursor>, key: str, fallback: i64) -> i64 {
+    let v = d_i64(c, key, -1i64)
+    if v >= 0i64 { v } else { query_i64(req.query, key, fallback) }
+}
+
+// GET/POST /api/crm/gdpr/export: whole bundle (200 or 413), or one section
+// page with section=<name>&offset=<n>&limit=<n>. max_bytes may lower the cap.
+pub fn handle_gdpr_export_http(
+    mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let cid = d_str2(c, "contact_id", "id", query_param(req.query, "contact_id"))
+    let section = gdpr_arg(req, c, "section")
+    let cap = gdpr_export_cap(gdpr_arg_i64(req, c, "max_bytes", 0i64))
+    try {
+        if section.trim().is_empty() {
+            match export_contact_json_capped(mut crm_db, proj, cid, now_s, cap)? {
+                .Full(js) => http_json(200u16, "OK", js)
+                .TooLarge(tl) => http_json(413u16, "Payload Too Large", std.json.encode(tl))
+            }
+        } else {
+            let off = gdpr_arg_i64(req, c, "offset", 0i64)
+            let lim = gdpr_arg_i64(req, c, "limit", GDPR_PAGE_LIMIT_DEFAULT)
+            http_json(200u16, "OK", export_contact_section_page(mut crm_db, proj, cid, section, off, lim, cap)?)
+        }
+    } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") }
+}
+
+// MCP twin of the HTTP route: remote MCP answers over HTTP too, so the same
+// cap applies. An oversize bundle is a tool error carrying the 413 body.
+pub fn mcp_gdpr_export(
+    mut crm_db: bsqlite.Database, proj: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let cid = d_str2(args, "contact_id", "id", "")
+    let section = d_str(args, "section", "")
+    let cap = gdpr_export_cap(d_i64(args, "max_bytes", 0i64))
+    try {
+        if section.trim().is_empty() {
+            match export_contact_json_capped(mut crm_db, proj, cid, now_s, cap)? {
+                .Full(js) => (true, js)
+                .TooLarge(tl) => (false, std.json.encode(tl))
+            }
+        } else {
+            (true, export_contact_section_page(mut crm_db, proj, cid, section, d_i64(args, "offset", 0i64), d_i64(args, "limit", GDPR_PAGE_LIMIT_DEFAULT), cap)?)
+        }
+    } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") }
+}

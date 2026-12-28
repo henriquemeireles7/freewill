@@ -1,0 +1,339 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// GDPR Hardening: Forget Rollback Under Injected Failure, Count-Bound Receipts
+// ---------------------------------------------------------------------------
+
+priv fn hd_exec(mut crm: bsqlite.Database, sql: str, proj: str, cid: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
+    let _ = crm.exec_params(sql, p.view_of())?
+}
+
+priv fn hd_count(mut crm: bsqlite.Database, sql: str, proj: str, cid: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
+    let rs = crm.query_params(sql, p.view_of())?
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+// Fixed ids and values (?1 = project, ?2 = contact), so two databases seeded
+// alike hold byte-identical rows. Row ids carry the project, the contact id
+// does not: another project can plant rows under the same contact id.
+priv fn hd_seed_contact(mut crm: bsqlite.Database, proj: str, cid: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stmts: Vec<str> = [
+        "INSERT INTO fw_contacts (id, project_id, full_name, email_norm, phone_e164, created_s, updated_s) VALUES (?2, ?1, 'Rollback Person', ?2 || '@example.com', '+15550001', 1, 1)",
+        "INSERT INTO fw_identities (project_id, kind, value_norm, contact_id) VALUES (?1, 'email', ?2 || '@example.com', ?2), (?1, 'phone', '+15550001', ?2)",
+        "INSERT INTO fw_consents (id, project_id, contact_id, channel, status, updated_s) VALUES (?1 || '_cons', ?1, ?2, 'email', 'granted', 1)",
+        "INSERT INTO fw_suppressions (project_id, channel, address_norm, reason) VALUES (?1, 'email', ?2 || '@example.com', 'unsubscribed')",
+        "INSERT INTO fw_threads (id, project_id, contact_id, channel) VALUES (?1 || '_thr', ?1, ?2, 'email')",
+        "INSERT INTO fw_messages (id, project_id, thread_id, contact_id, channel, direction, body_text, created_s) VALUES (?1 || '_m1', ?1, ?1 || '_thr', ?2, 'email', 'in', 'Hello there', 1), (?1 || '_m2', ?1, ?1 || '_thr', ?2, 'email', 'out', 'Hi back', 2)",
+        "INSERT INTO fw_timeline (id, project_id, contact_id, kind, summary, created_s) VALUES (?1 || '_t1', ?1, ?2, 'note', 'Called', 1), (?1 || '_t2', ?1, ?2, 'note', 'Emailed', 2), (?1 || '_t3', ?1, ?2, 'note', 'Met', 3)",
+        "INSERT INTO fw_attributions (contact_id, project_id, touch_kind, utm_source) VALUES (?2, ?1, 'first', 'newsletter')",
+        "INSERT INTO fw_deliveries (id, project_id, campaign_id, contact_id, idempotency_key) VALUES (?1 || '_dl', ?1, 'camp1', ?2, ?1 || '_k1')",
+        "INSERT INTO fw_feedback (id, project_id, contact_id, title, created_s) VALUES (?1 || '_fb', ?1, ?2, 'Dark mode', 1), (?1 || '_fb_by', ?1, 'bystander', 'Exports', 2)",
+        "INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1 || '_fb', ?2, 500), (?1 || '_fb', 'voter_x', 700), (?1 || '_fb_by', ?2, 500), (?1 || '_fb_by', 'voter_x', 700)",
+        "INSERT INTO fw_referrals (code, project_id, owner_contact_id) VALUES (?1 || '_ref', ?1, ?2)",
+        "INSERT INTO fw_contact_accounts (project_id, contact_id, account_id, role, is_primary, created_s) VALUES (?1, ?2, 'acc1', 'buyer', 1, 1)",
+        "INSERT INTO fw_record_owners (project_id, record_kind, record_id, owner_id, assigned_s) VALUES (?1, 'contact', ?2, 'rep.ana', 1)",
+        "INSERT INTO fw_deals (id, project_id, pipeline_id, stage_key, contact_id, title) VALUES (?1 || '_deal', ?1, 'pipe', 'new', ?2, 'Deal for person')",
+        "INSERT INTO fw_tickets (id, project_id, contact_id, subject) VALUES (?1 || '_tkt', ?1, ?2, 'Cannot log in')",
+        "INSERT INTO fw_custom_field_values (project_id, record_kind, record_id, key, value_text) VALUES (?1, 'contact', ?2, 'plan', 'gold'), (?1, 'deal', ?1 || '_deal', 'budget', 'big'), (?1, 'ticket', ?1 || '_tkt', 'device', 'laptop')",
+    ]
+    for s in stmts { hd_exec(mut crm, s, proj.clone(), cid.clone())? }
+}
+
+priv fn hd_val_text(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "N"
+        .Int(i) => "i${i}"
+        .Real(f) => "r${f}"
+        .Text(b) => "t${std.text.from_utf8_lossy(b.view_of())}"
+        .Blob(b) => "b${b.len()}"
+    }
+}
+
+// Every row of every table plus the schema, as sorted text: equal snapshots
+// mean the database content is unchanged.
+priv fn hd_snapshot(mut crm: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    let tabs = crm.query("SELECT name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")?
+    for t in tabs.rows {
+        let name = row_str(t, 0u64)
+        out.push("schema ${name} ${row_str(t, 1u64)}")
+        if !row_str(t, 1u64).starts_with("CREATE TABLE") { continue }
+        let lines: Vec<str> = []
+        for r in crm.query("SELECT * FROM ${name}")?.rows {
+            let cells: Vec<str> = []
+            for v in r.vals { cells.push(hd_val_text(v)) }
+            lines.push(std.text.join(cells, "|"))
+        }
+        lines.sort()
+        out.push("${name}: ${std.text.join(lines, " / ")}")
+    }
+    out
+}
+
+priv fn hd_tally(mut crm: bsqlite.Database, fb_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(fb_id)]
+    let rs = crm.query_params("SELECT vote_count, total_ltv_cents FROM fw_feedback_tally WHERE feedback_id = ?1", p.view_of())?
+    if rs.rows.is_empty() { return "gone" }
+    "${row_i64(rs.rows[0u64], 0u64)}/${row_i64(rs.rows[0u64], 1u64)}"
+}
+
+// BEFORE-trigger that aborts the statement, placed so forget fails after
+// some sections are already deleted inside its transaction.
+priv fn hd_inject(mut crm: bsqlite.Database, timing: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = crm.exec("CREATE TRIGGER trg_test_inject BEFORE ${timing} BEGIN SELECT RAISE(ABORT, 'injected failure'); END")?
+}
+
+// Forget must fail and leave every row, the schema and the tallies as they
+// were, with no receipt for the contact.
+priv fn hd_forget_fails_unchanged(mut crm: bsqlite.Database, cid: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let before = hd_snapshot(mut crm)?
+    let r: Option<CrmGdprReceipt> = try forget_contact(mut crm, "eddy", cid, 1_767_600_000i64)
+    let after = hd_snapshot(mut crm)?
+    let same = r is .None && after.len() == before.len()
+    for i in 0u64..before.len() { if same && after[i] != before[i] { same = false } }
+    let receipts = hd_count(mut crm, "SELECT COUNT(*) FROM fw_gdpr_receipts WHERE project_id = ?1 AND contact_id = ?2", "eddy", cid)?
+    same && receipts == 0i64 && hd_tally(mut crm, "eddy_fb")? == "2/1200" && hd_tally(mut crm, "eddy_fb_by")? == "2/1200"
+}
+
+test "crm gdpr forget rolls back every table and writes no receipt when a step fails mid-transaction" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cid = "ctc_rollback"
+        hd_seed_contact(mut crm, "eddy", cid)?
+        // Another project reuses the contact id and votes on its own item
+        hd_exec(mut crm, "INSERT INTO fw_feedback (id, project_id, contact_id, title) VALUES ('stucky_fb', ?1, 'owner2' || substr(?2, 1, 0), 'Foreign idea')", "stucky", cid)?
+        hd_exec(mut crm, "INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES ('stucky_fb' || substr(?1, 1, 0), ?2, 900)", "stucky", cid)?
+        hd_exec(mut crm, "INSERT INTO fw_timeline (id, project_id, contact_id, kind, summary) VALUES ('stucky_t1', ?1, ?2, 'note', 'Foreign event')", "stucky", cid)?
+        assert hd_tally(mut crm, "eddy_fb")? == "2/1200" && hd_tally(mut crm, "eddy_fb_by")? == "2/1200"
+        // An LTV change not yet copied into the votes queues the contact id
+        hd_exec(mut crm, "UPDATE fw_contacts SET ltv_cents = 900 WHERE project_id = ?1 AND id = ?2", "eddy", cid)?
+        let pending = "SELECT COUNT(*) FROM fw_feedback_ltv_pending WHERE contact_id = ?2 AND ?1 = ?1"
+        assert hd_count(mut crm, pending, "eddy", cid)? == 1i64
+
+        // Each point fails later in the erase order: after the votes (whose
+        // deletes already moved the tallies), after the pillar deletes, at the
+        // contact row, and at the receipt insert itself.
+        let points: Vec<str> = ["DELETE ON fw_feedback", "UPDATE ON fw_deals", "DELETE ON fw_contacts", "INSERT ON fw_gdpr_receipts"]
+        for at in points {
+            hd_inject(mut crm, at)?
+            assert hd_forget_fails_unchanged(mut crm, cid)?
+            let _ = crm.exec("DROP TRIGGER trg_test_inject")?
+        }
+        // COMMIT itself failing (a deferred foreign key here) also rolls back:
+        // the half-done erase is not left open on the connection
+        let _ = crm.exec("PRAGMA foreign_keys = ON")?
+        let _ = crm.exec("CREATE TABLE zz_test_fk (cid TEXT REFERENCES fw_contacts(id) DEFERRABLE INITIALLY DEFERRED)")?
+        hd_exec(mut crm, "INSERT INTO zz_test_fk (cid) SELECT ?2 WHERE ?1 = ?1", "eddy", cid)?
+        assert hd_forget_fails_unchanged(mut crm, cid)?
+        let _ = crm.exec("DROP TABLE zz_test_fk")?
+        let _ = crm.exec("PRAGMA foreign_keys = OFF")?
+
+        // No transaction was left open: the same forget now succeeds once
+        let rec = forget_contact(mut crm, "eddy", cid, 1_767_600_001i64)?
+        assert rec.action == "forget"
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_gdpr_receipts WHERE project_id = ?1 AND contact_id = ?2", "eddy", cid)? == 1i64
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_contacts WHERE project_id = ?1 AND id = ?2", "eddy", cid)? == 0i64
+        // Tallies: the forgotten item is gone, the bystander item lost one vote
+        assert hd_tally(mut crm, "eddy_fb")? == "gone" && hd_tally(mut crm, "eddy_fb_by")? == "1/700"
+        assert hd_count(mut crm, pending, "eddy", cid)? == 0i64
+        // The other project's rows under the same contact id are untouched
+        assert hd_tally(mut crm, "stucky_fb")? == "1/900"
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_feedback_votes WHERE feedback_id = 'stucky_fb' AND contact_id = ?2 AND ?1 = ?1", "stucky", cid)? == 1i64
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2", "stucky", cid)? == 1i64
+    }
+}
+
+priv fn hd_section(rec: CrmGdprReceipt, name: str) -> u64 {
+    for s in rec.sections { if s.section == name { return s.count } }
+    9_999u64
+}
+
+test "crm gdpr forget receipt hashes per-section erase counts, project and contact" {
+    provide { std.sys.Host } {
+        let now: i64 = 1_767_700_000i64
+        // Same rows in two separate databases, forgotten in the same second
+        let a = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move a)
+        let b = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move b)
+        hd_seed_contact(mut a, "eddy", "ctc_same")?
+        hd_seed_contact(mut b, "eddy", "ctc_same")?
+        let ra = forget_contact(mut a, "eddy", "ctc_same", now)?
+        let rb = forget_contact(mut b, "eddy", "ctc_same", now)?
+        assert ra.sha256_proof == rb.sha256_proof && ra.sections == rb.sections && ra.id != rb.id
+
+        let names: Vec<str> = [
+            "identities", "consents", "messages", "threads", "timeline", "attributions", "feedback_votes_cast",
+            "feedback_votes_received", "feedback", "deliveries", "referrals", "suppressions", "deal_ticket_custom_fields",
+            "account_links", "record_owners", "custom_fields", "tickets", "deals", "contact",
+        ]
+        assert ra.sections.len() == names.len()
+        for i in 0u64..names.len() { assert ra.sections[i].section == names[i] }
+        let want: Vec<u64> = [2u64, 1u64, 2u64, 1u64, 3u64, 1u64, 2u64, 1u64, 1u64, 1u64, 1u64, 1u64, 2u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64]
+        for i in 0u64..want.len() { assert ra.sections[i].count == want[i] }
+        // Anyone holding the receipt can recompute the proof; no PII in it
+        let input = gdpr_counts_proof_input(ra.sections.clone())
+        assert input.starts_with("v2|identities=2|") && !input.contains("example.com") && !input.contains("Rollback")
+        assert gdpr_receipt_proof("eddy", "ctc_same", "forget", input.clone(), now) == ra.sha256_proof
+        assert gdpr_receipt_proof("eddy", "ctc_same", "forget", input.clone(), now) == ra.sha256_proof
+        assert hd_count(mut a, "SELECT COUNT(*) FROM fw_gdpr_receipts WHERE id = ?1 AND sha256_proof = ?2", ra.id.clone(), ra.sha256_proof.clone())? == 1i64
+
+        // A different erasure gives a different hash: one less timeline row
+        hd_seed_contact(mut b, "zeta", "ctc_other")?
+        hd_exec(mut b, "DELETE FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2 AND summary = 'Met'", "zeta", "ctc_other")?
+        let rc = forget_contact(mut b, "zeta", "ctc_other", now)?
+        assert hd_section(rc, "timeline") == 2u64 && rc.sha256_proof != ra.sha256_proof
+        // Same counts but another project or contact: the hash differs too
+        let same_counts = gdpr_counts_proof_input(ra.sections.clone())
+        assert gdpr_receipt_proof("zeta", "ctc_same", "forget", same_counts.clone(), now) != ra.sha256_proof
+        assert gdpr_receipt_proof("eddy", "ctc_other", "forget", same_counts.clone(), now) != ra.sha256_proof
+        assert gdpr_receipt_proof("eddy", "ctc_same", "export", same_counts, now) != ra.sha256_proof
+        // Every single-section bump yields a distinct hash
+        let seen: Vec<str> = [ra.sha256_proof.clone()]
+        for i in 0u64..ra.sections.len() {
+            let bumped: Vec<CrmGdprSectionCount> = []
+            for j in 0u64..ra.sections.len() {
+                bumped.push(CrmGdprSectionCount { section: ra.sections[j].section.clone(), count: ra.sections[j].count + (if i == j { 1u64 } else { 0u64 }) })
+            }
+            let pr = gdpr_receipt_proof("eddy", "ctc_same", "forget", gdpr_counts_proof_input(bumped), now)
+            for s in seen.clone() { assert pr != s }
+            seen.push(pr)
+        }
+        // A bare contact erases only its own row
+        hd_exec(mut a, "INSERT INTO fw_contacts (id, project_id, full_name) VALUES (?2, ?1, 'Bare')", "eddy", "ctc_bare")?
+        let bare = forget_contact(mut a, "eddy", "ctc_bare", now)?
+        for s in bare.sections { assert s.count == (if s.section == "contact" { 1u64 } else { 0u64 }) }
+        assert bare.sha256_proof != ra.sha256_proof
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GDPR Hardening: Oversize HTTP Export Is a 413 With Totals, Then Paged
+// ---------------------------------------------------------------------------
+
+priv fn hd_num(body: str, key: str) -> i64 {
+    d_i64(.Some(std.json.Cursor.new(body)), key, -99i64)
+}
+
+// Ids of a page's items, in order; empty when the page has no items array.
+priv fn hd_page_ids(body: str, n: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let items = std.json.Cursor.new(body).field("items")?
+        for i in 0i64..n { out.push(items.index(i.to_u64())?.str_or("id", "")?) }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+priv fn hd_get(mut ops: bsqlite.Database, mut crm: bsqlite.Database, query: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let cache = ServerCache {}
+    route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/gdpr/export", query: query.clone(), body: "" }, now_ms())
+}
+
+// Walks one section page by page; returns (rows seen, pages, every page fit).
+priv fn hd_walk(mut ops: bsqlite.Database, mut crm: bsqlite.Database, base: str, section: str, extra: str, cap: u64, mut ids: Vec<str>) -> (i64, i64, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let off: i64 = 0i64
+    let seen: i64 = 0i64
+    let pages: i64 = 0i64
+    let fit = true
+    loop {
+        let res = hd_get(mut ops, mut crm, "${base}&section=${section}&offset=${off}${extra}")
+        if res.status != 200u16 || pages > 500i64 { return (-1i64, pages, false) }
+        let n = hd_num(res.body, "count")
+        if res.body.len() > cap || hd_num(res.body, "offset") != off || n < 1i64 && hd_num(res.body, "total") > 0i64 { fit = false }
+        for id in hd_page_ids(res.body, n) { ids.push(id.clone()) }
+        seen += n
+        pages += 1i64
+        let next = hd_num(res.body, "next_offset")
+        if next < 0i64 {
+            if !res.body.contains("\"complete\":true") || seen != hd_num(res.body, "total") { fit = false }
+            return (seen, pages, fit)
+        }
+        if res.body.contains("\"complete\":true") || next != off + n { return (-1i64, pages, false) }
+        off = next
+    }
+}
+
+test "crm gdpr export over the byte cap is a 413 with section totals, no receipt, and pages that add up" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cid = "ctc_big"
+        hd_seed_contact(mut crm, "eddy", cid)?
+        // 1200 synthetic 4 KB messages: about 5 MB of JSON, over the 4 MiB cap
+        let body = "x"
+        while body.len() < 4000u64 { body = "${body}${body}" }
+        let _ = crm.exec("BEGIN")?
+        for i in 0i64..1200i64 {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text("eddy_big_${1000i64 + i}"), sql_text(cid), sql_text(body), sql_int(10i64 + i)]
+            let _ = crm.exec_params("INSERT INTO fw_messages (id, project_id, thread_id, contact_id, channel, direction, body_text, created_s) VALUES (?1, 'eddy', 'eddy_thr', ?2, 'email', 'in', ?3, ?4)", p.view_of())?
+        }
+        let _ = crm.exec("COMMIT")?
+        // Another project's rows under the same contact id never show up
+        hd_exec(mut crm, "INSERT INTO fw_messages (id, project_id, thread_id, contact_id, channel, direction, body_text) VALUES ('stucky_m', ?1, 'stucky_thr', ?2, 'email', 'in', 'leak')", "stucky", cid)?
+        let base = "project_id=eddy&contact_id=${cid}"
+        let receipts = "SELECT COUNT(*) FROM fw_gdpr_receipts WHERE project_id = ?1 AND contact_id = ?2"
+
+        let big = hd_get(mut ops, mut crm, base)
+        assert big.status == 413u16
+        assert big.body.contains("\"error\":\"gdpr_export_too_large\"") && big.body.contains("\"max_bytes\":4194304")
+        assert hd_num(big.body, "bytes") > 4_194_304i64 && big.body.len() < 4096u64
+        assert big.body.contains("{\"section\":\"messages\",\"count\":1202}") && big.body.contains("{\"section\":\"timeline\",\"count\":3}")
+        assert big.body.contains("\"page_sections\":[\"contact\",") && !big.body.contains("xxxx") && !big.body.contains("leak")
+        assert hd_count(mut crm, receipts, "eddy", cid)? == 0i64
+
+        // Every section pages to its 413 total, each page within the cap
+        let all_ids: Vec<str> = []
+        for s in gdpr_page_sections() {
+            let (seen, _, fit) = hd_walk(mut ops, mut crm, base, s, "&limit=5000", GDPR_EXPORT_MAX_BYTES, mut all_ids)
+            assert fit && big.body.contains("{\"section\":\"${s}\",\"count\":${seen}}")
+        }
+        // Byte-bounded message pages: complete, unique, and exactly the SQL rows
+        let ids: Vec<str> = []
+        let (seen, pages, fit) = hd_walk(mut ops, mut crm, base, "messages", "&limit=5000", GDPR_EXPORT_MAX_BYTES, mut ids)
+        assert fit && seen == 1202i64 && pages == 2i64 && ids.len() == 1202u64
+        ids.sort()
+        for i in 1u64..ids.len() { assert ids[i] != ids[i - 1u64] && ids[i].starts_with("eddy_") }
+        assert hd_count(mut crm, "SELECT COUNT(*) FROM fw_messages WHERE project_id = ?1 AND contact_id = ?2", "eddy", cid)? == 1202i64
+        // A lower cap and the row limit both shorten pages, never drop rows
+        let small: Vec<str> = []
+        let (s2, p2, f2) = hd_walk(mut ops, mut crm, base, "messages", "&max_bytes=262144", 262144u64, mut small)
+        assert f2 && s2 == 1202i64 && p2 > 15i64 && small.len() == 1202u64
+        let lim: Vec<str> = []
+        let (s3, p3, f3) = hd_walk(mut ops, mut crm, base, "messages", "&limit=500", GDPR_EXPORT_MAX_BYTES, mut lim)
+        assert f3 && s3 == 1202i64 && p3 == 3i64
+        // Paging past the end is an empty, complete page
+        let past = hd_get(mut ops, mut crm, "${base}&section=messages&offset=99999")
+        assert past.status == 200u16 && hd_num(past.body, "count") == 0i64 && hd_num(past.body, "total") == 1202i64 && past.body.contains("\"complete\":true")
+        assert hd_count(mut crm, receipts, "eddy", cid)? == 0i64
+
+        // Errors: unknown section, other project's contact id
+        assert hd_get(mut ops, mut crm, "${base}&section=secrets").status == 400u16
+        assert hd_get(mut ops, mut crm, "project_id=stucky&contact_id=${cid}").status == 404u16
+        assert hd_get(mut ops, mut crm, "project_id=stucky&contact_id=${cid}&section=messages").status == 404u16
+
+        // MCP: oversize is a tool error with totals, paging works there too
+        let server = build_freewill_mcp_server()
+        let .Some(raw) = handle_mcp_line_with_crm(mut ops, mut crm, server, mcp_call_req(3i64, "freewill.crm_gdpr_export", "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\"}")) else { assert false; return }
+        let (ok, txt) = mcp_extract_result(raw)
+        assert !ok && txt.contains("gdpr_export_too_large") && txt.contains("{\"section\":\"messages\",\"count\":1202}")
+        let .Some(raw2) = handle_mcp_line_with_crm(mut ops, mut crm, server, mcp_call_req(4i64, "freewill.crm_gdpr_export", "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\",\"section\":\"messages\",\"offset\":1200,\"limit\":10}")) else { assert false; return }
+        let (ok2, page) = mcp_extract_result(raw2)
+        assert ok2 && hd_num(page, "count") == 2i64 && hd_num(page, "next_offset") == -1i64
+        assert hd_count(mut crm, receipts, "eddy", cid)? == 0i64
+
+        // A normal contact still gets the whole bundle and one receipt, unless
+        // the caller lowers the cap below its size
+        hd_seed_contact(mut crm, "small", "ctc_small")?
+        assert hd_get(mut ops, mut crm, "project_id=small&contact_id=ctc_small&max_bytes=2000").status == 413u16
+        assert hd_count(mut crm, receipts, "small", "ctc_small")? == 0i64
+        let ok_res = hd_get(mut ops, mut crm, "project_id=small&contact_id=ctc_small")
+        assert ok_res.status == 200u16 && ok_res.body.contains("\"receipt\":{") && ok_res.body.contains("\"messages\":[")
+        assert hd_count(mut crm, receipts, "small", "ctc_small")? == 1i64
+    }
+}

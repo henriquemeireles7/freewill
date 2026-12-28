@@ -54,6 +54,8 @@ pub struct CrmGdprReceipt {
     pub action: str
     pub sha256_proof: str
     pub created_s: i64 = 0i64
+    // The section counts sha256_proof covers, so a caller can recompute it.
+    pub sections: Vec<CrmGdprSectionCount> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -75,8 +77,9 @@ pub struct CrmGdprExport {
     pub deal_ticket_custom_fields: Vec<CrmRecordFieldValue> = []
 }
 
-// One row count per export section; the export receipt hashes these, never
-// a raw value, so the proof stays PII-free.
+// One row count per export section (rows read) or forget section (rows
+// erased or scrubbed); receipts hash these, never a raw value, so the proof
+// stays PII-free.
 @derive(std.Json, Eq, Show)
 pub struct CrmGdprSectionCount {
     pub section: str
@@ -342,28 +345,38 @@ pub fn gdpr_counts_proof_input(counts: Vec<CrmGdprSectionCount>) -> str {
     out
 }
 
-priv fn write_gdpr_receipt(
-    mut db: bsqlite.Database,
-    project_id: str,
-    contact_id: str,
-    action: str,
-    proof_input: str,
-    now_s: i64,
-) -> CrmGdprReceipt needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
-    let id = make_id("gdp")
-    let proof = gdpr_receipt_proof(project_id.clone(), contact_id.clone(), action.clone(), proof_input, now_s)
+// Built but not stored: the HTTP export stores it only once the bundle is
+// known to fit the response cap (crm_gdpr_export.blood).
+pub fn gdpr_new_receipt(
+    project_id: str, contact_id: str, action: str, sections: Vec<CrmGdprSectionCount>, now_s: i64,
+) -> CrmGdprReceipt needs { std.sys.Clock, std.sys.Random } {
+    let proof = gdpr_receipt_proof(project_id.clone(), contact_id.clone(), action.clone(), gdpr_counts_proof_input(sections.clone()), now_s)
+    CrmGdprReceipt {
+        id: make_id("gdp"), project_id: project_id.clone(), contact_id: contact_id.clone(), action: action.clone(),
+        sha256_proof: proof, created_s: now_s, sections: sections.clone(),
+    }
+}
+
+pub fn gdpr_insert_receipt(mut db: bsqlite.Database, r: CrmGdprReceipt) needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [
-        sql_text(id.clone()), sql_text(project_id.clone()), sql_text(contact_id.clone()),
-        sql_text(action.clone()), sql_text(proof.clone()), sql_int(now_s),
+        sql_text(r.id.clone()), sql_text(r.project_id.clone()), sql_text(r.contact_id.clone()),
+        sql_text(r.action.clone()), sql_text(r.sha256_proof.clone()), sql_int(r.created_s),
     ]
     let _ = db.exec_params(
         "INSERT INTO fw_gdpr_receipts (id, project_id, contact_id, action, sha256_proof, created_s) VALUES (?1,?2,?3,?4,?5,?6)",
         p.view_of(),
     )?
-    CrmGdprReceipt { id: id, project_id: project_id.clone(), contact_id: contact_id.clone(), action: action.clone(), sha256_proof: proof, created_s: now_s }
 }
 
-priv fn load_contact_consents(mut db: bsqlite.Database, proj: str, cid: str) -> Vec<CrmConsent> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn write_gdpr_receipt(
+    mut db: bsqlite.Database, project_id: str, contact_id: str, action: str, sections: Vec<CrmGdprSectionCount>, now_s: i64,
+) -> CrmGdprReceipt needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let r = gdpr_new_receipt(project_id, contact_id, action, sections, now_s)
+    gdpr_insert_receipt(mut db, r)?
+    r
+}
+
+pub fn load_contact_consents(mut db: bsqlite.Database, proj: str, cid: str) -> Vec<CrmConsent> needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
     let rs = db.query_params("SELECT id, project_id, contact_id, channel, status, source, proof_hash, updated_s FROM fw_consents WHERE project_id=?1 AND contact_id=?2", p.view_of())?
     let out: Vec<CrmConsent> = []
@@ -377,7 +390,7 @@ priv fn load_contact_consents(mut db: bsqlite.Database, proj: str, cid: str) -> 
     out
 }
 
-priv fn load_contact_messages(mut db: bsqlite.Database, proj: str, cid: str) -> Vec<CrmMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn load_contact_messages(mut db: bsqlite.Database, proj: str, cid: str) -> Vec<CrmMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
     let rs = db.query_params("SELECT id, project_id, thread_id, contact_id, channel, direction, body_text, external_id, status, created_s FROM fw_messages WHERE project_id=?1 AND contact_id=?2 ORDER BY created_s ASC", p.view_of())?
     let out: Vec<CrmMessage> = []
@@ -391,7 +404,7 @@ priv fn load_contact_messages(mut db: bsqlite.Database, proj: str, cid: str) -> 
     out
 }
 
-priv fn load_contact_attrs_rev_fb(
+pub fn load_contact_attrs_rev_fb(
     mut db: bsqlite.Database,
     proj: str,
     cid: str,
@@ -420,53 +433,90 @@ priv fn load_contact_attrs_rev_fb(
     (attrs, revs, fbs)
 }
 
-pub fn export_contact(
-    mut db: bsqlite.Database,
-    project_id: str,
-    contact_id: str,
-    now_s: i64,
-) -> CrmGdprExport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
-    let c = get_contact(mut db, project_id, contact_id)?
-    // One transaction: every section reads the same snapshot, and the receipt
-    // is written only if the whole export was read.
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<CrmGdprExport, bsqlite.Error> = try {
-        let consents = load_contact_consents(mut db, c.project_id.clone(), c.id.clone())?
-        let messages = load_contact_messages(mut db, c.project_id.clone(), c.id.clone())?
-        // Every event, not the UI's 200 cap: forget erases them all.
-        let timeline = load_contact_timeline_all(mut db, c.project_id.clone(), c.id.clone())?
-        let (attrs, revs, fbs) = load_contact_attrs_rev_fb(mut db, c.project_id.clone(), c.id.clone())?
-        // Pillar hooks mirror forget_contact: every row forget erases is listed here.
-        let recs = export_contact_accounts(mut db, c.project_id.clone(), c.id.clone())?
-        let deals = export_contact_deals(mut db, c.project_id.clone(), c.id.clone())?
-        let tickets = export_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?
-        let exp = CrmGdprExport {
-            ok: true, contact: c.clone(), consents: consents, messages: messages, timeline: timeline,
-            attributions: attrs, revenue_events: revs, feedback: fbs,
-            receipt: CrmGdprReceipt { id: "", project_id: "", contact_id: "", action: "", sha256_proof: "" },
-            account_links: recs.account_links, record_owners: recs.record_owners, custom_fields: recs.custom_fields,
-            deals: deals, tickets: tickets, deal_ticket_custom_fields: recs.deal_ticket_custom_fields,
-        }
-        let proof_input = gdpr_counts_proof_input(gdpr_export_section_counts(exp))
-        exp.receipt = write_gdpr_receipt(mut db, c.project_id.clone(), c.id.clone(), "export", proof_input, now_s)?
-        .Ok(exp)
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(exp) => { let _ = db.exec("COMMIT")?; exp }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+// Every section of the bundle, receipt left empty. Callers run it inside one
+// transaction so every section reads the same snapshot.
+pub fn gdpr_read_export_bundle(mut db: bsqlite.Database, c: CrmContact) -> CrmGdprExport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let consents = load_contact_consents(mut db, c.project_id.clone(), c.id.clone())?
+    let messages = load_contact_messages(mut db, c.project_id.clone(), c.id.clone())?
+    // Every event, not the UI's 200 cap: forget erases them all.
+    let timeline = load_contact_timeline_all(mut db, c.project_id.clone(), c.id.clone())?
+    let (attrs, revs, fbs) = load_contact_attrs_rev_fb(mut db, c.project_id.clone(), c.id.clone())?
+    // Pillar hooks mirror forget_contact: every row forget erases is listed here.
+    let recs = export_contact_accounts(mut db, c.project_id.clone(), c.id.clone())?
+    let deals = export_contact_deals(mut db, c.project_id.clone(), c.id.clone())?
+    let tickets = export_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?
+    CrmGdprExport {
+        ok: true, contact: c.clone(), consents: consents, messages: messages, timeline: timeline,
+        attributions: attrs, revenue_events: revs, feedback: fbs,
+        receipt: CrmGdprReceipt { id: "", project_id: "", contact_id: "", action: "", sha256_proof: "" },
+        account_links: recs.account_links, record_owners: recs.record_owners, custom_fields: recs.custom_fields,
+        deals: deals, tickets: tickets, deal_ticket_custom_fields: recs.deal_ticket_custom_fields,
     }
 }
 
-priv fn scrub_contact_suppressions(mut db: bsqlite.Database, c: CrmContact) needs { std.sys.Fs } fails { bsqlite.Error } {
+// Returns the raw-address rows touched: hashed in place, or deleted when the
+// hashed row already exists.
+priv fn scrub_contact_suppressions(mut db: bsqlite.Database, c: CrmContact) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let addrs: Vec<str> = [c.email_norm.clone(), c.phone_e164.clone(), c.whatsapp_id.clone(), c.ig_handle.clone()]
+    let n = 0i64
     for addr in addrs {
         if addr.is_empty() { continue }
         let hashed = "sha256:${sha256_hex(addr)}"
         let up: Vec<bsqlite.OwnedVal> = [sql_text(hashed), sql_text(c.project_id.clone()), sql_text(addr)]
-        let _ = db.exec_params("UPDATE OR IGNORE fw_suppressions SET address_norm = ?1 WHERE project_id = ?2 AND address_norm = ?3", up.view_of())?
+        n += db.exec_params("UPDATE OR IGNORE fw_suppressions SET address_norm = ?1 WHERE project_id = ?2 AND address_norm = ?3", up.view_of())?
         let dp: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(addr)]
-        let _ = db.exec_params("DELETE FROM fw_suppressions WHERE project_id = ?1 AND address_norm = ?2", dp.view_of())?
+        n += db.exec_params("DELETE FROM fw_suppressions WHERE project_id = ?1 AND address_norm = ?2", dp.view_of())?
     }
+    n
+}
+
+pub fn gdpr_section_count(section: str, n: i64) -> CrmGdprSectionCount {
+    CrmGdprSectionCount { section: section.clone(), count: if n > 0i64 { n.to_u64() } else { 0u64 } }
+}
+
+// Erase order; ?1 = project_id, ?2 = contact_id. fw_feedback_votes has no
+// project_id, so votes are scoped through this project's feedback: first the
+// contact's own votes, then every vote on its items. Each delete fires the
+// tally triggers, so the items that remain keep exact counts.
+priv fn gdpr_forget_steps() -> Vec<(str, str)> {
+    [
+        ("identities", "DELETE FROM fw_identities WHERE project_id = ?1 AND contact_id = ?2"),
+        ("consents", "DELETE FROM fw_consents WHERE project_id = ?1 AND contact_id = ?2"),
+        ("messages", "DELETE FROM fw_messages WHERE project_id = ?1 AND contact_id = ?2"),
+        ("threads", "DELETE FROM fw_threads WHERE project_id = ?1 AND contact_id = ?2"),
+        ("timeline", "DELETE FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2"),
+        ("attributions", "DELETE FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2"),
+        ("feedback_votes_cast", "DELETE FROM fw_feedback_votes WHERE contact_id = ?2 AND feedback_id IN (SELECT id FROM fw_feedback WHERE project_id = ?1)"),
+        ("feedback_votes_received", "DELETE FROM fw_feedback_votes WHERE feedback_id IN (SELECT id FROM fw_feedback WHERE project_id = ?1 AND contact_id = ?2)"),
+        ("feedback", "DELETE FROM fw_feedback WHERE project_id = ?1 AND contact_id = ?2"),
+        ("deliveries", "DELETE FROM fw_deliveries WHERE project_id = ?1 AND contact_id = ?2"),
+        ("referrals", "DELETE FROM fw_referrals WHERE project_id = ?1 AND owner_contact_id = ?2"),
+    ]
+}
+
+// One count per section in a fixed order; the forget receipt hashes them
+// with the project, contact and second.
+priv fn forget_contact_rows(mut db: bsqlite.Database, c: CrmContact) -> Vec<CrmGdprSectionCount> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(c.id.clone())]
+    let out: Vec<CrmGdprSectionCount> = []
+    for st in gdpr_forget_steps() { out.push(gdpr_section_count(st.0, db.exec_params(st.1, p.view_of())?)) }
+    out.push(gdpr_section_count("suppressions", scrub_contact_suppressions(mut db, c.clone())?))
+    // Must run before forget_contact_deals: it finds the deal/ticket custom
+    // field values through the contact_id that call clears on deals.
+    for sc in forget_contact_accounts(mut db, c.project_id.clone(), c.id.clone())? { out.push(sc.clone()) }
+    out.push(gdpr_section_count("tickets", scrub_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?))
+    out.push(gdpr_section_count("deals", forget_contact_deals(mut db, c.project_id.clone(), c.id.clone())?))
+    out.push(gdpr_section_count("contact", db.exec_params("DELETE FROM fw_contacts WHERE project_id = ?1 AND id = ?2", p.view_of())?))
+    out
+}
+
+// A COMMIT that fails (a deferred constraint, a busy or full disk) leaves the
+// transaction open on the shared connection; roll it back so the half-done
+// erase is neither kept open nor committed later by an unrelated write.
+pub fn gdpr_commit_or_rollback(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let res: Result<bool, bsqlite.Error> = try { let _ = db.exec("COMMIT")?; .Ok(true) } catch { e => .Err(e) }
+    if res is .Err(_) { let _ = try db.exec("ROLLBACK") }
+    let _ = res?
 }
 
 pub fn forget_contact(
@@ -478,34 +528,11 @@ pub fn forget_contact(
     let c = get_contact(mut db, project_id, contact_id)?
     let _ = db.exec("BEGIN IMMEDIATE")?
     let res: Result<CrmGdprReceipt, bsqlite.Error> = try {
-        let p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(c.id.clone())]
-        let _ = db.exec_params("DELETE FROM fw_identities WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-        let _ = db.exec_params("DELETE FROM fw_consents WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-        let _ = db.exec_params("DELETE FROM fw_messages WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-        let _ = db.exec_params("DELETE FROM fw_threads WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-        let _ = db.exec_params("DELETE FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-        let _ = db.exec_params("DELETE FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-        let vp: Vec<bsqlite.OwnedVal> = [sql_text(c.id.clone())]
-        let _ = db.exec_params("DELETE FROM fw_feedback_votes WHERE contact_id = ?1", vp.view_of())?
-        let fb_ids = db.query_params("SELECT id FROM fw_feedback WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-        for r in fb_ids.rows {
-            let fbp: Vec<bsqlite.OwnedVal> = [sql_text(row_str(r, 0u64))]
-            let _ = db.exec_params("DELETE FROM fw_feedback_votes WHERE feedback_id = ?1", fbp.view_of())?
-        }
-        let _ = db.exec_params("DELETE FROM fw_feedback WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-        let _ = db.exec_params("DELETE FROM fw_deliveries WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-        let _ = db.exec_params("DELETE FROM fw_referrals WHERE project_id = ?1 AND owner_contact_id = ?2", p.view_of())?
-        scrub_contact_suppressions(mut db, c.clone())?
-        // Must run before forget_contact_deals: it finds the deal/ticket custom
-        // field values through the contact_id that call clears on deals.
-        forget_contact_accounts(mut db, c.project_id.clone(), c.id.clone())?
-        scrub_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?
-        let _ = forget_contact_deals(mut db, c.project_id.clone(), c.id.clone())?
-        let _ = db.exec_params("DELETE FROM fw_contacts WHERE project_id = ?1 AND id = ?2", p.view_of())?
-        .Ok(write_gdpr_receipt(mut db, c.project_id.clone(), c.id.clone(), "forget", "erased_all_pii", now_s)?)
+        let counts = forget_contact_rows(mut db, c.clone())?
+        .Ok(write_gdpr_receipt(mut db, c.project_id.clone(), c.id.clone(), "forget", counts, now_s)?)
     } catch { e => .Err(e) }
     match res {
-        .Ok(rec) => { let _ = db.exec("COMMIT")?; rec }
+        .Ok(rec) => { gdpr_commit_or_rollback(mut db)?; rec }
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
 }
