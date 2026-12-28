@@ -149,6 +149,7 @@ priv fn crm_vec_has(items: [str], needle: str) -> bool {
 
 pub fn init_crm_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     init_crm_core_schema(mut db)?
+    upgrade_crm_feedback_tally(mut db)?
     init_crm_accounts_schema(mut db)?
     init_crm_sales_schema(mut db)?
     init_crm_support_schema(mut db)?
@@ -409,6 +410,95 @@ priv fn upgrade_crm_core_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } 
         CREATE INDEX IF NOT EXISTS idx_crm_feedback_contact ON fw_feedback(project_id, contact_id, created_s ASC);
         COMMIT;
     """)?
+}
+
+// ---------------------------------------------------------------------------
+// Trigger-Maintained Feedback Tally (vote_count, total_ltv_cents)
+// ---------------------------------------------------------------------------
+//
+// fw_feedback carries COUNT(votes) and SUM(weight_cents) so the ranking reads
+// one index range instead of aggregating every vote. Vote insert, delete and
+// update (LTV changes rewrite weight_cents), including a vote moved to another
+// item, adjust the owning row. Writers must upsert votes: INSERT OR REPLACE
+// deletes without firing delete triggers (recursive_triggers is off). Votes
+// are written only after their item exists and removed before it is, so a new
+// item never adopts orphan votes; bsqlite rejects the subquery a recount
+// trigger on fw_feedback would need.
+
+pub const CRM_FEEDBACK_TALLY_PROBE_SQL: str = "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('trg_crm_fbv_ins','trg_crm_fbv_del','trg_crm_fbv_upd','trg_crm_fbv_move','idx_crm_feedback_rank')"
+
+const CRM_FEEDBACK_TALLY_DDL: str = """
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fbv_ins AFTER INSERT ON fw_feedback_votes BEGIN
+        UPDATE fw_feedback SET vote_count = vote_count + 1, total_ltv_cents = total_ltv_cents + NEW.weight_cents WHERE id = NEW.feedback_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fbv_del AFTER DELETE ON fw_feedback_votes BEGIN
+        UPDATE fw_feedback SET vote_count = vote_count - 1, total_ltv_cents = total_ltv_cents - OLD.weight_cents WHERE id = OLD.feedback_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fbv_upd AFTER UPDATE ON fw_feedback_votes
+    WHEN OLD.feedback_id = NEW.feedback_id AND OLD.weight_cents IS NOT NEW.weight_cents BEGIN
+        UPDATE fw_feedback SET total_ltv_cents = total_ltv_cents - OLD.weight_cents + NEW.weight_cents WHERE id = NEW.feedback_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fbv_move AFTER UPDATE ON fw_feedback_votes
+    WHEN OLD.feedback_id <> NEW.feedback_id BEGIN
+        UPDATE fw_feedback SET vote_count = vote_count - 1, total_ltv_cents = total_ltv_cents - OLD.weight_cents WHERE id = OLD.feedback_id;
+        UPDATE fw_feedback SET vote_count = vote_count + 1, total_ltv_cents = total_ltv_cents + NEW.weight_cents WHERE id = NEW.feedback_id;
+    END;
+    CREATE INDEX IF NOT EXISTS idx_crm_feedback_rank ON fw_feedback(project_id, total_ltv_cents DESC, created_s DESC, status);
+"""
+
+priv fn crm_feedback_add_tally_columns(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let info = db.query("PRAGMA table_info(fw_feedback)")?
+    let has_votes = false
+    let has_ltv = false
+    for row in info.rows {
+        let name = row_str(row, 1u64)
+        if name == "vote_count" { has_votes = true }
+        if name == "total_ltv_cents" { has_ltv = true }
+    }
+    if !has_votes { let _ = db.exec("ALTER TABLE fw_feedback ADD COLUMN vote_count INTEGER NOT NULL DEFAULT 0")? }
+    if !has_ltv { let _ = db.exec("ALTER TABLE fw_feedback ADD COLUMN total_ltv_cents INTEGER NOT NULL DEFAULT 0")? }
+}
+
+// O(F + V): zero every tally, then one GROUP BY pass over the
+// (feedback_id, weight_cents) index and one PK update per voted item.
+priv fn crm_feedback_backfill_tally(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("UPDATE fw_feedback SET vote_count = 0, total_ltv_cents = 0 WHERE vote_count <> 0 OR total_ltv_cents <> 0")?
+    let groups = db.query("SELECT feedback_id, COUNT(*), COALESCE(SUM(weight_cents), 0) FROM fw_feedback_votes GROUP BY feedback_id")?
+    if groups.rows.is_empty() { return }
+    let st = db.prepare("UPDATE fw_feedback SET vote_count = ?1, total_ltv_cents = ?2 WHERE id = ?3")?
+    let res: Result<(), bsqlite.Error> = try {
+        for r in groups.rows {
+            st.bind(1u32, sql_int(row_i64(r, 1u64)))?
+            st.bind(2u32, sql_int(row_i64(r, 2u64)))?
+            st.bind(3u32, sql_text(row_str(r, 0u64)))?
+            let _ = st.step(mut db)?
+            st.reset(mut db)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
+}
+
+// Idempotent: a read-only probe skips the write lock once every object exists.
+// Columns, backfill, triggers and index land in one IMMEDIATE transaction, so
+// no vote can be written between the backfill and the first trigger.
+priv fn upgrade_crm_feedback_tally(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let probe = db.query(CRM_FEEDBACK_TALLY_PROBE_SQL)?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 5i64 {
+        return
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        crm_feedback_add_tally_columns(mut db)?
+        crm_feedback_backfill_tally(mut db)?
+        let _ = db.exec(CRM_FEEDBACK_TALLY_DDL)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
 }
 
 pub fn open_crm_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {

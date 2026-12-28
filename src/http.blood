@@ -52,6 +52,7 @@ pub struct ServerCache {
     pub pulse_at_ms: i64 = 0i64
     pub last_tick_ms: i64 = 0i64
     pub mcp: McpRemoteState = McpRemoteState {}
+    pub rollups: OtelRollupCache = OtelRollupCache {}
 }
 
 priv struct HeadScan {

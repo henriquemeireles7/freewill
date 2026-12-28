@@ -65,9 +65,31 @@ priv fn upgrade_mcp_remote(mut db: bsqlite.Database) needs { std.sys.Fs } fails 
     """)?
 }
 
+// v7: rollup cache watermark. Inserts move the newest rowid; deletes and
+// updates bump fw_otel_span_gen. No insert trigger, so ingest pays nothing.
+priv fn upgrade_otel_watermark(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS fw_otel_span_gen (id INTEGER PRIMARY KEY, gen INTEGER NOT NULL DEFAULT 0);
+        INSERT OR IGNORE INTO fw_otel_span_gen (id, gen) VALUES (1, 0);
+        CREATE TRIGGER IF NOT EXISTS trg_fw_spans_gen_del AFTER DELETE ON fw_otel_spans BEGIN UPDATE fw_otel_span_gen SET gen = gen + 1 WHERE id = 1; END;
+        CREATE TRIGGER IF NOT EXISTS trg_fw_spans_gen_upd AFTER UPDATE ON fw_otel_spans BEGIN UPDATE fw_otel_span_gen SET gen = gen + 1 WHERE id = 1; END;
+        PRAGMA user_version = 7;
+        COMMIT;
+    """)?
+}
+
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let uv = db.query("PRAGMA user_version")?
     let ver = if !uv.rows.is_empty() { row_i64(uv.rows[0u64], 0u64) } else { 0i64 }
+    if ver >= 7i64 {
+        return
+    }
+    init_schema_v6(mut db, ver)?
+    upgrade_otel_watermark(mut db)?
+}
+
+priv fn init_schema_v6(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     if ver >= 6i64 {
         return
     }

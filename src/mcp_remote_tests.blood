@@ -417,7 +417,7 @@ test "sec-32: every tools/call is guarded and audited, even with a blank or miss
     }
 }
 
-test "sec-33: a v5 ops store upgrades to v6 with the token and audit tables, idempotently" {
+test "sec-33: a v5 ops store upgrades to v7 with the token and audit tables, idempotently" {
     provide { std.sys.Host } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
@@ -427,7 +427,7 @@ test "sec-33: a v5 ops store upgrades to v6 with the token and audit tables, ide
         let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_mcp_tokens','fw_mcp_audit','idx_fw_mcp_tokens_digest')")?
         assert row_i64(rs.rows[0u64], 0u64) == 3i64
         let uv = db.query("PRAGMA user_version")?
-        assert row_i64(uv.rows[0u64], 0u64) == 6i64
+        assert row_i64(uv.rows[0u64], 0u64) == 7i64
     }
 }
 

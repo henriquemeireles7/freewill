@@ -1,0 +1,153 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// GET /api/otel/rollups watermark cache: byte-exact hits, every write misses
+// ---------------------------------------------------------------------------
+
+priv fn oct_req(query: str) -> HttpRequest {
+    HttpRequest { method: "GET", path: "/api/otel/rollups", query: query.clone(), body: "" }
+}
+
+pub const OCT_MISMATCH: str = "<cached body differs from a fresh compute>"
+
+// Cached body must equal a fresh, uncached compute of the same request.
+priv fn oct_check(mut db: bsqlite.Database, mut cache: ServerCache, query: str, now: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let got = route_http_cached(mut db, mut cache, oct_req(query), now)
+    let want = handle_otel_rollups(mut db, oct_req(query))
+    if got.status == want.status && got.body == want.body { got.body } else { OCT_MISMATCH }
+}
+
+priv fn oct_seed(mut db: bsqlite.Database, proj: str, n: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, OtelError } {
+    for i in 0i64..n {
+        let svc = if (i % 3i64) == 0i64 { "api" } else { "worker" }
+        let status = if (i % 7i64) == 0i64 { "error" } else { "ok" }
+        let _ = ingest_span(mut db, proj, "", "", svc, "op", status, ((i * 37i64) % 101i64).to_f64() + 0.25, "{}", 1_700_000_000_000i64 + i)?
+    }
+}
+
+test "otel rollup cache serves byte-exact hits and misses on insert, delete, update and delete-newest-then-insert" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cache = ServerCache {}
+        let now = 1_700_000_100_000i64
+        oct_seed(mut db, "eddy", 40i64)?
+        oct_seed(mut db, "stucky", 25i64)?
+
+        let all0 = oct_check(mut db, mut cache, "", now)
+        assert all0 != OCT_MISMATCH
+        assert all0.contains("\"project_id\":\"eddy\"") && all0.contains("\"project_id\":\"stucky\"")
+        assert oct_check(mut db, mut cache, "project_id=eddy", now) != OCT_MISMATCH
+        assert oct_check(mut db, mut cache, "project_id=eddy&service=api", now) != OCT_MISMATCH
+        assert cache.rollups.misses == 3u64 && cache.rollups.hits == 0u64
+        assert oct_check(mut db, mut cache, "", now) == all0
+        assert oct_check(mut db, mut cache, "project_id=eddy", now) != OCT_MISMATCH
+        assert oct_check(mut db, mut cache, "project_id=eddy&service=api", now) != OCT_MISMATCH
+        assert cache.rollups.hits == 3u64 && cache.rollups.misses == 3u64
+
+        // New span: rowid moves.
+        let _ = ingest_span(mut db, "eddy", "", "", "api", "op", "error", 999.0, "{}", now)?
+        let all1 = oct_check(mut db, mut cache, "", now)
+        assert all1 != OCT_MISMATCH
+        assert all1 != all0 && cache.rollups.misses == 4u64
+
+        // Deleted span (not the newest): gen moves.
+        let _ = db.exec("DELETE FROM fw_otel_spans WHERE rowid = (SELECT rowid FROM fw_otel_spans WHERE project_id = 'stucky' ORDER BY rowid ASC LIMIT 1)")?
+        let all2 = oct_check(mut db, mut cache, "", now)
+        assert all2 != OCT_MISMATCH
+        assert all2 != all1 && cache.rollups.misses == 5u64
+
+        // Edited span: gen moves.
+        let _ = db.exec("UPDATE fw_otel_spans SET duration_ms = duration_ms + 500.0 WHERE project_id = 'eddy' AND service = 'worker'")?
+        let all3 = oct_check(mut db, mut cache, "", now)
+        assert all3 != OCT_MISMATCH
+        assert all3 != all2 && cache.rollups.misses == 6u64
+
+        // Delete the newest span, then insert: the new row can reuse its rowid.
+        let wm_before = otel_span_watermark(mut db)?
+        let _ = db.exec("DELETE FROM fw_otel_spans WHERE rowid = ${wm_before.max_rowid}")?
+        let _ = ingest_span(mut db, "eddy", "", "", "api", "op", "ok", 1.0, "{}", now)?
+        let wm_after = otel_span_watermark(mut db)?
+        assert wm_after.gen != wm_before.gen
+        let all4 = oct_check(mut db, mut cache, "", now)
+        assert all4 != OCT_MISMATCH
+        assert all4 != all3 && cache.rollups.misses == 7u64
+
+        // Errors are never cached; the next valid read still matches.
+        let bad = route_http_cached(mut db, mut cache, oct_req("project_id=bad%20id!"), now)
+        assert bad.status == 400u16
+        assert cache.rollups.entries.len() == 3u64
+        assert oct_check(mut db, mut cache, "", now) == all4
+    }
+}
+
+test "otel rollup cache stays bounded and evicts the least recently used key" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cache = ServerCache {}
+        oct_seed(mut db, "eddy", 12i64)?
+        for i in 0u64..20u64 {
+            assert oct_check(mut db, mut cache, "project_id=eddy&service=s${i}", 1i64) != OCT_MISMATCH
+            assert oct_check(mut db, mut cache, "project_id=eddy", 1i64) != OCT_MISMATCH
+        }
+        assert cache.rollups.entries.len() == OTEL_ROLLUP_CACHE_MAX
+        // The key read every round survived; the oldest one-off keys did not.
+        assert otel_cache_find(cache.rollups, "eddy", "") is .Some(_)
+        assert otel_cache_find(cache.rollups, "eddy", "s0") is .None
+        assert otel_cache_find(cache.rollups, "eddy", "s19") is .Some(_)
+    }
+}
+
+test "otel rollup cache sees a second connection's commit and ignores its open write transaction" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/fw-rollup-cache-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/ops.db"
+        let db = open_store(path)?
+        defer bsqlite.Database.close(move db)
+        let writer = open_store(path)?
+        defer bsqlite.Database.close(move writer)
+        let cache = ServerCache {}
+        oct_seed(mut db, "eddy", 30i64)?
+
+        let b0 = oct_check(mut db, mut cache, "project_id=eddy", 1i64)
+        assert b0 != OCT_MISMATCH
+        // Writer holds the write lock with an uncommitted span: readers keep
+        // the committed snapshot, so the cached body is still the right one.
+        let _ = writer.exec("BEGIN IMMEDIATE")?
+        let _ = ingest_span(mut writer, "eddy", "", "", "api", "op", "error", 4242.0, "{}", 5i64)?
+        assert oct_check(mut db, mut cache, "project_id=eddy", 1i64) == b0
+        assert cache.rollups.hits == 1u64
+        let _ = writer.exec("COMMIT")?
+        let b1 = oct_check(mut db, mut cache, "project_id=eddy", 1i64)
+        assert b1 != OCT_MISMATCH
+        assert cache.rollups.misses == 2u64
+        assert b1 != b0
+
+        // A delete committed by the other connection also invalidates.
+        let _ = writer.exec("DELETE FROM fw_otel_spans WHERE duration_ms = 4242.0")?
+        assert oct_check(mut db, mut cache, "project_id=eddy", 1i64) == b0
+        assert cache.rollups.misses == 3u64
+    }
+}
+
+test "v6 ops store upgrades to v7 with the span watermark table and triggers, idempotently" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        oct_seed(mut db, "eddy", 5i64)?
+        let _ = db.exec("DROP TRIGGER trg_fw_spans_gen_del; DROP TRIGGER trg_fw_spans_gen_upd; DROP TABLE fw_otel_span_gen; PRAGMA user_version = 6")?
+        init_schema(mut db)?
+        init_schema(mut db)?
+        let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_otel_span_gen','trg_fw_spans_gen_del','trg_fw_spans_gen_upd')")?
+        assert row_i64(rs.rows[0u64], 0u64) == 3i64
+        let uv = db.query("PRAGMA user_version")?
+        assert row_i64(uv.rows[0u64], 0u64) == 7i64
+        let g = db.query("SELECT COUNT(*), MAX(gen) FROM fw_otel_span_gen")?
+        assert row_i64(g.rows[0u64], 0u64) == 1i64 && row_i64(g.rows[0u64], 1u64) == 0i64
+        let cnt = db.query("SELECT COUNT(*) FROM fw_otel_spans")?
+        assert row_i64(cnt.rows[0u64], 0u64) == 5i64
+    }
+}

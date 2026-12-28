@@ -557,6 +557,7 @@ priv fn route_http_core_pre(
 ) -> Option<HttpResponse> needs { std.sys.Fs } {
     if req.method == "GET" {
         if route_health_pulse(mut db, mut cache, req, now) is .Some(res) { return .Some(res) }
+        if req.path == "/api/otel/rollups" { return .Some(handle_otel_rollups_cached(mut db, mut cache.rollups, req)) }
         if !req.path.starts_with("/api/") && !req.path.starts_with("/v1/") {
             if route_static(req) is .Some(res) { return .Some(res) }
         }

@@ -20,6 +20,7 @@ priv fn smt_make_legacy(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs }
         DROP INDEX idx_fw_runs_recent; DROP INDEX idx_fw_runs_history; DROP INDEX idx_fw_retry_due;
         DROP INDEX idx_fw_cron_due; DROP INDEX idx_fw_status_recent; DROP INDEX idx_fw_gen3_proj_recent; DROP INDEX idx_fw_metrics_proj_recent;
         DROP TABLE fw_mcp_tokens; DROP TABLE fw_mcp_audit;
+        DROP TRIGGER trg_fw_spans_gen_del; DROP TRIGGER trg_fw_spans_gen_upd; DROP TABLE fw_otel_span_gen;
     """)?
     if ver < 3i64 { let _ = db.exec("DROP INDEX idx_fw_tasks_prio")? }
     let _ = db.exec("PRAGMA user_version = ${ver}")?
@@ -39,6 +40,11 @@ priv fn smt_row_counts(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fai
     let rs = db.query("SELECT (SELECT COUNT(*) FROM fw_workflows), (SELECT COUNT(*) FROM fw_workflow_runs), (SELECT COUNT(*) FROM fw_tasks), (SELECT COUNT(*) FROM fw_task_deps)")?
     let r = rs.rows[0u64]
     "${row_i64(r, 0u64)}/${row_i64(r, 1u64)}/${row_i64(r, 2u64)}/${row_i64(r, 3u64)}"
+}
+
+priv fn smt_watermark_objects(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_otel_span_gen','trg_fw_spans_gen_del','trg_fw_spans_gen_upd')")?
+    row_i64(rs.rows[0u64], 0u64)
 }
 
 priv fn smt_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -72,12 +78,12 @@ test "pre-a21ab5a v3 database file with rows gains the read indexes idempotently
         for _round in 0u64..2u64 {
             let db = open_store(path)?
             let seen = try {
-                (smt_index_count(mut db)?, smt_mcp_tables(mut db)?, smt_user_version(mut db)?, smt_row_counts(mut db)?, smt_integrity(mut db)?)
+                (smt_index_count(mut db)?, smt_mcp_tables(mut db)?, smt_user_version(mut db)?, smt_row_counts(mut db)?, smt_integrity(mut db)?, smt_watermark_objects(mut db)?)
             }
             bsqlite.Database.close(move db)
-            let (indexes, mcp_tables, ver, rows, integrity) = seen?
+            let (indexes, mcp_tables, ver, rows, integrity, wm_objects) = seen?
             assert indexes == 7i64 && mcp_tables == 2i64
-            assert ver == 6i64
+            assert ver == 7i64 && wm_objects == 3i64
             assert rows == legacy_rows
             assert integrity == "ok"
         }
@@ -95,7 +101,7 @@ test "v2 and unversioned legacy schemas with rows also converge on the current r
             init_schema(mut db)?
             init_schema(mut db)?
             assert smt_index_count(mut db)? == 7i64 && smt_mcp_tables(mut db)? == 2i64
-            assert smt_user_version(mut db)? == 6i64
+            assert smt_user_version(mut db)? == 7i64 && smt_watermark_objects(mut db)? == 3i64
             assert smt_row_counts(mut db)? == "3/5/4/2"
             let prio = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_fw_tasks_prio'")?
             assert row_i64(prio.rows[0u64], 0u64) == 1i64

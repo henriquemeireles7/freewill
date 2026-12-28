@@ -1,0 +1,299 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Trigger-kept feedback tally: exact equality with the legacy vote aggregate
+// ---------------------------------------------------------------------------
+
+// The pre-tally ranking query, verbatim. The new path must return the same rows
+// in the same order for every project and limit.
+const CFT_LEGACY_TOP_SQL: str = "SELECT f.id, f.project_id, f.contact_id, f.title, f.body, f.status, COUNT(v.contact_id), COALESCE(SUM(v.weight_cents), 0) AS total_ltv, f.created_s FROM fw_feedback f LEFT JOIN fw_feedback_votes v ON v.feedback_id = f.id WHERE f.project_id = ?1 GROUP BY f.id ORDER BY total_ltv DESC, f.created_s DESC LIMIT ?2"
+
+const CFT_STORED_SQL: str = "SELECT id, vote_count, total_ltv_cents FROM fw_feedback ORDER BY id"
+const CFT_RECOUNT_SQL: str = "SELECT f.id, COUNT(v.contact_id), COALESCE(SUM(v.weight_cents), 0) FROM fw_feedback f LEFT JOIN fw_feedback_votes v ON v.feedback_id = f.id GROUP BY f.id ORDER BY f.id"
+
+priv fn cft_next(mut seed: u64) -> u64 {
+    // 31-bit LCG: products stay below 2^63, so no overflow.
+    seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+    seed >> 8u64
+}
+
+priv fn cft_legacy_top(mut crm: bsqlite.Database, proj: str, lim: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(lim)]
+    let rs = crm.query_params(CFT_LEGACY_TOP_SQL, p.view_of())?
+    let out: Vec<str> = []
+    for r in rs.rows {
+        out.push("${row_str(r, 0u64)}|${row_str(r, 1u64)}|${row_str(r, 2u64)}|${row_str(r, 3u64)}|${row_str(r, 4u64)}|${row_str(r, 5u64)}|${row_i64(r, 6u64)}|${row_i64(r, 7u64)}|${row_i64(r, 8u64)}")
+    }
+    out
+}
+
+priv fn cft_new_top(mut crm: bsqlite.Database, proj: str, lim: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let out: Vec<str> = []
+    for f in top_feedback_by_ltv(mut crm, proj, lim)? {
+        out.push("${f.id}|${f.project_id}|${f.contact_id}|${f.title}|${f.body}|${f.status}|${f.vote_count}|${f.total_ltv_cents}|${f.created_s}")
+    }
+    out
+}
+
+priv fn cft_count(mut crm: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = crm.query(sql)?
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+priv fn cft_rows3(mut crm: bsqlite.Database, sql: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = crm.query(sql)?
+    let out: Vec<str> = []
+    for r in rs.rows { out.push("${row_str(r, 0u64)}|${row_i64(r, 1u64)}|${row_i64(r, 2u64)}") }
+    out
+}
+
+// 0 when tallies match the votes and both rankings agree at every limit.
+priv fn cft_mismatches(mut crm: bsqlite.Database, projects: [str]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let bad = if cft_rows3(mut crm, CFT_STORED_SQL)? == cft_rows3(mut crm, CFT_RECOUNT_SQL)? { 0i64 } else { 1000i64 }
+    for proj in projects {
+        for lim in [1i64, 7i64, 200i64] {
+            if cft_legacy_top(mut crm, proj.clone(), lim)? != cft_new_top(mut crm, proj.clone(), lim)? { bad = bad + 1i64 }
+        }
+    }
+    bad
+}
+
+priv fn cft_contact(mut crm: bsqlite.Database, proj: str, i: u64, ltv: i64, now_s: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let c = upsert_contact(mut crm, CrmContactInput { project_id: proj.clone(), full_name: "C ${i}", email: "c${i}@${proj}.example.com" }, now_s)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_int(ltv), sql_text(c.id.clone())]
+    let _ = crm.exec_params("UPDATE fw_contacts SET ltv_cents = ?1 WHERE id = ?2", p.view_of())?
+    c.id
+}
+
+priv fn cft_exec2(mut crm: bsqlite.Database, sql: str, a: str, b: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(a), sql_text(b)]
+    let _ = crm.exec_params(sql, p.view_of())?
+}
+
+// One random write through the public API or raw SQL: every vote insert,
+// upsert, update, move and delete the triggers must follow, plus LTV changes.
+priv fn cft_random_op(
+    mut crm: bsqlite.Database, mut seed: u64, proj: str, contacts: Vec<str>, mut fbs: Vec<str>, op_no: u64, now_s: i64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let kind = cft_next(mut seed) % 100u64
+    let ci = contacts[cft_next(mut seed) % contacts.len()].clone()
+    if fbs.is_empty() || kind < 12u64 {
+        // Few distinct created_s values: many full ties on (ltv, created_s).
+        let created = now_s + (cft_next(mut seed) % 3u64).to_i64()
+        let fb = create_feedback(mut crm, proj.clone(), ci.clone(), "T${op_no}", "B${op_no}", created)?
+        fbs.push(fb.id)
+        return
+    }
+    let fidx = cft_next(mut seed) % fbs.len()
+    let fi = fbs[fidx].clone()
+    if kind < 55u64 {
+        let _ = vote_feedback(mut crm, proj.clone(), fi.clone(), ci.clone())?
+    } else if kind < 70u64 {
+        let refund = (cft_next(mut seed) % 4u64) == 0u64
+        let amt = 1i64 + (cft_next(mut seed) % 5000u64).to_i64()
+        let _ = record_revenue_event(mut crm, proj.clone(), ci.clone(), "stripe", "ev-${op_no}", amt, "USD", if refund { "refunded" } else { "paid" }, now_s)?
+    } else if kind < 78u64 {
+        cft_exec2(mut crm, "DELETE FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2", fi, ci)?
+    } else if kind < 84u64 {
+        // Move one vote to another item when that contact has not voted there.
+        let to = fbs[cft_next(mut seed) % fbs.len()].clone()
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(to.clone()), sql_text(ci.clone())]
+        let has = crm.query_params("SELECT 1 FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2", p.view_of())?
+        if has.rows.is_empty() {
+            let mp: Vec<bsqlite.OwnedVal> = [sql_text(to), sql_text(fi), sql_text(ci)]
+            let _ = crm.exec_params("UPDATE fw_feedback_votes SET feedback_id = ?1 WHERE feedback_id = ?2 AND contact_id = ?3", mp.view_of())?
+        }
+    } else if kind < 90u64 {
+        cft_exec2(mut crm, "UPDATE fw_feedback_votes SET weight_cents = weight_cents + 7 WHERE feedback_id = ?1 OR contact_id = ?2", fi, ci)?
+    } else if kind < 95u64 {
+        // Retire an item the way forget_contact does: votes first, then the row.
+        cft_exec2(mut crm, "DELETE FROM fw_feedback_votes WHERE feedback_id = ?1 AND ?2 <> ''", fi.clone(), "x")?
+        cft_exec2(mut crm, "DELETE FROM fw_feedback WHERE id = ?1 AND ?2 <> ''", fi, "x")?
+        let _gone: Option<str> = try fbs.remove(fidx)
+    } else if kind < 97u64 {
+        // Mixed statuses: ties must still break the way the old query did.
+        cft_exec2(mut crm, "UPDATE fw_feedback SET status = ?1 WHERE id = ?2", if (op_no % 2u64) == 0u64 { "planned" } else { "done" }, fi)?
+    } else {
+        cft_exec2(mut crm, "DELETE FROM fw_feedback_votes WHERE contact_id = ?1 AND ?2 <> ''", ci, "x")?
+    }
+}
+
+test "feedback tally matches the legacy vote aggregate exactly across 1500 random writes in two projects" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s = 1_700_000_000i64
+        let seed = 2026122u64
+        let projects: Vec<str> = ["eddy", "stucky"]
+        let contacts_a: Vec<str> = []
+        let contacts_b: Vec<str> = []
+        for i in 0u64..24u64 {
+            // Several contacts share an LTV (and zero), so totals tie often.
+            let ltv = ((cft_next(mut seed) % 4u64) * 2500u64).to_i64()
+            contacts_a.push(cft_contact(mut crm, "eddy", i, ltv, now_s)?)
+            contacts_b.push(cft_contact(mut crm, "stucky", i, ltv, now_s)?)
+        }
+        let fbs_a: Vec<str> = []
+        let fbs_b: Vec<str> = []
+        for op in 0u64..1500u64 {
+            if (op % 2u64) == 0u64 {
+                cft_random_op(mut crm, mut seed, "eddy", contacts_a, mut fbs_a, op, now_s)?
+            } else {
+                cft_random_op(mut crm, mut seed, "stucky", contacts_b, mut fbs_b, op, now_s)?
+            }
+            if (op % 50u64) == 49u64 { assert cft_mismatches(mut crm, projects.view_of())? == 0i64 }
+        }
+        // The random mix produced the cases under test.
+        assert fbs_a.len() > 40u64 && fbs_b.len() > 40u64
+        assert cft_count(mut crm, "SELECT COUNT(*) FROM fw_feedback_votes")? > 100i64
+        assert cft_count(mut crm, "SELECT COUNT(*) FROM fw_feedback WHERE vote_count = 0")? > 0i64
+        let ties = cft_count(mut crm, "SELECT COUNT(*) FROM (SELECT project_id, total_ltv_cents, created_s FROM fw_feedback GROUP BY project_id, total_ltv_cents, created_s HAVING COUNT(*) > 1)")?
+        assert ties > 0i64
+
+        // GDPR erase of a voter and an author keeps the tally exact.
+        let _ = forget_contact(mut crm, "eddy", contacts_a[0u64].clone(), now_s)?
+        let _ = forget_contact(mut crm, "stucky", contacts_b[3u64].clone(), now_s)?
+        assert cft_mismatches(mut crm, projects.view_of())? == 0i64
+    }
+}
+
+test "repeat votes upsert one row and keep the tally; LTV refunds lower every vote the contact cast" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s = 1_700_000_000i64
+        let a = cft_contact(mut crm, "eddy", 1u64, 4000i64, now_s)?
+        let b = cft_contact(mut crm, "eddy", 2u64, 900i64, now_s)?
+        let fb = create_feedback(mut crm, "eddy", a.clone(), "Seats", "", now_s)?
+        for _ in 0u64..3u64 { let _ = vote_feedback(mut crm, "eddy", fb.id.clone(), b.clone())? }
+        let top = top_feedback_by_ltv(mut crm, "eddy", 5i64)?
+        assert top.len() == 1u64 && top[0u64].vote_count == 2i64 && top[0u64].total_ltv_cents == 4900i64
+        let _ = record_revenue_event(mut crm, "eddy", a.clone(), "stripe", "ev-r1", 1000i64, "USD", "refunded", now_s)?
+        let _ = record_revenue_event(mut crm, "eddy", b.clone(), "stripe", "ev-p1", 100i64, "USD", "paid", now_s)?
+        let after = top_feedback_by_ltv(mut crm, "eddy", 5i64)?
+        assert after[0u64].vote_count == 2i64 && after[0u64].total_ltv_cents == 4000i64
+        assert cft_mismatches(mut crm, ["eddy"])? == 0i64
+    }
+}
+
+// The exact pre-tally schema: every CRM table, no tally columns or triggers.
+priv fn cft_open_legacy(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = open_db_base(path)?
+    let res = try {
+        init_crm_core_schema(mut db)?
+        init_crm_accounts_schema(mut db)?
+        init_crm_sales_schema(mut db)?
+        init_crm_support_schema(mut db)?
+    }
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+priv fn cft_has_tally_columns(mut crm: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let info = crm.query("PRAGMA table_info(fw_feedback)")?
+    let n = 0u64
+    for row in info.rows {
+        let name = row_str(row, 1u64)
+        if name == "vote_count" || name == "total_ltv_cents" { n = n + 1u64 }
+    }
+    n == 2u64
+}
+
+priv fn cft_seed_votes(mut crm: bsqlite.Database, proj: str, now_s: i64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let seed = 7u64
+    let contacts: Vec<str> = []
+    for i in 0u64..12u64 { contacts.push(cft_contact(mut crm, proj, i, ((i % 3u64) * 1000u64).to_i64(), now_s)?) }
+    let fbs: Vec<str> = []
+    for op in 0u64..300u64 { cft_random_op(mut crm, mut seed, proj, contacts, mut fbs, op, now_s)? }
+    contacts
+}
+
+const CFT_OBJECTS_SQL: str = CRM_FEEDBACK_TALLY_PROBE_SQL
+
+priv fn cft_integrity(mut crm: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = crm.query("PRAGMA integrity_check")?
+    row_str(rs.rows[0u64], 0u64)
+}
+
+// Seeds votes through the app on a pre-tally store and records the legacy
+// ranking. Returns (legacy ranking, file is legacy-shaped and still answers it).
+priv fn cft_seed_legacy_file(path: str, now_s: i64) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let db = cft_open_legacy(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = cft_seed_votes(mut db, "eddy", now_s)?
+    let want = cft_legacy_top(mut db, "eddy", 200i64)?
+    let legacy_ok = !cft_has_tally_columns(mut db)? && cft_count(mut db, CFT_OBJECTS_SQL)? == 0i64
+    let still = cft_legacy_top(mut db, "eddy", 200i64)? == want
+    (want, legacy_ok && still)
+}
+
+// Reopens the file and returns (tally objects, ranking, drift-free, drift-free
+// after a fresh vote, integrity).
+priv fn cft_reopen_round(path: str, round: u64, now_s: i64) -> (i64, Vec<str>, bool, bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let crm = open_crm_store(path)?
+    defer bsqlite.Database.close(move crm)
+    let objs = cft_count(mut crm, CFT_OBJECTS_SQL)?
+    let ranking = cft_new_top(mut crm, "eddy", 200i64)?
+    let clean = cft_mismatches(mut crm, ["eddy"])? == 0i64
+    // Triggers are live after the upgrade, not just the backfill.
+    let c = cft_contact(mut crm, "eddy", 100u64 + round, 777i64, now_s)?
+    let first = cft_new_top(mut crm, "eddy", 1i64)?[0u64].split("|")[0u64].clone()
+    let _ = vote_feedback(mut crm, "eddy", first, c)?
+    let live = cft_mismatches(mut crm, ["eddy"])? == 0i64
+    (objs, ranking, clean, live, cft_integrity(mut crm)?)
+}
+
+test "a pre-tally CRM file is backfilled exactly by GROUP BY and upgrades idempotently across two reopens" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/fw-crm-tally-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/crm.db"
+        let now_s = 1_700_000_000i64
+        let (want, legacy_ok) = cft_seed_legacy_file(path, now_s)?
+        assert legacy_ok && want.len() > 10u64
+        for round in 0u64..2u64 {
+            let (objs, ranking, clean, live, integrity) = cft_reopen_round(path, round, now_s)?
+            assert objs == 5i64 && clean && live && integrity == "ok"
+            // Round 0 reads the backfill alone; round 1 also sees round 0's vote.
+            if round == 0u64 { assert ranking == want }
+        }
+    }
+}
+
+// Opens a second connection while another holds the write lock; returns
+// (upgrade failed, tally columns present, tally objects present).
+priv fn cft_blocked_upgrade(path: str) -> (bool, bool, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let blocked = open_db_base(path)?
+    defer bsqlite.Database.close(move blocked)
+    let first = try init_crm_schema(mut blocked)
+    (first is .Err(_), cft_has_tally_columns(mut blocked)?, cft_count(mut blocked, CFT_OBJECTS_SQL)?)
+}
+
+priv fn cft_open_after_lock(path: str) -> (Vec<str>, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let crm = open_crm_store_retry(path)?
+    defer bsqlite.Database.close(move crm)
+    (cft_new_top(mut crm, "eddy", 200i64)?, cft_mismatches(mut crm, ["eddy"])?)
+}
+
+test "tally upgrade under a held writer lock fails busy without a partial upgrade, then lands once the lock clears" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/fw-crm-tally-lock-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/crm.db"
+        let (want, legacy_ok) = cft_seed_legacy_file(path, 1_700_000_000i64)?
+        assert legacy_ok
+        let holder = open_db_base(path)?
+        defer bsqlite.Database.close(move holder)
+        let _ = holder.exec("BEGIN IMMEDIATE")?
+        let (failed, cols, objs) = cft_blocked_upgrade(path)?
+        assert failed && !cols && objs == 0i64
+        let _ = holder.exec("COMMIT")?
+        let (got, bad) = cft_open_after_lock(path)?
+        assert got == want && bad == 0i64
+    }
+}
