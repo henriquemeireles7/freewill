@@ -4,24 +4,781 @@ namespace freewill
 // Client Records v2: Companies/Accounts, Contact Links, Owners & Custom Fields
 // ---------------------------------------------------------------------------
 
+const CRM_ACCOUNT_TAGS_MAX_BYTES: u64 = 2048u64
+const CRM_ACCOUNT_COLS: str = "id, project_id, name, domain_norm, industry, size_band, lifecycle, tags_csv, owner_id, created_s, updated_s"
+
+@derive(Eq, Show)
+pub enum AccountLifecycle {
+    Prospect,
+    Customer,
+    Churned,
+}
+
+pub fn parse_account_lifecycle(raw: str) -> AccountLifecycle fails { CrmError } {
+    match ascii_lower(raw.trim()) {
+        "prospect" => .Prospect
+        "customer" => .Customer
+        "churned" => .Churned
+        _ => fail crm_err("invalid account lifecycle (expected prospect|customer|churned)")
+    }
+}
+
+pub fn account_lifecycle_str(l: AccountLifecycle) -> str {
+    match l {
+        .Prospect => "prospect"
+        .Customer => "customer"
+        .Churned => "churned"
+    }
+}
+
+pub fn can_transition_account(from: AccountLifecycle, to: AccountLifecycle) -> bool {
+    if from == to { return true }
+    match from {
+        .Prospect => to == .Customer || to == .Churned
+        .Customer => to == .Churned
+        .Churned => to == .Prospect || to == .Customer
+    }
+}
+
+@derive(Eq, Show)
+pub enum CrmRecordKind {
+    Contact,
+    Account,
+    Deal,
+    Ticket,
+}
+
+pub fn parse_record_kind(raw: str) -> CrmRecordKind fails { CrmError } {
+    match ascii_lower(raw.trim()) {
+        "contact" => .Contact
+        "account" => .Account
+        "deal" => .Deal
+        "ticket" => .Ticket
+        _ => fail crm_err("invalid record_kind (expected contact|account|deal|ticket)")
+    }
+}
+
+pub fn record_kind_str(k: CrmRecordKind) -> str {
+    match k {
+        .Contact => "contact"
+        .Account => "account"
+        .Deal => "deal"
+        .Ticket => "ticket"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAccount {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub domain_norm: str = ""
+    pub industry: str = ""
+    pub size_band: str = ""
+    pub lifecycle: str = "prospect"
+    pub tags_csv: str = ""
+    pub owner_id: str = ""
+    pub created_s: i64 = 0i64
+    pub updated_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAccountInput {
+    pub project_id: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    pub domain: str = ""
+    pub industry: str = ""
+    pub size_band: str = ""
+    pub lifecycle: str = ""
+    pub tags_csv: str = ""
+    pub owner_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAccountLink {
+    pub project_id: str
+    pub contact_id: str
+    pub account_id: str
+    pub account_name: str = ""
+    pub role: str = ""
+    pub is_primary: bool = false
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAutoLinkResult {
+    pub ok: bool = true
+    pub outcome: str = ""
+    pub domain: str = ""
+    pub account_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAccountMember {
+    pub contact_id: str
+    pub full_name: str = ""
+    pub email_norm: str = ""
+    pub lifecycle_stage: str = ""
+    pub ltv_cents: i64 = 0i64
+    pub currency: str = ""
+    pub role: str = ""
+    pub is_primary: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAccountView {
+    pub ok: bool = true
+    pub account: CrmAccount
+    pub contacts: Vec<CrmAccountMember>
+    pub contact_count: i64 = 0i64
+    pub revenue_cents: i64 = 0i64
+    pub revenue_currency: str = ""
+    pub fields: Vec<CrmFieldValue>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAccountPage {
+    pub ok: bool = true
+    pub accounts: Vec<CrmAccount>
+    pub next_cursor: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmRecordOwner {
+    pub project_id: str
+    pub record_kind: str
+    pub record_id: str
+    pub owner_id: str
+    pub assigned_s: i64 = 0i64
+}
+
 pub fn init_crm_accounts_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("SELECT 1")?
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_accounts','fw_contact_accounts','fw_record_owners','fw_custom_field_defs','fw_custom_field_values','idx_crm_accounts_domain','idx_crm_contact_accounts_primary')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 7i64 {
+        return
+    }
+    let ddl = """
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS fw_accounts (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            domain_norm TEXT NOT NULL DEFAULT '',
+            industry TEXT NOT NULL DEFAULT '',
+            size_band TEXT NOT NULL DEFAULT '',
+            lifecycle TEXT NOT NULL DEFAULT 'prospect',
+            tags_csv TEXT NOT NULL DEFAULT '',
+            owner_id TEXT NOT NULL DEFAULT '',
+            created_s INTEGER NOT NULL DEFAULT 0,
+            updated_s INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_accounts_domain ON fw_accounts(project_id, domain_norm) WHERE domain_norm <> '';
+        CREATE INDEX IF NOT EXISTS idx_crm_accounts_proj_id ON fw_accounts(project_id, id);
+        CREATE INDEX IF NOT EXISTS idx_crm_accounts_lifecycle ON fw_accounts(project_id, lifecycle, id);
+        CREATE INDEX IF NOT EXISTS idx_crm_accounts_owner ON fw_accounts(project_id, owner_id, id);
+
+        CREATE TABLE IF NOT EXISTS fw_contact_accounts (
+            project_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT '',
+            is_primary INTEGER NOT NULL DEFAULT 0,
+            created_s INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, contact_id, account_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_contact_accounts_acc ON fw_contact_accounts(project_id, account_id, contact_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_contact_accounts_primary ON fw_contact_accounts(project_id, contact_id) WHERE is_primary = 1;
+
+        CREATE TABLE IF NOT EXISTS fw_record_owners (
+            project_id TEXT NOT NULL,
+            record_kind TEXT NOT NULL,
+            record_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            assigned_s INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, record_kind, record_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_record_owners_owner ON fw_record_owners(project_id, owner_id, assigned_s DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_custom_field_defs (
+            project_id TEXT NOT NULL,
+            record_kind TEXT NOT NULL,
+            key TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT '',
+            field_type TEXT NOT NULL DEFAULT 'text',
+            options_csv TEXT NOT NULL DEFAULT '',
+            required INTEGER NOT NULL DEFAULT 0,
+            created_s INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, record_kind, key)
+        );
+
+        CREATE TABLE IF NOT EXISTS fw_custom_field_values (
+            project_id TEXT NOT NULL,
+            record_kind TEXT NOT NULL,
+            record_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value_text TEXT NOT NULL DEFAULT '',
+            field_type TEXT NOT NULL DEFAULT 'text',
+            updated_s INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, record_kind, record_id, key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_field_values_key ON fw_custom_field_values(project_id, record_kind, key);
+        COMMIT;
+    """
+    let _ = db.exec(ddl)?
 }
 
-pub fn route_crm_accounts(
-    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    if !req.path.starts_with("/api/crm/accounts") { return .None }
-    .None
+// ---------------------------------------------------------------------------
+// Normalization & Validation (Domains, Handles, Slugs, Record Ids)
+// ---------------------------------------------------------------------------
+
+priv fn strip_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { s.clone() }
 }
 
-pub fn push_tools_crm_accounts(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    let _ = tools.len()
+pub fn crm_str_in(items: [str], needle: str) -> bool {
+    for it in items {
+        if it == needle { return true }
+    }
+    false
 }
 
-pub fn dispatch_mcp_crm_accounts(
-    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
-) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if !name.starts_with("freewill.crm_account") { return .None }
-    .None
+pub fn crm_is_slug_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+pub fn crm_norm_domain(raw: str) -> str fails { CrmError } {
+    let host = strip_prefix(strip_prefix(strip_prefix(ascii_lower(crm_clean_text(raw, 300u64)), "https://"), "http://"), "www.")
+    let end: u64 = 0u64
+    while end < host.len() {
+        let b = host.byte(end)
+        if b == '/' || b == '?' || b == '#' || b == ':' { break }
+        end += 1u64
+    }
+    let d = host[0u64..end].clone()
+    if d.is_empty() { return "" }
+    let ok_shape = d.len() <= 253u64 && d.contains(".") && !d.contains("..")
+        && !d.starts_with(".") && !d.ends_with(".") && !d.starts_with("-") && !d.ends_with("-")
+    if !ok_shape { fail crm_err("invalid domain") }
+    for i in 0u64..d.len() {
+        let b = d.byte(i)
+        if !(crm_is_slug_byte(b) || b == '.' || b == '-') { fail crm_err("invalid domain") }
+    }
+    d
+}
+
+pub fn crm_email_domain(email_norm: str) -> str {
+    let i = email_norm.len()
+    while i > 0u64 {
+        i -= 1u64
+        if email_norm.byte(i) == '@' { return ascii_lower(email_norm[(i + 1u64)..email_norm.len()].clone()) }
+    }
+    ""
+}
+
+pub fn crm_is_free_mail_domain(domain: str) -> bool {
+    let free: Vec<str> = [
+        "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+        "yahoo.com", "ymail.com", "icloud.com", "me.com", "mac.com", "aol.com",
+        "proton.me", "protonmail.com", "pm.me", "gmx.com", "gmx.net", "mail.com",
+        "yandex.com", "zoho.com", "fastmail.com", "hey.com", "tutanota.com", "qq.com",
+        "163.com", "web.de", "uol.com.br", "bol.com.br", "terra.com.br",
+        "hotmail.com.br", "yahoo.com.br", "outlook.com.br", "yahoo.co.uk", "hotmail.co.uk",
+    ]
+    crm_str_in(free.view_of(), domain)
+}
+
+pub fn crm_norm_owner(raw: str) -> str fails { CrmError } {
+    let s = ascii_lower(raw.trim())
+    if s.len() > 64u64 { fail crm_err("owner_id too long (max 64)") }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !(crm_is_slug_byte(b) || b == '.' || b == '_' || b == '-' || b == ':') {
+            fail crm_err("owner_id must be an operator or agent handle [a-z0-9._:-]")
+        }
+    }
+    s
+}
+
+priv fn crm_norm_size_band(raw: str) -> str fails { CrmError } {
+    let s = ascii_lower(raw.trim())
+    let bands: Vec<str> = ["", "1-10", "11-50", "51-200", "201-1000", "1001-5000", "5000+"]
+    if crm_str_in(bands.view_of(), s) { return s }
+    fail crm_err("invalid size_band (expected 1-10|11-50|51-200|201-1000|1001-5000|5000+)")
+}
+
+priv fn crm_valid_record_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !(crm_is_slug_byte(b) || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' || b == '.' || b == ':') { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Companies / Accounts (Upsert by Id or Domain, Lifecycle State Machine)
+// ---------------------------------------------------------------------------
+
+priv fn account_from_row(r: bsqlite.OutRow) -> CrmAccount {
+    CrmAccount {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), name: row_str(r, 2u64),
+        domain_norm: row_str(r, 3u64), industry: row_str(r, 4u64), size_band: row_str(r, 5u64),
+        lifecycle: row_str(r, 6u64), tags_csv: row_str(r, 7u64), owner_id: row_str(r, 8u64),
+        created_s: row_i64(r, 9u64), updated_s: row_i64(r, 10u64),
+    }
+}
+
+pub fn get_account(
+    mut db: bsqlite.Database, project_id: str, account_id: str,
+) -> CrmAccount needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let aid = account_id.trim()
+    if aid.is_empty() { fail crm_err("account_id is required") }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(aid)]
+    let rs = db.query_params("SELECT ${CRM_ACCOUNT_COLS} FROM fw_accounts WHERE project_id = ?1 AND id = ?2 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "account not found for project") }
+    account_from_row(rs.rows[0u64])
+}
+
+priv fn find_account_by_domain(
+    mut db: bsqlite.Database, proj: str, domain: str,
+) -> Option<CrmAccount> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if domain.is_empty() { return .None }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(domain)]
+    let rs = db.query_params("SELECT ${CRM_ACCOUNT_COLS} FROM fw_accounts WHERE project_id = ?1 AND domain_norm = ?2 LIMIT 1", p.view_of())?
+    if rs.rows.is_empty() { .None } else { .Some(account_from_row(rs.rows[0u64])) }
+}
+
+priv fn clean_account_input(inp: CrmAccountInput) -> CrmAccountInput fails { CrmError } {
+    let life = if inp.lifecycle.trim().is_empty() { "" } else { account_lifecycle_str(parse_account_lifecycle(inp.lifecycle)?) }
+    let tags = crm_merge_tags_csv("", inp.tags_csv)
+    if tags.len() > CRM_ACCOUNT_TAGS_MAX_BYTES { fail crm_err("too many account tags") }
+    CrmAccountInput {
+        project_id: inp.project_id.trim(),
+        id: crm_clean_text(inp.id, 128u64),
+        name: crm_clean_text(inp.name, 160u64),
+        domain: crm_norm_domain(inp.domain)?,
+        industry: crm_clean_text(inp.industry, 80u64),
+        size_band: crm_norm_size_band(inp.size_band)?,
+        lifecycle: life,
+        tags_csv: tags,
+        owner_id: crm_norm_owner(inp.owner_id)?,
+    }
+}
+
+pub fn crm_pick(new_v: str, cur_v: str) -> str {
+    if new_v.is_empty() { cur_v.clone() } else { new_v.clone() }
+}
+
+priv fn merge_account(cur: CrmAccount, cl: CrmAccountInput, now_s: i64) -> CrmAccount fails { CrmError } {
+    let life = crm_pick(cl.lifecycle, cur.lifecycle)
+    if !can_transition_account(parse_account_lifecycle(cur.lifecycle)?, parse_account_lifecycle(life)?) {
+        fail crm_err_code(409u16, "invalid account lifecycle transition: ${cur.lifecycle} -> ${life}")
+    }
+    let tags = crm_merge_tags_csv(cur.tags_csv, cl.tags_csv)
+    if tags.len() > CRM_ACCOUNT_TAGS_MAX_BYTES { fail crm_err("too many account tags") }
+    CrmAccount {
+        id: cur.id.clone(), project_id: cur.project_id.clone(), name: crm_pick(cl.name, cur.name),
+        domain_norm: crm_pick(cl.domain, cur.domain_norm), industry: crm_pick(cl.industry, cur.industry),
+        size_band: crm_pick(cl.size_band, cur.size_band), lifecycle: life, tags_csv: tags,
+        owner_id: crm_pick(cl.owner_id, cur.owner_id), created_s: cur.created_s, updated_s: now_s,
+    }
+}
+
+priv fn new_account(cl: CrmAccountInput, now_s: i64) -> CrmAccount needs { std.sys.Clock, std.sys.Random } fails { CrmError } {
+    let name = crm_pick(cl.name, cl.domain)
+    if name.is_empty() { fail crm_err("account name or domain is required") }
+    CrmAccount {
+        id: make_id("acc"), project_id: cl.project_id.clone(), name: name,
+        domain_norm: cl.domain.clone(), industry: cl.industry.clone(), size_band: cl.size_band.clone(),
+        lifecycle: crm_pick(cl.lifecycle, "prospect"), tags_csv: cl.tags_csv.clone(), owner_id: cl.owner_id.clone(),
+        created_s: now_s, updated_s: now_s,
+    }
+}
+
+priv fn upsert_owner_row(
+    mut db: bsqlite.Database, proj: str, kind: str, rid: str, owner: str, now_s: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(kind), sql_text(rid), sql_text(owner), sql_int(now_s)]
+    let _ = db.exec_params(
+        "INSERT INTO fw_record_owners (project_id, record_kind, record_id, owner_id, assigned_s) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project_id, record_kind, record_id) DO UPDATE SET owner_id=excluded.owner_id, assigned_s=excluded.assigned_s",
+        p.view_of(),
+    )?
+}
+
+priv fn persist_account(
+    mut db: bsqlite.Database, a: CrmAccount, is_new: bool, owner_changed: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(a.id.clone()), sql_text(a.project_id.clone()), sql_text(a.name.clone()),
+        sql_text(a.domain_norm.clone()), sql_text(a.industry.clone()), sql_text(a.size_band.clone()),
+        sql_text(a.lifecycle.clone()), sql_text(a.tags_csv.clone()), sql_text(a.owner_id.clone()),
+        sql_int(a.created_s), sql_int(a.updated_s),
+    ]
+    let sql = if is_new {
+        "INSERT INTO fw_accounts (${CRM_ACCOUNT_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
+    } else {
+        "UPDATE fw_accounts SET name=?3, domain_norm=?4, industry=?5, size_band=?6, lifecycle=?7, tags_csv=?8, owner_id=?9, created_s=?10, updated_s=?11 WHERE project_id=?2 AND id=?1"
+    }
+    let _ = db.exec_params(sql, p.view_of())?
+    if owner_changed && !a.owner_id.is_empty() {
+        upsert_owner_row(mut db, a.project_id.clone(), "account", a.id.clone(), a.owner_id.clone(), a.updated_s)?
+    }
+}
+
+pub fn upsert_account(
+    mut db: bsqlite.Database, inp: CrmAccountInput, now_s: i64,
+) -> CrmAccount needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(inp.project_id)?
+    let cl = clean_account_input(inp)?
+    let cur: Option<CrmAccount> = if !cl.id.is_empty() {
+        .Some(get_account(mut db, cl.project_id.clone(), cl.id.clone())?)
+    } else {
+        find_account_by_domain(mut db, cl.project_id.clone(), cl.domain.clone())?
+    }
+    let is_new = cur.is_none()
+    let acc = match cur {
+        .Some(c) => merge_account(c, cl.clone(), now_s)?
+        .None => new_account(cl.clone(), now_s)?
+    }
+    let owner_changed = is_new || !cl.owner_id.is_empty()
+    if find_account_by_domain(mut db, acc.project_id.clone(), acc.domain_norm.clone())? is .Some(other) {
+        if other.id != acc.id { fail crm_err_code(409u16, "domain already belongs to another account") }
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        persist_account(mut db, acc.clone(), is_new, owner_changed)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK")
+            if e is .Constraint { fail crm_err_code(409u16, "domain already belongs to another account") }
+            fail e
+        }
+    }
+    acc
+}
+
+pub fn list_accounts(
+    mut db: bsqlite.Database, project_id: str, lifecycle: str, owner_id: str, tag: str, limit: i64, cursor: str,
+) -> CrmAccountPage needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let sql = "SELECT ${CRM_ACCOUNT_COLS} FROM fw_accounts WHERE project_id = ? AND id > ?"
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(crm_clean_text(cursor, 128u64))]
+    if !lifecycle.trim().is_empty() {
+        sql = "${sql} AND lifecycle = ?"
+        p.push(sql_text(account_lifecycle_str(parse_account_lifecycle(lifecycle)?)))
+    }
+    if !owner_id.trim().is_empty() {
+        sql = "${sql} AND owner_id = ?"
+        p.push(sql_text(crm_norm_owner(owner_id)?))
+    }
+    let t = ascii_lower(crm_clean_text(tag, 48u64))
+    if !t.is_empty() {
+        sql = "${sql} AND instr(',' || tags_csv || ',', ?) > 0"
+        p.push(sql_text(",${t},"))
+    }
+    p.push(sql_int(lim))
+    let rs = db.query_params("${sql} ORDER BY id ASC LIMIT ?", p.view_of())?
+    let out: Vec<CrmAccount> = []
+    for r in rs.rows { out.push(account_from_row(r)) }
+    let next = if out.len().to_i64() == lim { out[out.len() - 1u64].id.clone() } else { "" }
+    CrmAccountPage { ok: true, accounts: out, next_cursor: next }
+}
+
+priv fn member_from_row(r: bsqlite.OutRow) -> CrmAccountMember {
+    CrmAccountMember {
+        contact_id: row_str(r, 0u64), full_name: row_str(r, 1u64), email_norm: row_str(r, 2u64),
+        lifecycle_stage: row_str(r, 3u64), ltv_cents: row_i64(r, 4u64), currency: row_str(r, 5u64),
+        role: row_str(r, 6u64), is_primary: row_i64(r, 7u64) == 1i64,
+    }
+}
+
+priv fn cmp_account_member(a: CrmAccountMember, b: CrmAccountMember) -> std.Ordering {
+    if a.is_primary != b.is_primary { return if a.is_primary { .Less } else { .Greater } }
+    if a.ltv_cents > b.ltv_cents { return .Less }
+    if a.ltv_cents < b.ltv_cents { return .Greater }
+    if a.contact_id < b.contact_id { .Less } else if a.contact_id > b.contact_id { .Greater } else { .Equal }
+}
+
+// Small accounts (the common case) come back in one unsorted JOIN and are
+// ranked and rolled up in memory; only accounts above the member limit pay
+// for the SQL sort plus a separate aggregate.
+pub fn get_account_view(
+    mut db: bsqlite.Database, project_id: str, account_id: str, member_limit: i64,
+) -> CrmAccountView needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let acc = get_account(mut db, project_id, account_id)?
+    let lim = if member_limit <= 0i64 { 100i64 } else if member_limit > 500i64 { 500i64 } else { member_limit }
+    let member_sql = "SELECT c.id, c.full_name, c.email_norm, c.lifecycle_stage, c.ltv_cents, c.currency, l.role, l.is_primary FROM fw_contact_accounts l JOIN fw_contacts c ON c.project_id = l.project_id AND c.id = l.contact_id WHERE l.project_id = ?1 AND l.account_id = ?2"
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(acc.project_id.clone()), sql_text(acc.id.clone()), sql_int(lim + 1i64)]
+    let rs = db.query_params("${member_sql} LIMIT ?3", p.view_of())?
+    let members: Vec<CrmAccountMember> = []
+    let cnt = 0i64
+    let revenue = 0i64
+    let cur_lo = ""
+    let cur_hi = ""
+    for r in rs.rows {
+        let m = member_from_row(r)
+        if cnt == 0i64 || m.currency < cur_lo { cur_lo = m.currency.clone() }
+        if cnt == 0i64 || m.currency > cur_hi { cur_hi = m.currency.clone() }
+        cnt += 1i64
+        revenue += m.ltv_cents
+        members.push(m)
+    }
+    if cnt > lim {
+        let sp: Vec<bsqlite.OwnedVal> = [sql_text(acc.project_id.clone()), sql_text(acc.id.clone()), sql_int(lim)]
+        let top = db.query_params("${member_sql} ORDER BY l.is_primary DESC, c.ltv_cents DESC, c.id ASC LIMIT ?3", sp.view_of())?
+        members = []
+        for r in top.rows { members.push(member_from_row(r)) }
+        let ap: Vec<bsqlite.OwnedVal> = [sql_text(acc.project_id.clone()), sql_text(acc.id.clone())]
+        let agg = db.query_params(
+            "SELECT COUNT(*), COALESCE(SUM(c.ltv_cents), 0), MIN(c.currency), MAX(c.currency) FROM fw_contact_accounts l JOIN fw_contacts c ON c.project_id = l.project_id AND c.id = l.contact_id WHERE l.project_id = ?1 AND l.account_id = ?2",
+            ap.view_of(),
+        )?
+        cnt = row_i64(agg.rows[0u64], 0u64)
+        revenue = row_i64(agg.rows[0u64], 1u64)
+        cur_lo = row_str(agg.rows[0u64], 2u64)
+        cur_hi = row_str(agg.rows[0u64], 3u64)
+    } else {
+        members.sort_by(cmp_account_member)
+    }
+    let fields = load_field_values(mut db, acc.project_id.clone(), "account", acc.id.clone())?
+    CrmAccountView {
+        ok: true, account: acc, contacts: members, contact_count: cnt, revenue_cents: revenue,
+        revenue_currency: if cnt > 0i64 && cur_lo != cur_hi { "mixed" } else { cur_lo }, fields: fields,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contact-to-Company Links (One Primary per Contact, Free-Mail Aware Auto-Link)
+// ---------------------------------------------------------------------------
+
+pub fn list_contact_accounts(
+    mut db: bsqlite.Database, project_id: str, contact_id: str,
+) -> Vec<CrmAccountLink> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    if !contact_exists(mut db, project_id, contact_id)? { fail crm_err_code(404u16, "contact not found for project") }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(contact_id.trim())]
+    let rs = db.query_params(
+        "SELECT l.project_id, l.contact_id, l.account_id, a.name, l.role, l.is_primary, l.created_s FROM fw_contact_accounts l JOIN fw_accounts a ON a.project_id = l.project_id AND a.id = l.account_id WHERE l.project_id = ?1 AND l.contact_id = ?2 ORDER BY l.is_primary DESC, l.created_s ASC, l.account_id ASC",
+        p.view_of(),
+    )?
+    let out: Vec<CrmAccountLink> = []
+    for r in rs.rows {
+        out.push(CrmAccountLink {
+            project_id: row_str(r, 0u64), contact_id: row_str(r, 1u64), account_id: row_str(r, 2u64),
+            account_name: row_str(r, 3u64), role: row_str(r, 4u64), is_primary: row_i64(r, 5u64) == 1i64,
+            created_s: row_i64(r, 6u64),
+        })
+    }
+    out
+}
+
+priv fn write_link(
+    mut db: bsqlite.Database, l: CrmAccountLink, is_new: bool, now_s: i64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(l.project_id.clone()), sql_text(l.contact_id.clone()), sql_text(l.account_id.clone()),
+        sql_text(l.role.clone()), sql_int(if l.is_primary { 1i64 } else { 0i64 }), sql_int(l.created_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_contact_accounts (project_id, contact_id, account_id, role, is_primary, created_s) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(project_id, contact_id, account_id) DO UPDATE SET role=excluded.role, is_primary=excluded.is_primary",
+        p.view_of(),
+    )?
+    if is_new {
+        let meta = std.json.encode(CrmAccountLink { project_id: "", contact_id: "", account_id: l.account_id.clone() })
+        let _ = crm_append_timeline(mut db, l.project_id.clone(), l.contact_id.clone(), "account_linked", "Linked to account ${l.account_name}", meta, now_s)?
+    }
+}
+
+pub fn link_contact_account(
+    mut db: bsqlite.Database, project_id: str, contact_id: str, account_id: str, role: str, is_primary: bool, now_s: i64,
+) -> CrmAccountLink needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    if !contact_exists(mut db, project_id, contact_id)? { fail crm_err_code(404u16, "contact not found for project") }
+    let acc = get_account(mut db, project_id, account_id)?
+    let cid = contact_id.trim()
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(acc.project_id.clone()), sql_text(cid.clone())]
+    let rs = db.query_params("SELECT account_id, is_primary, created_s FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let created: i64 = now_s
+    let is_new = true
+    for r in rs.rows {
+        if row_str(r, 0u64) == acc.id {
+            is_new = false
+            created = row_i64(r, 2u64)
+        } else if is_primary && row_i64(r, 1u64) == 1i64 {
+            fail crm_err_code(409u16, "contact already has a primary account; unlink or demote it first")
+        }
+    }
+    let link = CrmAccountLink {
+        project_id: acc.project_id.clone(), contact_id: cid, account_id: acc.id.clone(), account_name: acc.name.clone(),
+        role: crm_clean_text(role, 64u64), is_primary: is_primary, created_s: created,
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        write_link(mut db, link.clone(), is_new, now_s)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK")
+            if e is .Constraint { fail crm_err_code(409u16, "contact already has a primary account") }
+            fail e
+        }
+    }
+    link
+}
+
+pub fn unlink_contact_account(
+    mut db: bsqlite.Database, project_id: str, contact_id: str, account_id: str, now_s: i64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    if !contact_exists(mut db, project_id, contact_id)? { fail crm_err_code(404u16, "contact not found for project") }
+    let acc = get_account(mut db, project_id, account_id)?
+    let cid = contact_id.trim()
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(acc.project_id.clone()), sql_text(cid.clone()), sql_text(acc.id.clone())]
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<i64, bsqlite.Error> = try {
+        let n = db.exec_params("DELETE FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2 AND account_id = ?3", p.view_of())?
+        if n > 0i64 {
+            let meta = std.json.encode(CrmAccountLink { project_id: "", contact_id: "", account_id: acc.id.clone() })
+            let _ = crm_append_timeline(mut db, acc.project_id.clone(), cid.clone(), "account_unlinked", "Unlinked from account ${acc.name}", meta, now_s)?
+        }
+        .Ok(n)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(n) => {
+            let _ = db.exec("COMMIT")?
+            if n == 0i64 { fail crm_err_code(404u16, "contact is not linked to account") }
+            true
+        }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
+
+pub fn auto_link_contact_by_domain(
+    mut db: bsqlite.Database, project_id: str, contact_id: str, now_s: i64,
+) -> CrmAutoLinkResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let ct = get_contact(mut db, project_id, contact_id)?
+    let domain = crm_email_domain(ct.email_norm)
+    if domain.is_empty() { return CrmAutoLinkResult { ok: true, outcome: "no_email_domain" } }
+    if crm_is_free_mail_domain(domain) {
+        return CrmAutoLinkResult { ok: true, outcome: "free_mail_domain", domain: domain }
+    }
+    let .Some(acc) = find_account_by_domain(mut db, ct.project_id.clone(), domain.clone())? else {
+        return CrmAutoLinkResult { ok: true, outcome: "no_matching_account", domain: domain }
+    }
+    let has_primary = false
+    for l in list_contact_accounts(mut db, ct.project_id.clone(), ct.id.clone())? {
+        if l.account_id == acc.id {
+            return CrmAutoLinkResult { ok: true, outcome: "already_linked", domain: domain, account_id: acc.id }
+        }
+        if l.is_primary { has_primary = true }
+    }
+    let _ = link_contact_account(mut db, ct.project_id.clone(), ct.id.clone(), acc.id.clone(), "", !has_primary, now_s)?
+    CrmAutoLinkResult { ok: true, outcome: "linked", domain: domain, account_id: acc.id }
+}
+
+// ---------------------------------------------------------------------------
+// Record Owners (Operator/Agent Handles over contact|account|deal|ticket)
+// ---------------------------------------------------------------------------
+
+pub fn crm_require_record(
+    mut db: bsqlite.Database, proj: str, kind: CrmRecordKind, rid: str,
+) needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    if !crm_valid_record_id(rid) { fail crm_err("invalid record_id") }
+    if kind == .Contact {
+        if !contact_exists(mut db, proj, rid)? { fail crm_err_code(404u16, "contact not found for project") }
+    } else if kind == .Account {
+        let _ = get_account(mut db, proj, rid)?
+    }
+}
+
+pub fn assign_record_owner(
+    mut db: bsqlite.Database, project_id: str, kind_raw: str, record_id: str, owner_raw: str, now_s: i64,
+) -> CrmRecordOwner needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let proj = project_id.trim()
+    let kind = parse_record_kind(kind_raw)?
+    let owner = crm_norm_owner(owner_raw)?
+    if owner.is_empty() { fail crm_err("owner_id is required") }
+    let rid = record_id.trim()
+    crm_require_record(mut db, proj.clone(), kind, rid.clone())?
+    let k = record_kind_str(kind)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        upsert_owner_row(mut db, proj.clone(), k.clone(), rid.clone(), owner.clone(), now_s)?
+        if kind == .Account {
+            let up: Vec<bsqlite.OwnedVal> = [sql_text(owner.clone()), sql_int(now_s), sql_text(proj.clone()), sql_text(rid.clone())]
+            let _ = db.exec_params("UPDATE fw_accounts SET owner_id = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4", up.view_of())?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+    CrmRecordOwner { project_id: proj, record_kind: k, record_id: rid, owner_id: owner, assigned_s: now_s }
+}
+
+pub fn unassign_record_owner(
+    mut db: bsqlite.Database, project_id: str, kind_raw: str, record_id: str, now_s: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let proj = project_id.trim()
+    let kind = parse_record_kind(kind_raw)?
+    let rid = record_id.trim()
+    crm_require_record(mut db, proj.clone(), kind, rid.clone())?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(record_kind_str(kind)), sql_text(rid.clone())]
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<i64, bsqlite.Error> = try {
+        let n = db.exec_params("DELETE FROM fw_record_owners WHERE project_id = ?1 AND record_kind = ?2 AND record_id = ?3", p.view_of())?
+        if kind == .Account {
+            let up: Vec<bsqlite.OwnedVal> = [sql_int(now_s), sql_text(proj.clone()), sql_text(rid.clone())]
+            let _ = db.exec_params("UPDATE fw_accounts SET owner_id = '', updated_s = ?1 WHERE project_id = ?2 AND id = ?3", up.view_of())?
+        }
+        .Ok(n)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(n) => { let _ = db.exec("COMMIT")?; n > 0i64 }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
+
+pub fn list_owned_records(
+    mut db: bsqlite.Database, project_id: str, owner_raw: str, kind_raw: str, limit: i64,
+) -> Vec<CrmRecordOwner> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let owner = crm_norm_owner(owner_raw)?
+    if owner.is_empty() { fail crm_err("owner_id is required") }
+    let lim = if limit <= 0i64 { 100i64 } else if limit > 500i64 { 500i64 } else { limit }
+    let kind = if kind_raw.trim().is_empty() { "" } else { record_kind_str(parse_record_kind(kind_raw)?) }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(owner), sql_text(kind), sql_int(lim)]
+    let rs = db.query_params(
+        "SELECT project_id, record_kind, record_id, owner_id, assigned_s FROM fw_record_owners WHERE project_id = ?1 AND owner_id = ?2 AND (?3 = '' OR record_kind = ?3) ORDER BY assigned_s DESC, record_id ASC LIMIT ?4",
+        p.view_of(),
+    )?
+    let out: Vec<CrmRecordOwner> = []
+    for r in rs.rows {
+        out.push(CrmRecordOwner {
+            project_id: row_str(r, 0u64), record_kind: row_str(r, 1u64), record_id: row_str(r, 2u64),
+            owner_id: row_str(r, 3u64), assigned_s: row_i64(r, 4u64),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// GDPR / LGPD Forget Hook (Runs Inside forget_contact's Transaction)
+// ---------------------------------------------------------------------------
+
+pub fn forget_contact_accounts(
+    mut db: bsqlite.Database, project_id: str, contact_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
+    let _ = db.exec_params("DELETE FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let _ = db.exec_params("DELETE FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
+    let _ = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
 }

@@ -1,0 +1,502 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Client Records v2 Tests (Accounts, Links, Owners, Custom Fields, Hostile)
+// ---------------------------------------------------------------------------
+
+test "crm accounts: domain upsert dedupe, lifecycle machine and keyset list filters" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_000_000i64
+
+        let a1 = upsert_account(mut crm, CrmAccountInput {
+            project_id: "eddy", name: "Acme Corp", domain: " HTTPS://www.Acme.Example.com/about?x=1 ",
+            industry: "SaaS", size_band: "11-50", tags_csv: "Enterprise,beta", owner_id: "Agent:Closer",
+        }, now_s)?
+        assert a1.id.starts_with("acc_")
+        assert a1.domain_norm == "acme.example.com"
+        assert a1.lifecycle == "prospect"
+        assert a1.owner_id == "agent:closer"
+        assert csv_has_tag(a1.tags_csv, "enterprise")
+
+        // Same domain upserts in place and merges tags; omitted fields keep their values
+        let a1b = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", domain: "acme.example.com", tags_csv: "vip", lifecycle: "customer" }, now_s + 5i64)?
+        assert a1b.id == a1.id && a1b.name == "Acme Corp" && a1b.industry == "SaaS"
+        assert a1b.lifecycle == "customer" && a1b.updated_s == now_s + 5i64
+        assert csv_has_tag(a1b.tags_csv, "vip") && csv_has_tag(a1b.tags_csv, "beta")
+
+        // Lifecycle: customer -> prospect is an invalid transition (409); churned -> customer is a win-back
+        assert can_transition_account(.Prospect, .Customer) && can_transition_account(.Churned, .Prospect)
+        assert !can_transition_account(.Customer, .Prospect)
+        let back = try { let _ = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", id: a1.id.clone(), lifecycle: "prospect" }, now_s + 6i64)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert back == 409u16
+        let bogus = try { let _ = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", id: a1.id.clone(), lifecycle: "lost" }, now_s + 6i64)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert bogus == 400u16
+        let churn = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", id: a1.id.clone(), lifecycle: "churned" }, now_s + 7i64)?
+        assert churn.lifecycle == "churned"
+        let winback = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", id: a1.id.clone(), lifecycle: "customer" }, now_s + 8i64)?
+        assert winback.lifecycle == "customer"
+
+        // Hostile: duplicate domain on a different account is a 409, unknown id is 404, invalid domain/size_band 400
+        let a2 = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Beta Labs", domain: "beta.example.com" }, now_s)?
+        let dup = try { let _ = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", id: a2.id.clone(), domain: "acme.example.com" }, now_s + 9i64)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert dup == 409u16
+        let ghost = try { let _ = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", id: "acc_missing", name: "Ghost" }, now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert ghost == 404u16
+        let bad_dom: Option<CrmAccount> = try upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "X", domain: "not a domain" }, now_s)
+        assert bad_dom is .None
+        let bad_band: Option<CrmAccount> = try upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "X", size_band: "huge" }, now_s)
+        assert bad_band is .None
+        let nameless: Option<CrmAccount> = try upsert_account(mut crm, CrmAccountInput { project_id: "eddy" }, now_s)
+        assert nameless is .None
+
+        // The same domain in another project is a separate account (unique per project only)
+        let other = upsert_account(mut crm, CrmAccountInput { project_id: "stucky", name: "Acme Stucky", domain: "acme.example.com" }, now_s)?
+        assert other.id != a1.id
+
+        // List filters + keyset pagination stay inside the project
+        let _ = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Gamma", domain: "gamma.example.com", tags_csv: "enterprise" }, now_s)?
+        let ent = list_accounts(mut crm, "eddy", "", "", "Enterprise", 50i64, "")?
+        assert ent.accounts.len() == 2u64
+        let cust = list_accounts(mut crm, "eddy", "customer", "", "", 50i64, "")?
+        assert cust.accounts.len() == 1u64 && cust.accounts[0u64].id == a1.id
+        let owned = list_accounts(mut crm, "eddy", "", "agent:closer", "", 50i64, "")?
+        assert owned.accounts.len() == 1u64
+        let p1 = list_accounts(mut crm, "eddy", "", "", "", 2i64, "")?
+        assert p1.accounts.len() == 2u64 && !p1.next_cursor.is_empty()
+        let p2 = list_accounts(mut crm, "eddy", "", "", "", 2i64, p1.next_cursor)?
+        assert p2.accounts.len() == 1u64 && p2.next_cursor.is_empty()
+        assert p2.accounts[0u64].id > p1.accounts[1u64].id
+        let all_stucky = list_accounts(mut crm, "stucky", "", "", "", 50i64, "")?
+        assert all_stucky.accounts.len() == 1u64
+        let bad_life: Option<CrmAccountPage> = try list_accounts(mut crm, "eddy", "lost", "", "", 10i64, "")
+        assert bad_life is .None
+    }
+}
+
+test "crm accounts: links keep one primary, auto-link skips free-mail, view rolls up LTV" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_000_000i64
+
+        let acme = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Acme", domain: "acme.example.com" }, now_s)?
+        let beta = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Beta", domain: "beta.example.com" }, now_s)?
+        let ana = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Ana", email: "ana@acme.example.com" }, now_s)?
+        let bob = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Bob", email: "bob@acme.example.com" }, now_s)?
+        let gina = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Gina", email: "gina@gmail.com" }, now_s)?
+
+        let l1 = link_contact_account(mut crm, "eddy", ana.id.clone(), acme.id.clone(), "Buyer", true, now_s + 1i64)?
+        assert l1.is_primary && l1.role == "Buyer" && l1.account_name == "Acme"
+
+        // Hostile: a second primary for a different account is rejected; a non-primary link is fine
+        let second = try { let _ = link_contact_account(mut crm, "eddy", ana.id.clone(), beta.id.clone(), "", true, now_s + 2i64)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert second == 409u16
+        let _ = link_contact_account(mut crm, "eddy", ana.id.clone(), beta.id.clone(), "Advisor", false, now_s + 2i64)?
+        let links = list_contact_accounts(mut crm, "eddy", ana.id.clone())?
+        assert links.len() == 2u64 && links[0u64].account_id == acme.id && links[0u64].is_primary
+
+        // Re-linking the same pair updates role without duplicating rows or timeline events
+        let _ = link_contact_account(mut crm, "eddy", ana.id.clone(), acme.id.clone(), "Champion", true, now_s + 3i64)?
+        let tp: Vec<bsqlite.OwnedVal> = [sql_text("eddy"), sql_text(ana.id.clone())]
+        let tl = crm.query_params("SELECT COUNT(*) FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2 AND kind = 'account_linked'", tp.view_of())?
+        assert row_i64(tl.rows[0u64], 0u64) == 2i64
+
+        // Auto-link by business email domain; free-mail and already-linked are skipped with an outcome
+        let auto_bob = auto_link_contact_by_domain(mut crm, "eddy", bob.id.clone(), now_s + 4i64)?
+        assert auto_bob.outcome == "linked" && auto_bob.account_id == acme.id && auto_bob.domain == "acme.example.com"
+        let auto_gina = auto_link_contact_by_domain(mut crm, "eddy", gina.id.clone(), now_s + 4i64)?
+        assert auto_gina.outcome == "free_mail_domain"
+        let auto_again = auto_link_contact_by_domain(mut crm, "eddy", bob.id.clone(), now_s + 5i64)?
+        assert auto_again.outcome == "already_linked"
+        assert crm_is_free_mail_domain("proton.me") && crm_is_free_mail_domain("outlook.com") && !crm_is_free_mail_domain("acme.example.com")
+        let bob_links = list_contact_accounts(mut crm, "eddy", bob.id.clone())?
+        assert bob_links.len() == 1u64 && bob_links[0u64].is_primary
+
+        // Account view: linked contacts + SUM(ltv_cents) rollup
+        let _ = record_revenue_event(mut crm, "eddy", ana.id.clone(), "stripe", "evt_acc_1", 12000i64, "USD", "paid", now_s + 6i64)?
+        let _ = record_revenue_event(mut crm, "eddy", bob.id.clone(), "stripe", "evt_acc_2", 3000i64, "USD", "paid", now_s + 6i64)?
+        let view = get_account_view(mut crm, "eddy", acme.id.clone(), 0i64)?
+        assert view.contact_count == 2i64 && view.revenue_cents == 15000i64 && view.revenue_currency == "USD"
+        assert view.contacts[0u64].contact_id == ana.id && view.contacts[0u64].role == "Champion"
+        let capped = get_account_view(mut crm, "eddy", acme.id.clone(), 1i64)?
+        assert capped.contacts.len() == 1u64 && capped.contact_count == 2i64 && capped.revenue_cents == 15000i64 && capped.revenue_currency == "USD"
+        let beta_view = get_account_view(mut crm, "eddy", beta.id.clone(), 0i64)?
+        assert beta_view.contact_count == 1i64 && beta_view.revenue_cents == 12000i64
+        let _ = link_contact_account(mut crm, "eddy", gina.id.clone(), beta.id.clone(), "Buyer", true, now_s + 6i64)?
+        let _ = record_revenue_event(mut crm, "eddy", gina.id.clone(), "stripe", "evt_acc_3", 500i64, "EUR", "paid", now_s + 6i64)?
+        let gp: Vec<bsqlite.OwnedVal> = [sql_text("eddy"), sql_text(gina.id.clone())]
+        let _ = crm.exec_params("UPDATE fw_contacts SET currency = 'EUR' WHERE project_id = ?1 AND id = ?2", gp.view_of())?
+        let mixed_view = get_account_view(mut crm, "eddy", beta.id.clone(), 0i64)?
+        assert mixed_view.contact_count == 2i64 && mixed_view.revenue_cents == 12500i64 && mixed_view.revenue_currency == "mixed"
+        assert mixed_view.contacts[0u64].contact_id == gina.id && mixed_view.contacts[1u64].contact_id == ana.id
+        assert unlink_contact_account(mut crm, "eddy", gina.id.clone(), beta.id.clone(), now_s + 6i64)?
+
+        // Unlink appends a timeline event; unlinking a missing pair is a 404
+        assert unlink_contact_account(mut crm, "eddy", ana.id.clone(), beta.id.clone(), now_s + 7i64)?
+        let again = try { let _ = unlink_contact_account(mut crm, "eddy", ana.id.clone(), beta.id.clone(), now_s + 8i64)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert again == 404u16
+        let tu = crm.query_params("SELECT COUNT(*) FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2 AND kind = 'account_unlinked'", tp.view_of())?
+        assert row_i64(tu.rows[0u64], 0u64) == 1i64
+        let empty_view = get_account_view(mut crm, "eddy", beta.id.clone(), 0i64)?
+        assert empty_view.contact_count == 0i64 && empty_view.revenue_cents == 0i64 && empty_view.revenue_currency == ""
+    }
+}
+
+test "crm accounts: owners assign, list by handle and unassign with record checks" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_000_000i64
+        let acme = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Acme", domain: "acme.example.com" }, now_s)?
+        let ana = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Ana", email: "ana@acme.example.com" }, now_s)?
+
+        let o1 = assign_record_owner(mut crm, "eddy", "account", acme.id.clone(), "Operator.Maria", now_s + 1i64)?
+        assert o1.owner_id == "operator.maria" && o1.record_kind == "account"
+        assert get_account(mut crm, "eddy", acme.id.clone())?.owner_id == "operator.maria"
+        let _ = assign_record_owner(mut crm, "eddy", "contact", ana.id.clone(), "operator.maria", now_s + 2i64)?
+        let _ = assign_record_owner(mut crm, "eddy", "deal", "deal_123", "operator.maria", now_s + 3i64)?
+        let mine = list_owned_records(mut crm, "eddy", "OPERATOR.MARIA", "", 0i64)?
+        assert mine.len() == 3u64 && mine[0u64].record_kind == "deal"
+        let mine_contacts = list_owned_records(mut crm, "eddy", "operator.maria", "contact", 0i64)?
+        assert mine_contacts.len() == 1u64 && mine_contacts[0u64].record_id == ana.id
+
+        // Reassign replaces (PK is project+kind+id); upsert_account owner change is mirrored into fw_record_owners
+        let _ = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", id: acme.id.clone(), owner_id: "agent:closer" }, now_s + 4i64)?
+        let closer = list_owned_records(mut crm, "eddy", "agent:closer", "account", 0i64)?
+        assert closer.len() == 1u64 && closer[0u64].record_id == acme.id
+        assert list_owned_records(mut crm, "eddy", "operator.maria", "account", 0i64)?.len() == 0u64
+
+        // Hostile: bad kind, email-like handle, missing record, injection-shaped record id
+        let bad_kind: Option<CrmRecordOwner> = try assign_record_owner(mut crm, "eddy", "invoice", acme.id.clone(), "agent:closer", now_s)
+        assert bad_kind is .None
+        let email_owner: Option<CrmRecordOwner> = try assign_record_owner(mut crm, "eddy", "account", acme.id.clone(), "maria@example.com", now_s)
+        assert email_owner is .None
+        let missing = try { let _ = assign_record_owner(mut crm, "eddy", "contact", "cnt_missing", "agent:closer", now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert missing == 404u16
+        let inj = try { let _ = assign_record_owner(mut crm, "eddy", "deal", "x' OR '1'='1", "agent:closer", now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert inj == 400u16
+        let no_owner: Option<CrmRecordOwner> = try assign_record_owner(mut crm, "eddy", "deal", "deal_9", "", now_s)
+        assert no_owner is .None
+
+        assert unassign_record_owner(mut crm, "eddy", "account", acme.id.clone(), now_s + 5i64)?
+        assert get_account(mut crm, "eddy", acme.id.clone())?.owner_id == ""
+        assert !unassign_record_owner(mut crm, "eddy", "account", acme.id.clone(), now_s + 6i64)?
+    }
+}
+
+test "crm accounts: custom field defs and strict typed value validation with caps" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_000_000i64
+        let acme = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Acme", domain: "acme.example.com" }, now_s)?
+        let aid = acme.id.clone()
+
+        let d_tier = define_custom_field(mut crm, "eddy", "account", "Tier", "", "enum", "gold, silver ,gold,bronze", false, now_s)?
+        assert d_tier.key == "tier" && d_tier.label == "tier" && d_tier.options_csv == "gold,silver,bronze"
+        let _ = define_custom_field(mut crm, "eddy", "account", "seats", "Seats", "number", "", false, now_s)?
+        let _ = define_custom_field(mut crm, "eddy", "account", "renewal_date", "Renewal", "date", "", false, now_s)?
+        let _ = define_custom_field(mut crm, "eddy", "account", "nps_ok", "NPS ok", "bool", "", false, now_s)?
+        let _ = define_custom_field(mut crm, "eddy", "account", "notes", "Notes", "text", "", true, now_s)?
+        assert list_custom_field_defs(mut crm, "eddy", "account")?.len() == 5u64
+
+        let _ = set_custom_field_value(mut crm, "eddy", "account", aid.clone(), "tier", "gold", now_s)?
+        let _ = set_custom_field_value(mut crm, "eddy", "account", aid.clone(), "seats", "-12.5", now_s)?
+        let _ = set_custom_field_value(mut crm, "eddy", "account", aid.clone(), "renewal_date", "2028-02-29", now_s)?
+        let _ = set_custom_field_value(mut crm, "eddy", "account", aid.clone(), "nps_ok", "Yes", now_s)?
+        let vals = set_custom_field_value(mut crm, "eddy", "account", aid.clone(), "notes", "Renewal owner is finance", now_s)?
+        assert vals.len() == 5u64
+        assert vals[1u64].key == "nps_ok" && vals[1u64].value_text == "true" && vals[1u64].field_type == "bool"
+
+        // Hostile: unknown key, wrong types, enum outside options, impossible dates, oversize, required clear
+        let checks: Vec<(str, str)> = [
+            ("unknown_key", "x"), ("tier", "platinum"), ("tier", "Gold"), ("seats", "12abc"), ("seats", "1e9"),
+            ("seats", "."), ("seats", "-"), ("renewal_date", "2027-02-29"), ("renewal_date", "2027-13-01"),
+            ("renewal_date", "27-01-01"), ("nps_ok", "maybe"), ("notes", ""),
+        ]
+        for (k, v) in checks {
+            let r: Option<Vec<CrmFieldValue>> = try set_custom_field_value(mut crm, "eddy", "account", aid.clone(), k, v, now_s)
+            assert r is .None
+        }
+        let big = std.bytes.Bytes.with_capacity(1100u64)
+        for _ in 0u64..1025u64 { big.push_byte('a') }
+        let oversize = try { let _ = set_custom_field_value(mut crm, "eddy", "account", aid.clone(), "notes", std.bytes.Bytes.into_str_lossy(move big), now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert oversize == 400u16
+
+        // Clearing an optional field deletes the value; values only exist for defined record kinds
+        let cleared = set_custom_field_value(mut crm, "eddy", "account", aid.clone(), "seats", "  ", now_s)?
+        assert cleared.len() == 4u64
+        let wrong_kind: Option<Vec<CrmFieldValue>> = try set_custom_field_value(mut crm, "eddy", "contact", aid.clone(), "tier", "gold", now_s)
+        assert wrong_kind is .None
+
+        // Def hardening: bad slug/type/options, type change with live values is 409, retyping unused is ok
+        let bad_defs: Vec<(str, str, str)> = [
+            ("bad key", "text", ""), ("", "text", ""), ("k;drop", "text", ""), ("ok_key", "json", ""), ("ok_key", "enum", " , "),
+            ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "text", ""),
+        ]
+        for (k, t, o) in bad_defs {
+            let r: Option<CrmFieldDef> = try define_custom_field(mut crm, "eddy", "account", k, "", t, o, false, now_s)
+            assert r is .None
+        }
+        let retype = try { let _ = define_custom_field(mut crm, "eddy", "account", "tier", "", "text", "", false, now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert retype == 409u16
+        let reopt = try { let _ = define_custom_field(mut crm, "eddy", "account", "tier", "", "enum", "gold", false, now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert reopt == 409u16
+        let relabel = define_custom_field(mut crm, "eddy", "account", "tier", "Plan tier", "enum", "gold,silver,bronze", false, now_s + 1i64)?
+        assert relabel.label == "Plan tier" && relabel.created_s == now_s
+        let seats_text = define_custom_field(mut crm, "eddy", "account", "seats", "", "text", "", false, now_s)?
+        assert seats_text.field_type == "text"
+
+        // Cap: 100 defs per (project, kind); redefining an existing key at the cap still works
+        for i in 5u64..100u64 {
+            let _ = define_custom_field(mut crm, "eddy", "account", "f_${i}", "", "text", "", false, now_s)?
+        }
+        let over = try { let _ = define_custom_field(mut crm, "eddy", "account", "f_overflow", "", "text", "", false, now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert over == 409u16
+        let _ = define_custom_field(mut crm, "eddy", "account", "f_5", "Five", "text", "", false, now_s)?
+        let _ = define_custom_field(mut crm, "eddy", "contact", "f_overflow", "", "text", "", false, now_s)?
+        let _ = define_custom_field(mut crm, "stucky", "account", "f_overflow", "", "text", "", false, now_s)?
+    }
+}
+
+test "crm accounts hostile: cross-project 404s, sql injection stays data, gdpr forget erases links and values" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_000_000i64
+        let acme = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Acme'); DROP TABLE fw_accounts;--", domain: "acme.example.com", tags_csv: "a' OR 1=1" }, now_s)?
+        let ana = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Ana", email: "ana@acme.example.com" }, now_s)?
+        let mallory = upsert_contact(mut crm, CrmContactInput { project_id: "stucky", full_name: "Mallory", email: "mallory@acme.example.com" }, now_s)?
+        let stucky_acc = upsert_account(mut crm, CrmAccountInput { project_id: "stucky", name: "Stucky Co", domain: "stucky.example.com" }, now_s)?
+
+        // Injection payloads are stored verbatim and never alter the schema or filters
+        assert get_account(mut crm, "eddy", acme.id.clone())?.name == "Acme'); DROP TABLE fw_accounts;--"
+        assert list_accounts(mut crm, "eddy", "", "", "x' OR '1'='1", 50i64, "")?.accounts.len() == 0u64
+        assert list_accounts(mut crm, "eddy", "", "", "", 50i64, "zzz' OR 1=1 --")?.accounts.len() == 0u64
+        let inj_key: Option<CrmFieldDef> = try define_custom_field(mut crm, "eddy", "account", "k'); DROP TABLE x;--", "", "text", "", false, now_s)
+        assert inj_key is .None
+        let inj_owner: Option<CrmAccountPage> = try list_accounts(mut crm, "eddy", "", "' OR 1=1 --", "", 50i64, "")
+        assert inj_owner is .None
+
+        // Cross-project: every read/write on another project's contact or account is a 404
+        let x1 = try { let _ = link_contact_account(mut crm, "eddy", mallory.id.clone(), acme.id.clone(), "", false, now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert x1 == 404u16
+        let x2 = try { let _ = link_contact_account(mut crm, "eddy", ana.id.clone(), stucky_acc.id.clone(), "", false, now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert x2 == 404u16
+        let x3 = try { let _ = get_account_view(mut crm, "stucky", acme.id.clone(), 0i64)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert x3 == 404u16
+        let x4 = try { let _ = assign_record_owner(mut crm, "stucky", "account", acme.id.clone(), "agent:x", now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert x4 == 404u16
+        let x5 = try { let _ = assign_record_owner(mut crm, "eddy", "contact", mallory.id.clone(), "agent:x", now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert x5 == 404u16
+        let _ = define_custom_field(mut crm, "eddy", "contact", "plan", "", "text", "", false, now_s)?
+        let x6 = try { let _ = set_custom_field_value(mut crm, "eddy", "contact", mallory.id.clone(), "plan", "pro", now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert x6 == 404u16
+        let x7 = try { let _ = upsert_account(mut crm, CrmAccountInput { project_id: "stucky", id: acme.id.clone(), name: "Hijack" }, now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert x7 == 404u16
+        let x8 = try { let _ = list_contact_accounts(mut crm, "stucky", ana.id.clone())?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert x8 == 404u16
+        let x9 = try { let _ = auto_link_contact_by_domain(mut crm, "eddy", mallory.id.clone(), now_s)?; 0u16 } catch { CrmError { code, .. } => code, _ => 1u16 }
+        assert x9 == 404u16
+        assert get_account(mut crm, "eddy", acme.id.clone())?.name != "Hijack"
+
+        // GDPR forget erases the contact's links, owner rows and field values but keeps the account
+        let _ = link_contact_account(mut crm, "eddy", ana.id.clone(), acme.id.clone(), "Buyer", true, now_s)?
+        let _ = assign_record_owner(mut crm, "eddy", "contact", ana.id.clone(), "agent:closer", now_s)?
+        let _ = set_custom_field_value(mut crm, "eddy", "contact", ana.id.clone(), "plan", "pro", now_s)?
+        let _ = forget_contact(mut crm, "eddy", ana.id.clone(), now_s + 10i64)?
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(ana.id.clone())]
+        let left = crm.query_params(
+            "SELECT (SELECT COUNT(*) FROM fw_contact_accounts WHERE contact_id = ?1) + (SELECT COUNT(*) FROM fw_record_owners WHERE record_id = ?1) + (SELECT COUNT(*) FROM fw_custom_field_values WHERE record_id = ?1)",
+            p.view_of(),
+        )?
+        assert row_i64(left.rows[0u64], 0u64) == 0i64
+        let view = get_account_view(mut crm, "eddy", acme.id.clone(), 0i64)?
+        assert view.contact_count == 0i64 && view.revenue_cents == 0i64
+    }
+}
+
+test "crm accounts http routes and stdio mcp tools round-trip with project header guard" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let server = build_freewill_mcp_server()
+        let now_val = now_ms()
+        let cache = ServerCache {}
+
+        let tools: Vec<bloodkit.mcp.McpTool> = []
+        push_tools_crm_accounts(mut tools)
+        assert tools.len() == 7u64
+        for t in tools {
+            assert !t.money_gated
+            assert t.name.starts_with("freewill.crm_account_") || t.name.starts_with("freewill.crm_owner_") || t.name.starts_with("freewill.crm_field_")
+        }
+
+        let up = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/accounts", query: "", project_header: "eddy",
+            body: "{\"name\":\"Acme\",\"domain\":\"acme.example.com\",\"lifecycle\":\"customer\"}",
+        }, now_val)
+        assert up.status == 200u16
+        let aid = std.json.Cursor.new(up.body).field("account")?.field("id")?.as_str()?
+        assert aid.starts_with("acc_")
+
+        let ct = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/contacts", query: "", project_header: "eddy", body: "{\"full_name\":\"Ana\",\"email\":\"ana@acme.example.com\"}",
+        }, now_val)
+        let cid = std.json.Cursor.new(ct.body).field("contact")?.field("id")?.as_str()?
+        assert cid.starts_with("cnt_")
+
+        let auto = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/accounts/link", query: "", project_header: "eddy", body: "{\"contact_id\":\"${cid}\",\"auto\":true}",
+        }, now_val)
+        assert auto.status == 200u16 && auto.body.contains("\"outcome\":\"linked\"")
+
+        let view = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/accounts", query: "id=${aid}", project_header: "eddy", body: "" }, now_val)
+        assert view.status == 200u16 && view.body.contains("\"contact_count\":1") && view.body.contains(cid)
+        let by_contact = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/accounts/by-contact", query: "contact_id=${cid}", project_header: "eddy", body: "" }, now_val)
+        assert by_contact.status == 200u16 && by_contact.body.contains(aid)
+
+        // Header guard: a conflicting body project is 403; another project's header sees 404
+        let conflict = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/owners", query: "", project_header: "eddy",
+            body: "{\"project_id\":\"stucky\",\"record_kind\":\"account\",\"record_id\":\"${aid}\",\"owner_id\":\"agent:x\"}",
+        }, now_val)
+        assert conflict.status == 403u16
+        let cross = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/accounts", query: "id=${aid}", project_header: "stucky", body: "" }, now_val)
+        assert cross.status == 404u16
+        let cross_field = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/fields", query: "record_kind=account&record_id=${aid}", project_header: "stucky", body: "" }, now_val)
+        assert cross_field.status == 404u16
+
+        let own = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/owners", query: "", project_header: "eddy", body: "{\"record_kind\":\"account\",\"record_id\":\"${aid}\",\"owner_id\":\"agent:closer\"}",
+        }, now_val)
+        assert own.status == 200u16
+        let owned = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/owners", query: "owner_id=agent:closer", project_header: "eddy", body: "" }, now_val)
+        assert owned.status == 200u16 && owned.body.contains(aid)
+
+        let def = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/fields/defs", query: "", project_header: "eddy", body: "{\"record_kind\":\"account\",\"key\":\"tier\",\"field_type\":\"enum\",\"options_csv\":\"gold,silver\"}",
+        }, now_val)
+        assert def.status == 200u16
+        let bad_val = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/fields", query: "", project_header: "eddy", body: "{\"record_kind\":\"account\",\"record_id\":\"${aid}\",\"key\":\"tier\",\"value\":\"platinum\"}",
+        }, now_val)
+        assert bad_val.status == 400u16
+        let unknown_route = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "DELETE", path: "/api/crm/accounts", query: "", project_header: "eddy", body: "" }, now_val)
+        assert unknown_route.status == 404u16 || unknown_route.status == 405u16
+
+        // MCP: list exposes the 7 tools; calls round-trip through dispatch_mcp_crm
+        let .Some(list_resp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else { assert false; return }
+        assert list_resp.contains("\"freewill.crm_account_upsert\"") && list_resp.contains("\"freewill.crm_field_set\"")
+        let .Some(r1) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(2i64, "freewill.crm_field_set", "{\"project_id\":\"eddy\",\"record_kind\":\"account\",\"record_id\":\"${aid}\",\"key\":\"tier\",\"value\":\"gold\"}")) else { assert false; return }
+        let (ok1, txt1) = mcp_extract_result(r1)
+        assert ok1 && txt1.contains("gold")
+        let .Some(r2) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(3i64, "freewill.crm_account_get", "{\"project_id\":\"eddy\",\"account_id\":\"${aid}\"}")) else { assert false; return }
+        let (ok2, txt2) = mcp_extract_result(r2)
+        assert ok2 && txt2.contains("\"tier\"") && txt2.contains(cid)
+        let .Some(r3) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(4i64, "freewill.crm_owner_list", "{\"project_id\":\"stucky\",\"owner_id\":\"agent:closer\"}")) else { assert false; return }
+        let (ok3, txt3) = mcp_extract_result(r3)
+        assert ok3 && !txt3.contains(aid)
+        let .Some(r4) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(5i64, "freewill.crm_account_link", "{\"project_id\":\"stucky\",\"contact_id\":\"${cid}\",\"account_id\":\"${aid}\"}")) else { assert false; return }
+        let (ok4, _) = mcp_extract_result(r4)
+        assert !ok4
+        let .Some(r5) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(6i64, "freewill.crm_field_define", "{\"project_id\":\"eddy\",\"record_kind\":\"account\",\"key\":\"x;y\",\"field_type\":\"text\"}")) else { assert false; return }
+        let (ok5, _) = mcp_extract_result(r5)
+        assert !ok5
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hot-Path Bench (Fixed Seed: 500 Accounts, 2000 Contacts, 5-Run Medians)
+// ---------------------------------------------------------------------------
+
+priv fn bench_median(mut xs: Vec<f64>) -> f64 {
+    for i in 1u64..xs.len() {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            let t = xs[j]
+            xs[j] = xs[j - 1u64]
+            xs[j - 1u64] = t
+            j -= 1u64
+        }
+    }
+    xs[xs.len() / 2u64]
+}
+
+priv fn bench_seed_accounts(
+    mut crm: bsqlite.Database, proj: str, now_s: i64,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let _ = define_custom_field(mut crm, proj.clone(), "account", "tier", "", "enum", "gold,silver,bronze", false, now_s)?
+    let ids: Vec<str> = []
+    for i in 0i64..500i64 {
+        let a = upsert_account(mut crm, CrmAccountInput {
+            project_id: proj.clone(), name: "Bench ${i}", domain: "bench${i}.example.com",
+            lifecycle: if i % 3i64 == 0i64 { "customer" } else { "prospect" }, owner_id: "agent:owner${i % 5i64}",
+            tags_csv: if i % 2i64 == 0i64 { "enterprise" } else { "smb" },
+        }, now_s)?
+        let _ = set_custom_field_value(mut crm, proj.clone(), "account", a.id.clone(), "tier", if i % 2i64 == 0i64 { "gold" } else { "silver" }, now_s)?
+        ids.push(a.id)
+    }
+    let _ = crm.exec("BEGIN IMMEDIATE")?
+    for i in 0i64..2000i64 {
+        let cid = "cnt_bench_${i}"
+        let cp: Vec<bsqlite.OwnedVal> = [sql_text(cid.clone()), sql_text(proj.clone()), sql_text("Contact ${i}"), sql_text("c${i}@bench${i % 500i64}.example.com"), sql_int(1000i64 + i * 7i64), sql_int(now_s)]
+        let _ = crm.exec_params("INSERT INTO fw_contacts (id, project_id, full_name, email_norm, ltv_cents, created_s, updated_s) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)", cp.view_of())?
+        let lp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid), sql_text(ids[(i % 500i64).to_u64()].clone()), sql_int(if i < 500i64 { 1i64 } else { 0i64 }), sql_int(now_s)]
+        let _ = crm.exec_params("INSERT INTO fw_contact_accounts (project_id, contact_id, account_id, role, is_primary, created_s) VALUES (?1, ?2, ?3, '', ?4, ?5)", lp.view_of())?
+    }
+    let _ = crm.exec("COMMIT")?
+    ids
+}
+
+test "crm accounts perf: account view, owner list and link churn at 500 accounts / 2000 contacts" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_750_000_000i64
+        let ids = bench_seed_accounts(mut crm, "bench", now_s)?
+        let check = get_account_view(mut crm, "bench", ids[7u64].clone(), 0i64)?
+        assert check.contact_count == 4i64 && check.fields.len() == 1u64
+        assert check.revenue_cents == (1000i64 + 7i64 * 7i64) + (1000i64 + 507i64 * 7i64) + (1000i64 + 1007i64 * 7i64) + (1000i64 + 1507i64 * 7i64)
+
+        let view_runs: Vec<f64> = []
+        let list_runs: Vec<f64> = []
+        let link_runs: Vec<f64> = []
+        for _ in 0u64..5u64 {
+            let t0 = std.sys.Clock.wall().ns
+            for k in 0u64..ids.len() { let _ = get_account_view(mut crm, "bench", ids[k].clone(), 0i64)? }
+            view_runs.push((std.sys.Clock.wall().ns - t0).to_f64() / 500000.0)
+
+            let t1 = std.sys.Clock.wall().ns
+            for o in 0i64..5i64 {
+                let cursor = ""
+                let pages = 0i64
+                while pages < 10i64 {
+                    let pg = list_accounts(mut crm, "bench", "", "agent:owner${o}", "", 50i64, cursor)?
+                    pages += 1i64
+                    if pg.next_cursor.is_empty() { break }
+                    cursor = pg.next_cursor
+                }
+                let _ = list_owned_records(mut crm, "bench", "agent:owner${o}", "account", 200i64)?
+            }
+            list_runs.push((std.sys.Clock.wall().ns - t1).to_f64() / 5000.0)
+
+            let t2 = std.sys.Clock.wall().ns
+            for i in 0u64..50u64 {
+                let _ = link_contact_account(mut crm, "bench", "cnt_bench_${i}", ids[499u64 - i].clone(), "bench", false, now_s)?
+                let _ = unlink_contact_account(mut crm, "bench", "cnt_bench_${i}", ids[499u64 - i].clone(), now_s)?
+            }
+            link_runs.push((std.sys.Clock.wall().ns - t2).to_f64() / 100000.0)
+        }
+        let view_us = bench_median(mut view_runs)
+        let list_us = bench_median(mut list_runs)
+        let link_us = bench_median(mut link_runs)
+        std.sys.Stdio.eprintln("crm_accounts_bench view_us=${round4(view_us)} owner_list_us=${round4(list_us)} link_us=${round4(link_us)}")
+        assert view_us > 0.0 && view_us < 250000.0
+        assert list_us > 0.0 && link_us > 0.0
+    }
+}

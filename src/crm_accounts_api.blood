@@ -1,0 +1,541 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Client Records v2 HTTP Routes & Stdio MCP Tools (Accounts, Owners, Fields)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAccountResp {
+    pub ok: bool = true
+    pub account: CrmAccount
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAccountLinkResp {
+    pub ok: bool = true
+    pub link: CrmAccountLink
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmAccountLinksResp {
+    pub ok: bool = true
+    pub contact_id: str
+    pub links: Vec<CrmAccountLink>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmOkResp {
+    pub ok: bool = true
+    pub changed: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmOwnerResp {
+    pub ok: bool = true
+    pub owner: CrmRecordOwner
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmOwnedResp {
+    pub ok: bool = true
+    pub owner_id: str
+    pub records: Vec<CrmRecordOwner>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmFieldDefResp {
+    pub ok: bool = true
+    pub def: CrmFieldDef
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmFieldDefsResp {
+    pub ok: bool = true
+    pub record_kind: str
+    pub defs: Vec<CrmFieldDef>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmFieldValuesResp {
+    pub ok: bool = true
+    pub record_kind: str
+    pub record_id: str
+    pub fields: Vec<CrmFieldValue>
+}
+
+// ---------------------------------------------------------------------------
+// Typed Custom Fields (Capped Definitions, Strict Value Validation)
+// ---------------------------------------------------------------------------
+
+const CRM_FIELD_DEFS_PER_KIND_MAX: i64 = 100i64
+const CRM_FIELD_VALUE_MAX_BYTES: u64 = 1024u64
+const CRM_ENUM_OPTIONS_MAX: u64 = 50u64
+
+@derive(Eq, Show)
+pub enum CrmFieldType {
+    Text,
+    Number,
+    Bool,
+    Date,
+    Enum,
+}
+
+pub fn parse_field_type(raw: str) -> CrmFieldType fails { CrmError } {
+    match ascii_lower(raw.trim()) {
+        "text" => .Text
+        "number" => .Number
+        "bool" => .Bool
+        "date" => .Date
+        "enum" => .Enum
+        _ => fail crm_err("invalid field_type (expected text|number|bool|date|enum)")
+    }
+}
+
+pub fn field_type_str(t: CrmFieldType) -> str {
+    match t {
+        .Text => "text"
+        .Number => "number"
+        .Bool => "bool"
+        .Date => "date"
+        .Enum => "enum"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmFieldDef {
+    pub project_id: str
+    pub record_kind: str
+    pub key: str
+    pub label: str = ""
+    pub field_type: str = "text"
+    pub options_csv: str = ""
+    pub required: bool = false
+    pub created_s: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmFieldValue {
+    pub key: str
+    pub value_text: str = ""
+    pub field_type: str = "text"
+    pub updated_s: i64 = 0i64
+}
+
+pub fn crm_norm_field_key(raw: str) -> str fails { CrmError } {
+    let s = ascii_lower(raw.trim())
+    if s.is_empty() || s.len() > 48u64 { fail crm_err("custom field key must match [a-z0-9_]{1,48}") }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !(crm_is_slug_byte(b) || b == '_') { fail crm_err("custom field key must match [a-z0-9_]{1,48}") }
+    }
+    s
+}
+
+priv fn crm_digits_val(s: str, from: u64, to: u64) -> i64 {
+    let v: i64 = 0i64
+    for i in from..to {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return -1i64 }
+        v = v * 10i64 + (b - '0').to_i64()
+    }
+    v
+}
+
+priv fn crm_valid_date(s: str) -> bool {
+    if s.len() != 10u64 || s.byte(4u64) != '-' || s.byte(7u64) != '-' { return false }
+    let y = crm_digits_val(s, 0u64, 4u64)
+    let m = crm_digits_val(s, 5u64, 7u64)
+    let d = crm_digits_val(s, 8u64, 10u64)
+    if y < 1i64 || m < 1i64 || m > 12i64 || d < 1i64 { return false }
+    let leap = (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+    let max_d = if m == 2i64 { if leap { 29i64 } else { 28i64 } }
+        else if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 { 30i64 }
+        else { 31i64 }
+    d <= max_d
+}
+
+priv fn crm_valid_number(s: str) -> bool {
+    if s.is_empty() || s.len() > 32u64 || s.ends_with(".") { return false }
+    let start: u64 = if s.byte(0u64) == '-' { 1u64 } else { 0u64 }
+    let digits: u64 = 0u64
+    let dots: u64 = 0u64
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == '.' {
+            if digits == 0u64 { return false }
+            dots += 1u64
+        } else if b >= '0' && b <= '9' {
+            digits += 1u64
+        } else {
+            return false
+        }
+    }
+    digits > 0u64 && dots <= 1u64
+}
+
+priv fn crm_norm_enum_options(raw: str) -> str fails { CrmError } {
+    let seen: Vec<str> = []
+    for part in raw.split(",") {
+        let o = crm_clean_text(part, 200u64)
+        if o.is_empty() { continue }
+        if o.len() > 64u64 { fail crm_err("enum option too long (max 64)") }
+        if !crm_str_in(seen.view_of(), o) { seen.push(o) }
+    }
+    if seen.is_empty() { fail crm_err("enum field requires options_csv") }
+    if seen.len() > CRM_ENUM_OPTIONS_MAX { fail crm_err("too many enum options (max 50)") }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..seen.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(seen[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn crm_validate_field_value(def: CrmFieldDef, raw: str) -> str fails { CrmError } {
+    if raw.len() > CRM_FIELD_VALUE_MAX_BYTES { fail crm_err("custom field value too large (max 1024 bytes)") }
+    let v = crm_clean_text(raw, CRM_FIELD_VALUE_MAX_BYTES)
+    if v.is_empty() { return "" }
+    match parse_field_type(def.field_type)? {
+        .Text => v
+        .Number => if crm_valid_number(v) { v } else { fail crm_err("custom field ${def.key} expects a number") }
+        .Date => if crm_valid_date(v) { v } else { fail crm_err("custom field ${def.key} expects a date YYYY-MM-DD") }
+        .Bool => {
+            let b = ascii_lower(v)
+            if b == "true" || b == "1" || b == "yes" { return "true" }
+            if b == "false" || b == "0" || b == "no" { return "false" }
+            fail crm_err("custom field ${def.key} expects a bool")
+        }
+        .Enum => {
+            for opt in def.options_csv.split(",") {
+                if opt == v { return v }
+            }
+            fail crm_err("custom field ${def.key} value is not one of its enum options")
+        }
+    }
+}
+
+priv fn def_from_row(r: bsqlite.OutRow) -> CrmFieldDef {
+    CrmFieldDef {
+        project_id: row_str(r, 0u64), record_kind: row_str(r, 1u64), key: row_str(r, 2u64), label: row_str(r, 3u64),
+        field_type: row_str(r, 4u64), options_csv: row_str(r, 5u64), required: row_i64(r, 6u64) == 1i64,
+        created_s: row_i64(r, 7u64),
+    }
+}
+
+priv fn find_field_def(
+    mut db: bsqlite.Database, proj: str, kind: str, key: str,
+) -> Option<CrmFieldDef> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(kind), sql_text(key)]
+    let rs = db.query_params(
+        "SELECT project_id, record_kind, key, label, field_type, options_csv, required, created_s FROM fw_custom_field_defs WHERE project_id = ?1 AND record_kind = ?2 AND key = ?3 LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(def_from_row(rs.rows[0u64])) }
+}
+
+priv fn count_rows(
+    mut db: bsqlite.Database, sql: str, p: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(sql, p)?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+pub fn define_custom_field(
+    mut db: bsqlite.Database, project_id: str, kind_raw: str, key_raw: str, label: str, type_raw: str, options_csv: str, required: bool, now_s: i64,
+) -> CrmFieldDef needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let proj = project_id.trim()
+    let kind = record_kind_str(parse_record_kind(kind_raw)?)
+    let key = crm_norm_field_key(key_raw)?
+    let ft = parse_field_type(type_raw)?
+    let opts = if ft == .Enum { crm_norm_enum_options(options_csv)? } else { "" }
+    let lbl = crm_clean_text(label, 80u64)
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(kind.clone()), sql_text(key.clone())]
+    let created = match find_field_def(mut db, proj.clone(), kind.clone(), key.clone())? {
+        .Some(cur) => {
+            let shape_changed = cur.field_type != field_type_str(ft) || cur.options_csv != opts
+            if shape_changed && count_rows(mut db, "SELECT COUNT(*) FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = ?2 AND key = ?3", p.view_of())? > 0i64 {
+                fail crm_err_code(409u16, "cannot change field_type or options of a custom field that has values")
+            }
+            cur.created_s
+        }
+        .None => {
+            if count_rows(mut db, "SELECT COUNT(*) FROM fw_custom_field_defs WHERE project_id = ?1 AND record_kind = ?2 AND key <> ?3", p.view_of())? >= CRM_FIELD_DEFS_PER_KIND_MAX {
+                fail crm_err_code(409u16, "custom field limit reached (max 100 per record_kind)")
+            }
+            now_s
+        }
+    }
+    let def = CrmFieldDef {
+        project_id: proj, record_kind: kind, key: key.clone(), label: crm_pick(lbl, key),
+        field_type: field_type_str(ft), options_csv: opts, required: required, created_s: created,
+    }
+    let ip: Vec<bsqlite.OwnedVal> = [
+        sql_text(def.project_id.clone()), sql_text(def.record_kind.clone()), sql_text(def.key.clone()), sql_text(def.label.clone()),
+        sql_text(def.field_type.clone()), sql_text(def.options_csv.clone()), sql_int(if required { 1i64 } else { 0i64 }), sql_int(created),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_custom_field_defs (project_id, record_kind, key, label, field_type, options_csv, required, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(project_id, record_kind, key) DO UPDATE SET label=excluded.label, field_type=excluded.field_type, options_csv=excluded.options_csv, required=excluded.required",
+        ip.view_of(),
+    )?
+    def
+}
+
+pub fn list_custom_field_defs(
+    mut db: bsqlite.Database, project_id: str, kind_raw: str,
+) -> Vec<CrmFieldDef> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(record_kind_str(parse_record_kind(kind_raw)?))]
+    let rs = db.query_params(
+        "SELECT project_id, record_kind, key, label, field_type, options_csv, required, created_s FROM fw_custom_field_defs WHERE project_id = ?1 AND record_kind = ?2 ORDER BY key ASC",
+        p.view_of(),
+    )?
+    let out: Vec<CrmFieldDef> = []
+    for r in rs.rows { out.push(def_from_row(r)) }
+    out
+}
+
+pub fn load_field_values(
+    mut db: bsqlite.Database, proj: str, kind: str, rid: str,
+) -> Vec<CrmFieldValue> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(kind), sql_text(rid)]
+    let rs = db.query_params(
+        "SELECT key, value_text, field_type, updated_s FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = ?2 AND record_id = ?3 ORDER BY key ASC",
+        p.view_of(),
+    )?
+    let out: Vec<CrmFieldValue> = []
+    for r in rs.rows {
+        out.push(CrmFieldValue { key: row_str(r, 0u64), value_text: row_str(r, 1u64), field_type: row_str(r, 2u64), updated_s: row_i64(r, 3u64) })
+    }
+    out
+}
+
+pub fn list_custom_field_values(
+    mut db: bsqlite.Database, project_id: str, kind_raw: str, record_id: str,
+) -> Vec<CrmFieldValue> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let kind = parse_record_kind(kind_raw)?
+    let rid = record_id.trim()
+    crm_require_record(mut db, project_id.trim(), kind, rid.clone())?
+    load_field_values(mut db, project_id.trim(), record_kind_str(kind), rid)?
+}
+
+pub fn set_custom_field_value(
+    mut db: bsqlite.Database, project_id: str, kind_raw: str, record_id: str, key_raw: str, value_raw: str, now_s: i64,
+) -> Vec<CrmFieldValue> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let proj = project_id.trim()
+    let kind = parse_record_kind(kind_raw)?
+    let k = record_kind_str(kind)
+    let key = crm_norm_field_key(key_raw)?
+    let .Some(def) = find_field_def(mut db, proj.clone(), k.clone(), key.clone())? else {
+        fail crm_err("unknown custom field key for record_kind")
+    }
+    let rid = record_id.trim()
+    crm_require_record(mut db, proj.clone(), kind, rid.clone())?
+    let v = crm_validate_field_value(def.clone(), value_raw)?
+    if v.is_empty() && def.required { fail crm_err("custom field ${key} is required") }
+    if v.is_empty() {
+        let dp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(k.clone()), sql_text(rid.clone()), sql_text(key)]
+        let _ = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = ?2 AND record_id = ?3 AND key = ?4", dp.view_of())?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(k.clone()), sql_text(rid.clone()), sql_text(key), sql_text(v), sql_int(now_s), sql_text(def.field_type.clone())]
+        let _ = db.exec_params(
+            "INSERT INTO fw_custom_field_values (project_id, record_kind, record_id, key, value_text, updated_s, field_type) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(project_id, record_kind, record_id, key) DO UPDATE SET value_text=excluded.value_text, updated_s=excluded.updated_s, field_type=excluded.field_type",
+            p.view_of(),
+        )?
+    }
+    load_field_values(mut db, proj, k, rid)?
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Groups & MCP Dispatch
+// ---------------------------------------------------------------------------
+
+priv fn account_input_from(proj: str, c: Option<std.json.Cursor>) -> CrmAccountInput {
+    CrmAccountInput {
+        project_id: proj.clone(),
+        id: d_str2(c, "account_id", "id", ""),
+        name: d_str(c, "name", ""),
+        domain: d_str2(c, "domain", "domain_norm", ""),
+        industry: d_str(c, "industry", ""),
+        size_band: d_str(c, "size_band", ""),
+        lifecycle: d_str(c, "lifecycle", ""),
+        tags_csv: d_str2(c, "tags_csv", "tags", ""),
+        owner_id: d_str(c, "owner_id", ""),
+    }
+}
+
+priv fn account_get_json(
+    mut crm_db: bsqlite.Database, proj: str, id: str, lifecycle: str, owner: str, tag: str, limit: i64, cursor: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    if !id.trim().is_empty() { return std.json.encode(get_account_view(mut crm_db, proj, id, limit)?) }
+    std.json.encode(list_accounts(mut crm_db, proj, lifecycle, owner, tag, limit, cursor)?)
+}
+
+priv fn account_link_json(
+    mut crm_db: bsqlite.Database, proj: str, c: Option<std.json.Cursor>, unlink: bool, now_s: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let cid = d_str(c, "contact_id", "")
+    if d_bool(c, "auto", false) { return std.json.encode(auto_link_contact_by_domain(mut crm_db, proj, cid, now_s)?) }
+    let aid = d_str2(c, "account_id", "id", "")
+    if unlink || d_bool(c, "unlink", false) {
+        return std.json.encode(CrmOkResp { ok: true, changed: unlink_contact_account(mut crm_db, proj, cid, aid, now_s)? })
+    }
+    let link = link_contact_account(mut crm_db, proj, cid, aid, d_str(c, "role", ""), d_bool(c, "is_primary", false), now_s)?
+    std.json.encode(CrmAccountLinkResp { ok: true, link: link })
+}
+
+priv fn owner_assign_json(
+    mut crm_db: bsqlite.Database, proj: str, c: Option<std.json.Cursor>, unassign: bool, now_s: i64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let kind = d_str(c, "record_kind", "")
+    let rid = d_str(c, "record_id", "")
+    if unassign || d_bool(c, "unassign", false) {
+        return std.json.encode(CrmOkResp { ok: true, changed: unassign_record_owner(mut crm_db, proj, kind, rid, now_s)? })
+    }
+    std.json.encode(CrmOwnerResp { ok: true, owner: assign_record_owner(mut crm_db, proj, kind, rid, d_str(c, "owner_id", ""), now_s)? })
+}
+
+priv fn owned_json(
+    mut crm_db: bsqlite.Database, proj: str, owner: str, kind: str, limit: i64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let recs = list_owned_records(mut crm_db, proj, owner, kind, limit)?
+    std.json.encode(CrmOwnedResp { ok: true, owner_id: crm_norm_owner(owner)?, records: recs })
+}
+
+priv fn field_define_json(
+    mut crm_db: bsqlite.Database, proj: str, c: Option<std.json.Cursor>, now_s: i64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let def = define_custom_field(
+        mut crm_db, proj, d_str(c, "record_kind", ""), d_str(c, "key", ""), d_str(c, "label", ""),
+        d_str2(c, "field_type", "type", ""), d_str2(c, "options_csv", "options", ""), d_bool(c, "required", false), now_s,
+    )?
+    std.json.encode(CrmFieldDefResp { ok: true, def: def })
+}
+
+priv fn field_set_json(
+    mut crm_db: bsqlite.Database, proj: str, c: Option<std.json.Cursor>, now_s: i64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let kind = d_str(c, "record_kind", "")
+    let rid = d_str(c, "record_id", "")
+    let vals = set_custom_field_value(mut crm_db, proj, kind, rid, d_str(c, "key", ""), d_str2(c, "value", "value_text", ""), now_s)?
+    std.json.encode(CrmFieldValuesResp { ok: true, record_kind: record_kind_str(parse_record_kind(kind)?), record_id: rid.trim(), fields: vals })
+}
+
+priv fn field_values_json(
+    mut crm_db: bsqlite.Database, proj: str, kind: str, rid: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let vals = list_custom_field_values(mut crm_db, proj, kind, rid)?
+    std.json.encode(CrmFieldValuesResp { ok: true, record_kind: record_kind_str(parse_record_kind(kind)?), record_id: rid.trim(), fields: vals })
+}
+
+priv fn field_defs_json(
+    mut crm_db: bsqlite.Database, proj: str, kind: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let defs = list_custom_field_defs(mut crm_db, proj, kind)?
+    std.json.encode(CrmFieldDefsResp { ok: true, record_kind: record_kind_str(parse_record_kind(kind)?), defs: defs })
+}
+
+priv fn accounts_http(
+    mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let q = req.query
+    let get = req.method == "GET"
+    let post = req.method == "POST"
+    if get && req.path == "/api/crm/accounts" {
+        return .Some(account_get_json(
+            mut crm_db, proj, query_param(q, "id"), query_param(q, "lifecycle"), query_param(q, "owner_id"),
+            query_param(q, "tag"), query_i64(q, "limit", 0i64), query_param(q, "cursor"),
+        )?)
+    }
+    if post && req.path == "/api/crm/accounts" {
+        return .Some(std.json.encode(CrmAccountResp { ok: true, account: upsert_account(mut crm_db, account_input_from(proj, c), now_s)? }))
+    }
+    if post && req.path == "/api/crm/accounts/link" { return .Some(account_link_json(mut crm_db, proj, c, false, now_s)?) }
+    if post && req.path == "/api/crm/accounts/unlink" { return .Some(account_link_json(mut crm_db, proj, c, true, now_s)?) }
+    if get && req.path == "/api/crm/accounts/by-contact" {
+        let cid = query_param(q, "contact_id")
+        let links = list_contact_accounts(mut crm_db, proj, cid)?
+        return .Some(std.json.encode(CrmAccountLinksResp { ok: true, contact_id: cid.trim(), links: links }))
+    }
+    .None
+}
+
+priv fn owners_fields_http(
+    mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let q = req.query
+    let get = req.method == "GET"
+    let post = req.method == "POST"
+    if post && req.path == "/api/crm/owners" { return .Some(owner_assign_json(mut crm_db, proj, c, false, now_s)?) }
+    if post && req.path == "/api/crm/owners/unassign" { return .Some(owner_assign_json(mut crm_db, proj, c, true, now_s)?) }
+    if get && req.path == "/api/crm/owners" {
+        return .Some(owned_json(mut crm_db, proj, query_param(q, "owner_id"), query_param(q, "record_kind"), query_i64(q, "limit", 0i64))?)
+    }
+    if post && req.path == "/api/crm/fields/defs" { return .Some(field_define_json(mut crm_db, proj, c, now_s)?) }
+    if get && req.path == "/api/crm/fields/defs" { return .Some(field_defs_json(mut crm_db, proj, query_param(q, "record_kind"))?) }
+    if post && req.path == "/api/crm/fields" { return .Some(field_set_json(mut crm_db, proj, c, now_s)?) }
+    if get && req.path == "/api/crm/fields" {
+        return .Some(field_values_json(mut crm_db, proj, query_param(q, "record_kind"), query_param(q, "record_id"))?)
+    }
+    .None
+}
+
+pub fn route_crm_accounts(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let accounts = req.path.starts_with("/api/crm/accounts")
+    if !accounts && !req.path.starts_with("/api/crm/owners") && !req.path.starts_with("/api/crm/fields") { return .None }
+    try {
+        let body = if accounts { accounts_http(mut crm_db, proj, req, c, now_s)? } else { owners_fields_http(mut crm_db, proj, req, c, now_s)? }
+        match body {
+            .Some(b) => .Some(http_json(200u16, "OK", b))
+            .None => .None
+        }
+    } catch { CrmError { message, code } => .Some(http_error(code, message)), e => .Some(http_error(500u16, "${e}")) }
+}
+
+pub fn push_tools_crm_accounts(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    add_mcp_tool(mut tools, "freewill.crm_account_upsert", "Upsert a company/account by id or normalized domain with lifecycle prospect|customer|churned, tags and owner", r#"{"type":"object","properties":{"project_id":{"type":"string"},"account_id":{"type":"string"},"name":{"type":"string"},"domain":{"type":"string"},"industry":{"type":"string"},"size_band":{"type":"string"},"lifecycle":{"type":"string"},"tags_csv":{"type":"string"},"owner_id":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_account_get", "Get an account view (linked contacts, LTV revenue rollup, custom fields) by account_id, or list accounts filtered by lifecycle/owner_id/tag with keyset cursor", r#"{"type":"object","properties":{"project_id":{"type":"string"},"account_id":{"type":"string"},"lifecycle":{"type":"string"},"owner_id":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_account_link", "Link or unlink a contact to an account (one primary per contact), or auto-link by business email domain skipping free-mail", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"account_id":{"type":"string"},"role":{"type":"string"},"is_primary":{"type":"boolean"},"unlink":{"type":"boolean"},"auto":{"type":"boolean"}},"required":["project_id","contact_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_owner_assign", "Assign or unassign an operator/agent owner handle for a contact|account|deal|ticket record", r#"{"type":"object","properties":{"project_id":{"type":"string"},"record_kind":{"type":"string"},"record_id":{"type":"string"},"owner_id":{"type":"string"},"unassign":{"type":"boolean"}},"required":["project_id","record_kind","record_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_owner_list", "List records owned by an operator/agent handle, optionally filtered by record_kind", r#"{"type":"object","properties":{"project_id":{"type":"string"},"owner_id":{"type":"string"},"record_kind":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id","owner_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_field_define", "Define a typed custom field (text|number|bool|date|enum) for a record kind; max 100 per kind", r#"{"type":"object","properties":{"project_id":{"type":"string"},"record_kind":{"type":"string"},"key":{"type":"string"},"label":{"type":"string"},"field_type":{"type":"string"},"options_csv":{"type":"string"},"required":{"type":"boolean"}},"required":["project_id","record_kind","key","field_type"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_field_set", "Set (or clear with empty value) a strictly validated custom field value on a record and return its fields", r#"{"type":"object","properties":{"project_id":{"type":"string"},"record_kind":{"type":"string"},"record_id":{"type":"string"},"key":{"type":"string"},"value":{"type":"string"}},"required":["project_id","record_kind","record_id","key"]}"#, false)
+}
+
+priv fn accounts_mcp(
+    mut crm_db: bsqlite.Database, name: str, a: Option<std.json.Cursor>, now_s: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = d_str(a, "project_id", "freewill")
+    if name == "freewill.crm_account_upsert" { return .Some(std.json.encode(upsert_account(mut crm_db, account_input_from(proj, a), now_s)?)) }
+    if name == "freewill.crm_account_get" {
+        return .Some(account_get_json(
+            mut crm_db, proj, d_str2(a, "account_id", "id", ""), d_str(a, "lifecycle", ""), d_str(a, "owner_id", ""),
+            d_str(a, "tag", ""), d_i64(a, "limit", 0i64), d_str(a, "cursor", ""),
+        )?)
+    }
+    if name == "freewill.crm_account_link" { return .Some(account_link_json(mut crm_db, proj, a, false, now_s)?) }
+    if name == "freewill.crm_owner_assign" { return .Some(owner_assign_json(mut crm_db, proj, a, false, now_s)?) }
+    if name == "freewill.crm_owner_list" {
+        return .Some(owned_json(mut crm_db, proj, d_str(a, "owner_id", ""), d_str(a, "record_kind", ""), d_i64(a, "limit", 0i64))?)
+    }
+    if name == "freewill.crm_field_define" { return .Some(field_define_json(mut crm_db, proj, a, now_s)?) }
+    if name == "freewill.crm_field_set" { return .Some(field_set_json(mut crm_db, proj, a, now_s)?) }
+    .None
+}
+
+pub fn dispatch_mcp_crm_accounts(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ours = name.starts_with("freewill.crm_account") || name.starts_with("freewill.crm_owner") || name.starts_with("freewill.crm_field")
+    if !ours { return .None }
+    try {
+        match accounts_mcp(mut crm_db, name, args, now_s)? {
+            .Some(body) => .Some((true, body))
+            .None => .None
+        }
+    } catch { CrmError { message, .. } => .Some((false, message)), e => .Some((false, "${e}")) }
+}
