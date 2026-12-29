@@ -37,6 +37,7 @@
     {
       "id": "blood-test",
       "cmd": "blood test",
+      "after": ["blood-check"],
       "inputs": ["src/", "package.blood", "package.lock"],
       "timeout_s": 600,
       "min_tests": 60
@@ -54,7 +55,8 @@
     },
     {
       "id": "build",
-      "cmd": "mkdir -p build && blood build -o build/freewill && ./build/freewill doctor --json >/dev/null",
+      "cmd": "mkdir -p build && rm -f build/freewill && blood build -o build/freewill && ./build/freewill doctor --json >/dev/null",
+      "after": ["blood-test"],
       "inputs": ["src/", "package.blood", "package.lock"],
       "timeout_s": 600
     }
