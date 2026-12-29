@@ -1,0 +1,419 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Decisions Calibration, Confidence (0-100), Review Dates, Y/N/A Outcomes &
+// Exact Brier Score Tests (cl-a060)
+// ---------------------------------------------------------------------------
+
+priv fn cal_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest {
+        method: method.clone(), path: path.clone(), query: query.clone(),
+        host_header: "127.0.0.1:8787", origin_header: "http://localhost:3000", body: body.clone(),
+    }
+}
+
+priv fn cal_opts() -> Vec<DecisionOptionInput> {
+    [
+        DecisionOptionInput { id: "opt_a", label: "A", title: "Ship calibrated bet", summary: "Fast path" },
+        DecisionOptionInput { id: "opt_b", label: "B", title: "Hold for more signal", summary: "Wait path" },
+    ]
+}
+
+priv fn cal_propose(mut db: bsqlite.Database, proj: str, title: str, ts: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let p = propose_decision(
+        mut db, proj.clone(), proj, "CHOICE", "FEATURES", title, "Calibration evidence",
+        "decidy-bot", "tpl_cal", "opt_a", 0.8, cal_opts().view_of(), "", ts,
+    )?
+    p.decision.id
+}
+
+test "calibrate-1: RFC3339 formatting and review_at normalization handle UTC, date-only, offsets, and invalid inputs" {
+    assert ms_to_rfc3339(0i64) == "1970-01-01T00:00:00Z"
+    assert ms_to_rfc3339(1_709_164_800_000i64) == "2024-02-29T00:00:00Z"
+    assert ms_to_rfc3339(1_796_083_200_000i64) == "2026-12-01T00:00:00Z"
+
+    assert normalize_review_at("")? == ""
+    assert normalize_review_at("2026-12-01")? == "2026-12-01T00:00:00Z"
+    assert normalize_review_at("2026-12-01T00:00:00Z")? == "2026-12-01T00:00:00Z"
+    assert normalize_review_at("2026-12-01T14:30:45.123Z")? == "2026-12-01T14:30:45Z"
+    assert normalize_review_at("2026-12-01T02:00:00+02:00")? == "2026-12-01T00:00:00Z"
+
+    match try normalize_review_at("not-a-date") {
+        .Err(e) => { assert e.violation == "invalid_review_at"; assert !e.fix.is_empty() }
+        .Ok(_) => assert false
+    }
+    match try normalize_review_at("2026-02-30T00:00:00Z") {
+        .Err(e) => assert e.violation == "invalid_review_at"
+        .Ok(_) => assert false
+    }
+}
+
+test "calibrate-2: decide persists optional confidence (0-100) + review_at and rejects out-of-range/malformed with 400 + hint" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_796_000_000_000i64
+        let id1 = cal_propose(mut db, "decidy", "Launch Phase 8", ts)?
+        let id2 = cal_propose(mut db, "decidy", "Zero confidence check", ts + 1i64)?
+        let id3 = cal_propose(mut db, "decidy", "Omitted confidence check", ts + 2i64)?
+
+        // Reject confidence -1, 101, string, and float with 400 + hint
+        for bad_body in [
+            "{\"decision_id\":\"${id1}\",\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"confidence\":-1}",
+            "{\"decision_id\":\"${id1}\",\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"confidence\":101}",
+            "{\"decision_id\":\"${id1}\",\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"confidence\":\"80\"}",
+            "{\"decision_id\":\"${id1}\",\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"confidence\":80.5}",
+        ] {
+            let r_bad = route_http_request(mut db, cal_req("POST", "/api/decisions/decide", "", bad_body), ts + 10i64)
+            assert r_bad.status == 400u16
+            assert json_get_str(r_bad.body, "violation", "") == "invalid_confidence"
+            assert json_get_str(r_bad.body, "error_code", "") == "invalid_confidence"
+            assert !json_get_str(r_bad.body, "hint", "").is_empty()
+        }
+
+        // Reject invalid review_at with 400 + hint (decision remains open!)
+        let r_bad_rev = route_http_request(
+            mut db,
+            cal_req("POST", "/api/decisions/${id1}/decide", "", "{\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"confidence\":80,\"review_at\":\"bogus\"}"),
+            ts + 11i64,
+        )
+        assert r_bad_rev.status == 400u16
+        assert json_get_str(r_bad_rev.body, "violation", "") == "invalid_review_at"
+        assert !json_get_str(r_bad_rev.body, "hint", "").is_empty()
+        assert fetch_decision(mut db, id1)?.status == "open"
+
+        // Valid decide with confidence=80 and review_at via /:id/decide
+        let r_ok = route_http_request(
+            mut db,
+            cal_req("POST", "/api/decisions/${id1}/decide", "", "{\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"confidence\":80,\"review_at\":\"2026-12-01T00:00:00Z\",\"spawn_task\":false}"),
+            ts + 12i64,
+        )
+        assert r_ok.status == 200u16
+        assert std.json.Cursor.new(r_ok.body).field("decision")?.i64_or("confidence_pct", -1i64)? == 80i64
+        assert std.json.Cursor.new(r_ok.body).field("decision")?.str_or("review_at", "")? == "2026-12-01T00:00:00Z"
+
+        // GET /api/decisions/:id returns confidence_pct and review_at
+        let r_get = route_http_request(mut db, cal_req("GET", "/api/decisions/${id1}", "", ""), ts + 13i64)
+        assert r_get.status == 200u16
+        assert std.json.Cursor.new(r_get.body).field("decision")?.i64_or("confidence_pct", -1i64)? == 80i64
+        assert std.json.Cursor.new(r_get.body).field("decision")?.str_or("review_at", "")? == "2026-12-01T00:00:00Z"
+
+        // Valid decide with confidence=0 (distinct from null!)
+        let r_zero = route_http_request(
+            mut db,
+            cal_req("POST", "/api/decisions/decide", "", "{\"decision_id\":\"${id2}\",\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"confidence_pct\":0,\"spawn_task\":false}"),
+            ts + 14i64,
+        )
+        assert r_zero.status == 200u16
+        assert fetch_decision(mut db, id2)?.confidence_pct == .Some(0i64)
+
+        // Valid decide with omitted confidence -> None (null)
+        let r_none = route_http_request(
+            mut db,
+            cal_req("POST", "/api/decisions/decide", "", "{\"decision_id\":\"${id3}\",\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"spawn_task\":false}"),
+            ts + 15i64,
+        )
+        assert r_none.status == 200u16
+        assert fetch_decision(mut db, id3)?.confidence_pct is .None
+    }
+}
+
+test "calibrate-3: Y/N/A outcomes reject invalid values (400 + hint) and open/voided cards (409)" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_796_100_000_000i64
+
+        let open_id = cal_propose(mut db, "decidy", "Still open", ts)?
+        // Open card -> 409 not_decided
+        let r_open = route_http_request(
+            mut db,
+            cal_req("POST", "/api/decisions/${open_id}/outcome", "", "{\"outcome\":\"Y\"}"),
+            ts + 10i64,
+        )
+        assert r_open.status == 409u16
+        assert json_get_str(r_open.body, "violation", "") == "not_decided"
+
+        // Voided Four-Stops card -> 409 not_decided
+        let empty_opts: Vec<DecisionOptionInput> = []
+        let fs_prop = propose_decision_with_terms(
+            mut db, "decidy", "decidy", "APPROVAL", "APPROVALS", "Wire $50", "Vendor bill",
+            "bot", "tpl_fs", "A", 1.0, empty_opts.view_of(), "", 5000i64, "Acme", "", ts + 15i64,
+        )?
+        let _ = try update_decision_terms(mut db, fs_prop.decision.id, .None, .None, .Some(7000i64), .None, ts + 16i64)
+        assert fetch_decision(mut db, fs_prop.decision.id)?.status == "voided"
+        let r_void = route_http_request(
+            mut db,
+            cal_req("POST", "/api/decisions/outcome", "", "{\"decision_id\":\"${fs_prop.decision.id}\",\"outcome\":\"N\"}"),
+            ts + 17i64,
+        )
+        assert r_void.status == 409u16
+        assert json_get_str(r_void.body, "violation", "") == "not_decided"
+
+        // Decide open_id, then test invalid outcome "X" -> 400 + hint
+        let _ = decide_decision_calibrated(
+            mut db, open_id, "A", "Go", "", DeciderInput { provided: true, actor: "founder" },
+            .None, .None, .Some(80i64), "2026-12-01T00:00:00Z", false, false, false, ts + 20i64,
+        )?
+        let r_bad_out = route_http_request(
+            mut db,
+            cal_req("POST", "/api/decisions/${open_id}/outcome", "", "{\"outcome\":\"X\"}"),
+            ts + 21i64,
+        )
+        assert r_bad_out.status == 400u16
+        assert json_get_str(r_bad_out.body, "violation", "") == "invalid_outcome"
+        assert !json_get_str(r_bad_out.body, "hint", "").is_empty()
+
+        // Cross-project header -> 403
+        let xreq = cal_req("POST", "/api/decisions/${open_id}/outcome", "", "{\"outcome\":\"Y\"}")
+        xreq.project_header = "otherproj"
+        assert route_http_request(mut db, xreq, ts + 22i64).status == 403u16
+
+        // Case-insensitive "y" normalized to "Y" + note secret redaction (P-01!)
+        let r_y = route_http_request(
+            mut db,
+            cal_req("POST", "/api/decisions/${open_id}/outcome", "", "{\"outcome\":\"y\",\"note\":\"Worked great\",\"recorded_by\":\"founder\"}"),
+            ts + 25i64,
+        )
+        assert r_y.status == 200u16
+        let saved = fetch_decision(mut db, open_id)?
+        assert saved.outcome == "Y"
+        assert saved.outcome_note == "Worked great"
+        assert saved.outcome_by == "founder"
+        assert saved.outcome_at == ms_to_rfc3339(ts + 25i64)
+    }
+}
+
+test "calibrate-4: exact Brier score math (80% Y=0.04, 80% N=0.64, mean=0.34, A excluded) and per-bucket breakdown" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        // now = 2026-12-15T00:00:00Z (1797292800000 ms)
+        let now = 1_797_292_800_000i64
+
+        let d1 = cal_propose(mut db, "decidy", "Bet 80 Y", now - 50_000i64)?
+        let d2 = cal_propose(mut db, "decidy", "Bet 80 N", now - 49_000i64)?
+        let d3 = cal_propose(mut db, "decidy", "Bet 80 A", now - 48_000i64)?
+        let d4 = cal_propose(mut db, "decidy", "No conf Y", now - 47_000i64)?
+        let d5 = cal_propose(mut db, "decidy", "Due review card", now - 46_000i64)?
+        let d6 = cal_propose(mut db, "decidy", "Future review card", now - 45_000i64)?
+        let d_other = cal_propose(mut db, "eddy", "Other project card", now - 44_000i64)?
+
+        let fnd = DeciderInput { provided: true, actor: "founder" }
+        let _ = decide_decision_calibrated(mut db, d1, "A", "w", "", fnd, .None, .None, .Some(80i64), "2026-12-01T00:00:00Z", false, false, false, now - 40_000i64)?
+        let _ = decide_decision_calibrated(mut db, d2, "A", "w", "", fnd, .None, .None, .Some(80i64), "2026-12-02T00:00:00Z", false, false, false, now - 39_000i64)?
+        let _ = decide_decision_calibrated(mut db, d3, "A", "w", "", fnd, .None, .None, .Some(80i64), "2026-12-03T00:00:00Z", false, false, false, now - 38_000i64)?
+        let _ = decide_decision_calibrated(mut db, d4, "A", "w", "", fnd, .None, .None, .None, "", false, false, false, now - 37_000i64)?
+        let _ = decide_decision_calibrated(mut db, d5, "A", "w", "", fnd, .None, .None, .Some(60i64), "2026-12-10T00:00:00Z", false, false, false, now - 36_000i64)?
+        let _ = decide_decision_calibrated(mut db, d6, "A", "w", "", fnd, .None, .None, .Some(90i64), "2026-12-25T00:00:00Z", false, false, false, now - 35_000i64)?
+        let _ = decide_decision_calibrated(mut db, d_other, "A", "w", "", fnd, .None, .None, .Some(100i64), "2026-12-01T00:00:00Z", false, false, false, now - 34_000i64)?
+
+        // Record outcomes: d1=Y -> (0.8-1)^2 = 0.04
+        let _ = record_decision_outcome(mut db, d1, "Y", "Hit", "founder", now - 10_000i64)?
+        let c1 = get_decisions_calibration(mut db, "decidy", 10i64, now)?
+        assert c1.scored_count == 1i64
+        assert c1.overall_brier == .Some(0.04)
+
+        // Add d2=N -> (0.8-0)^2 = 0.64 -> mean = 0.34; d3=A -> excluded from Brier; d4=Y (no conf) -> excluded from Brier; d_other=Y (100% -> 0.0) in eddy
+        let _ = record_decision_outcome(mut db, d2, "N", "Missed", "founder", now - 9_000i64)?
+        let _ = record_decision_outcome(mut db, d3, "a", "Unclear", "founder", now - 8_000i64)?
+        let _ = record_decision_outcome(mut db, d4, "Y", "No conf", "founder", now - 7_000i64)?
+        let _ = record_decision_outcome(mut db, d_other, "Y", "Eddy hit", "founder", now - 6_000i64)?
+
+        let cal = get_decisions_calibration(mut db, "decidy", 10i64, now)?
+        assert cal.total_with_outcome == 4i64
+        assert cal.scored_count == 2i64
+        assert cal.yes_count == 2i64
+        assert cal.no_count == 1i64
+        assert cal.ambiguous_count == 1i64
+        assert cal.overall_brier == .Some(0.34)
+        assert cal.due_for_review_count == 1i64
+        assert cal.buckets.len() == 10u64
+
+        let b80 = cal.buckets[8u64]
+        assert b80.bucket == "80-89"
+        assert b80.min_pct == 80i64 && b80.max_pct == 89i64
+        assert b80.count == 2i64 && b80.yes_count == 1i64 && b80.no_count == 1i64
+        assert b80.avg_confidence == .Some(0.8)
+        assert b80.empirical_rate == .Some(0.5)
+        assert b80.brier == .Some(0.34)
+
+        // Empty bucket keeps null (unknown != 0)
+        assert cal.buckets[0u64].count == 0i64
+        assert cal.buckets[0u64].brier is .None
+
+        // All-projects rollup includes eddy (100% + Y -> 0.0) => (0.04 + 0.64 + 0.0) / 3 = 0.226667
+        let cal_all = get_decisions_calibration(mut db, "", 10i64, now)?
+        assert cal_all.scored_count == 3i64
+        assert cal_all.buckets[9u64].bucket == "90-100"
+        assert cal_all.buckets[9u64].count == 1i64
+        assert cal_all.buckets[9u64].brier == .Some(0.0)
+
+        // Custom bucket_size=25 -> 4 buckets, invalid bucket_size -> 400
+        let cal25 = get_decisions_calibration(mut db, "decidy", 25i64, now)?
+        assert cal25.buckets.len() == 4u64
+        assert cal25.buckets[3u64].bucket == "75-100" && cal25.buckets[3u64].count == 2i64
+        let r_bad_bs = route_http_request(mut db, cal_req("GET", "/api/decisions/calibration", "bucket_size=0", ""), now)
+        assert r_bad_bs.status == 400u16
+        assert json_get_str(r_bad_bs.body, "violation", "") == "invalid_bucket_size"
+
+        // GET /api/decisions/due-review returns ONLY d5 (past review_at, no outcome) for decidy
+        let r_due = route_http_request(mut db, cal_req("GET", "/api/decisions/due-review", "project_id=decidy", ""), now)
+        assert r_due.status == 200u16
+        assert r_due.body.contains(d5)
+        assert !r_due.body.contains(d1)
+        assert !r_due.body.contains(d6)
+        assert !r_due.body.contains(d_other)
+
+        // Updating an existing outcome (d2: N -> Y -> N) keeps fw_decision_calib_tally 100% exact
+        let _ = record_decision_outcome(mut db, d2, "Y", "Flipped to Y", "founder", now + 10i64)?
+        let cal_flip = get_decisions_calibration(mut db, "decidy", 10i64, now + 10i64)?
+        assert cal_flip.scored_count == 2i64 && cal_flip.yes_count == 3i64 && cal_flip.no_count == 0i64
+        assert cal_flip.overall_brier == .Some(0.04)
+        let _ = record_decision_outcome(mut db, d2, "N", "Back to N", "founder", now + 20i64)?
+        let cal_back = get_decisions_calibration(mut db, "decidy", 10i64, now + 20i64)?
+        assert cal_back.scored_count == 2i64 && cal_back.yes_count == 2i64 && cal_back.no_count == 1i64
+        assert cal_back.overall_brier == .Some(0.34)
+    }
+}
+
+test "calibrate-5: dot-free MCP tools (freewill_decision_outcome, freewill_decision_calibration, freewill_decisions_due_review) + legacy DB migration" {
+    provide { std.sys.Host } {
+        // 1. Legacy v7 DB without calibration columns upgrades idempotently with zero data loss
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            DROP TABLE fw_decisions;
+            CREATE TABLE fw_decisions (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, app_id TEXT NOT NULL DEFAULT '',
+                format TEXT NOT NULL DEFAULT 'CHOICE', bucket TEXT NOT NULL DEFAULT 'FEATURES',
+                title TEXT NOT NULL, context TEXT NOT NULL DEFAULT '', proposer_agent TEXT NOT NULL DEFAULT '',
+                template_id TEXT NOT NULL DEFAULT '', recommended_option_id TEXT NOT NULL DEFAULT '',
+                expected_impact REAL NOT NULL DEFAULT 0.5, taste_uncertainty REAL NOT NULL DEFAULT 1.0,
+                status TEXT NOT NULL DEFAULT 'open', chosen_option_id TEXT NOT NULL DEFAULT '',
+                founder_why TEXT NOT NULL DEFAULT '', shadow_predicted_option_id TEXT NOT NULL DEFAULT '',
+                shadow_agreed INTEGER NOT NULL DEFAULT 0, approval_id TEXT NOT NULL DEFAULT '',
+                skip_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0, decided_at INTEGER NOT NULL DEFAULT 0,
+                locked_amount_cents INTEGER NOT NULL DEFAULT 0, locked_payee TEXT NOT NULL DEFAULT '',
+                voided_reason TEXT NOT NULL DEFAULT '', superseded_by_id TEXT NOT NULL DEFAULT '',
+                supersedes_id TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO fw_decisions (id, project_id, app_id, title, context, status, decided_at)
+            VALUES ('dec_legacy_cal', 'decidy', 'decidy', 'Legacy decided card', 'Old ctx', 'decided', 1700000000000);
+        """)?
+        init_schema(mut db)?
+        init_schema(mut db)?
+        let leg = fetch_decision(mut db, "dec_legacy_cal")?
+        assert leg.title == "Legacy decided card"
+        assert leg.confidence_pct is .None
+        assert leg.outcome == ""
+        let idx_rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_fw_dec_calib_outcome','idx_fw_dec_review_range')")?
+        assert row_i64(idx_rs.rows[0u64], 0u64) == 2i64
+
+        // 2. MCP tools/list exposes dot-free calibration tools
+        let .Some(list_resp) = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"id\":200,\"method\":\"tools/list\"}") else { assert false; return }
+        assert list_resp.contains("\"freewill_decision_outcome\"")
+        assert list_resp.contains("\"freewill_decision_calibration\"")
+        assert list_resp.contains("\"freewill_decisions_due_review\"")
+
+        // 3. Full MCP flow: propose -> decide (with confidence=80, review_at) -> due-review -> outcome Y -> calibration (Brier 0.04)
+        let prop_args = "{\"project_id\":\"decidy\",\"format\":\"CHOICE\",\"bucket\":\"FEATURES\",\"title\":\"MCP Calibrate\",\"context\":\"Check Brier\",\"recommended_option_id\":\"A\",\"options\":[{\"label\":\"A\",\"title\":\"Yes\",\"summary\":\"Ship\"},{\"label\":\"B\",\"title\":\"No\",\"summary\":\"Hold\"}]}"
+        let .Some(r1) = handle_mcp_line(mut db, mcp_call_req(201i64, "freewill_propose_decision", prop_args)) else { assert false; return }
+        let (ok1, txt1) = mcp_extract_result(r1)
+        assert ok1
+        let did = std.json.Cursor.new(txt1).field("decision")?.str_or("id", "")?
+
+        let dec_args = "{\"decision_id\":\"${did}\",\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"confidence\":80,\"review_at\":\"2020-01-01T00:00:00Z\",\"spawn_task\":false}"
+        let .Some(r2) = handle_mcp_line(mut db, mcp_call_req(202i64, "freewill_decide", dec_args)) else { assert false; return }
+        let (ok2, txt2) = mcp_extract_result(r2)
+        assert ok2 && txt2.contains("\"confidence_pct\":80") && txt2.contains("\"review_at\":\"2020-01-01T00:00:00Z\"")
+
+        let .Some(r3) = handle_mcp_line(mut db, mcp_call_req(203i64, "freewill_decisions_due_review", "{\"project_id\":\"decidy\"}")) else { assert false; return }
+        let (ok3, txt3) = mcp_extract_result(r3)
+        assert ok3 && txt3.contains(did)
+
+        let .Some(r4) = handle_mcp_line(mut db, mcp_call_req(204i64, "freewill_decision_outcome", "{\"decision_id\":\"${did}\",\"outcome\":\"Y\",\"note\":\"Verified\",\"recorded_by\":\"founder\"}")) else { assert false; return }
+        let (ok4, txt4) = mcp_extract_result(r4)
+        assert ok4 && txt4.contains("\"outcome\":\"Y\"")
+
+        let .Some(r5) = handle_mcp_line(mut db, mcp_call_req(205i64, "freewill_decision_calibration", "{\"project_id\":\"decidy\"}")) else { assert false; return }
+        let (ok5, txt5) = mcp_extract_result(r5)
+        assert ok5 && txt5.contains("\"overall_brier\":0.04") && txt5.contains("\"due_for_review_count\":0")
+
+        // 4. Dropping tally table and re-running init_schema twice backfills tally idempotently
+        let _ = db.exec("DROP TABLE fw_decision_calib_tally")?
+        init_schema(mut db)?
+        init_schema(mut db)?
+        let rebuilt = get_decisions_calibration(mut db, "decidy", 10i64, now_ms())?
+        assert rebuilt.scored_count == 1i64 && rebuilt.overall_brier == .Some(0.04)
+    }
+}
+
+priv fn seed_1000_decided_cards(mut db: bsqlite.Database, now: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids: Vec<str> = Vec.with_capacity(1000u64)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    for i in 0i64..1000i64 {
+        let id = "dec_bench_${i}"
+        ids.push(id.clone())
+        let proj = if i < 800i64 { "decidy" } else { "eddy" }
+        let conf = (i * 17i64) % 101i64
+        let has_out = (i % 5i64) != 0i64
+        let out = if !has_out { "" } else if (i % 11i64) == 0i64 { "A" } else if (i % 3i64) != 0i64 { "Y" } else { "N" }
+        let rev = if has_out { "2026-12-01T00:00:00Z" } else if (i % 10i64) == 0i64 { "2026-12-05T00:00:00Z" } else { "2026-12-30T00:00:00Z" }
+        let out_at = if has_out { "2026-12-02T00:00:00Z" } else { "" }
+        let p: Vec<bsqlite.OwnedVal> = [
+            sql_text(id), sql_text(proj), sql_text(proj), sql_text("Bench decision ${i}"),
+            sql_text("Context payload for benchmark card ${i} with representative length"),
+            sql_int(now - 10_000i64 + i), sql_int(conf), sql_text(rev), sql_text(out), sql_text(out_at),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO fw_decisions (id, project_id, app_id, format, bucket, title, context, proposer_agent, status, chosen_option_id, created_at, updated_at, decided_at, confidence_pct, review_at, outcome, outcome_at) VALUES (?1,?2,?3,'CHOICE','FEATURES',?4,?5,'bench-bot','decided','opt_a',?6,?6,?6,?7,?8,?9,?10)",
+            p.view_of(),
+        )?
+    }
+    let _ = db.exec("COMMIT")?
+    ids
+}
+
+priv fn median_i64(mut xs: Vec<i64>) -> i64 {
+    xs.sort()
+    xs[xs.len() / 2u64]
+}
+
+test "calibrate-6: 1000-decided-card calibration and outcome benchmark" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let now = 1_797_292_800_000i64
+        let ids = seed_1000_decided_cards(mut db, now)?
+        let _ = route_http_request(mut db, cal_req("GET", "/api/decisions/calibration", "project_id=decidy", ""), now)
+        let _ = route_http_request(mut db, cal_req("GET", "/api/decisions/calibration", "", ""), now)
+        let _ = route_http_request(mut db, cal_req("POST", "/api/decisions/${ids[0u64]}/outcome", "", "{\"outcome\":\"Y\",\"note\":\"warm\",\"recorded_by\":\"founder\"}"), now)
+
+        let t_proj: Vec<i64> = []
+        let t_all: Vec<i64> = []
+        let t_out: Vec<i64> = []
+        for r in 0u64..9u64 {
+            let s0 = std.sys.Clock.wall().ns
+            let rp = route_http_request(mut db, cal_req("GET", "/api/decisions/calibration", "project_id=decidy", ""), now)
+            t_proj.push((std.sys.Clock.wall().ns - s0) / 1000i64)
+            assert rp.status == 200u16
+
+            let s1 = std.sys.Clock.wall().ns
+            let ra = route_http_request(mut db, cal_req("GET", "/api/decisions/calibration", "", ""), now)
+            t_all.push((std.sys.Clock.wall().ns - s1) / 1000i64)
+            assert ra.status == 200u16
+
+            let target = ids[10u64 + r]
+            let s2 = std.sys.Clock.wall().ns
+            let ro = route_http_request(mut db, cal_req("POST", "/api/decisions/${target}/outcome", "", "{\"outcome\":\"Y\",\"note\":\"bench\",\"recorded_by\":\"founder\"}"), now + r.to_i64())
+            t_out.push((std.sys.Clock.wall().ns - s2) / 1000i64)
+            assert ro.status == 200u16
+        }
+        let m_proj = median_i64(mut t_proj)
+        let m_all = median_i64(mut t_all)
+        let m_out = median_i64(mut t_out)
+        assert m_proj < 15_000i64 && m_all < 15_000i64 && m_out < 15_000i64
+    }
+}

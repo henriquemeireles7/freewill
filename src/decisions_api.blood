@@ -41,7 +41,7 @@ priv fn dec_ok(req: HttpRequest, json_body: str) -> HttpResponse {
 
 priv fn dec_http_err(req: HttpRequest, e: DecisionError) -> HttpResponse {
     let status: u16 = if e.violation == "not_found" { 404u16 }
-        else if e.violation == "already_decided" || e.violation == "not_open" || e.violation == ERR_CODE_TERMS_CHANGED { 409u16 }
+        else if e.violation == "already_decided" || e.violation == "not_open" || e.violation == "not_decided" || e.violation == ERR_CODE_TERMS_CHANGED { 409u16 }
         else if e.violation == "four_stops_human_required" || e.violation == ERR_CODE_SELF_APPROVAL { 403u16 }
         else if e.violation == "db_error" { 500u16 }
         else { 400u16 }
@@ -127,6 +127,7 @@ priv fn is_reserved_decision_segment(seg: str) -> bool {
     seg == "feed" || seg == "log" || seg == "lineage" || seg == "settings"
         || seg == "propose" || seg == "ask" || seg == "commit-receipt"
         || seg == "decide" || seg == "vote" || seg == "skip" || seg == "update"
+        || seg == "outcome" || seg == "calibration" || seg == "due-review"
 }
 
 priv fn extract_decision_path_action(path: str) -> (str, str) {
@@ -140,6 +141,11 @@ priv fn extract_decision_path_action(path: str) -> (str, str) {
     if rest.ends_with("/update") && rest.len() > 7u64 {
         let id = rest[0u64..rest.len() - 7u64]
         if !id.contains("/") && !is_reserved_decision_segment(id) { return (id.clone(), "update") }
+        return ("", "")
+    }
+    if rest.ends_with("/outcome") && rest.len() > 8u64 {
+        let id = rest[0u64..rest.len() - 8u64]
+        if !id.contains("/") && !is_reserved_decision_segment(id) { return (id.clone(), "outcome") }
         return ("", "")
     }
     if !rest.contains("/") && !is_reserved_decision_segment(rest) {
@@ -184,12 +190,22 @@ priv fn exec_decide(mut db: bsqlite.Database, c: Option<std.json.Cursor>, path_i
     }
     let override_amt = opt_field_i64(c, ["amount_cents", "locked_amount_cents"])
     let override_payee = opt_field_str(c, ["payee", "recipient", "locked_payee", "vendor"])
-    let res = decide_decision_with_terms(
+    let conf_pct = parse_opt_confidence(c)?
+    let review_at = d_str(c, "review_at", "")
+    let res = decide_decision_calibrated(
         mut db, did, d_str2(c, "chosen_option_id", "option_id", ""),
         d_str(c, "founder_why", ""), d_str(c, "approval_token", ""),
-        decider, override_amt, override_payee, d_bool(c, "spawn_task", true),
-        d_bool(c, "auto_decide", false), require_server_secret, ts,
+        decider, override_amt, override_payee, conf_pct, review_at,
+        d_bool(c, "spawn_task", true), d_bool(c, "auto_decide", false), require_server_secret, ts,
     )?
+    std.json.encode(res)
+}
+
+priv fn exec_outcome(mut db: bsqlite.Database, c: Option<std.json.Cursor>, path_id: str, ts: i64) -> str needs { std.sys.Fs } fails { DecisionError } {
+    let did = if !path_id.is_empty() { path_id.clone() } else { d_str2(c, "decision_id", "id", "") }
+    let note = d_str2(c, "note", "outcome_note", "")
+    let by = match opt_field_str(c, ["recorded_by", "outcome_by", "actor"]) { .Some(s) => s, .None => "" }
+    let res = record_decision_outcome(mut db, did, d_str(c, "outcome", ""), note, by, ts)?
     std.json.encode(res)
 }
 
@@ -293,6 +309,23 @@ priv fn handle_get_decision_item(mut db: bsqlite.Database, req: HttpRequest) -> 
     } catch { e => dec_http_err(req, e) })
 }
 
+priv fn handle_decision_calibration_get(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let eff_proj = match resolve_dec_app_scope(req) { .Ok(v) => v, .Err(d) => return d }
+    try {
+        let bs = query_i64(req.query, "bucket_size", 10i64)
+        dec_ok(req, std.json.encode(get_decisions_calibration(mut db, eff_proj, bs, now)?))
+    } catch { e => dec_http_err(req, e) }
+}
+
+priv fn handle_decision_due_review_get(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let eff_proj = match resolve_dec_app_scope(req) { .Ok(v) => v, .Err(d) => return d }
+    try {
+        let as_of = query_param(req.query, "as_of")
+        let lim = query_i64(req.query, "limit", 50i64)
+        dec_ok(req, std.json.encode(list_due_review_decisions(mut db, eff_proj, as_of, lim, now)?))
+    } catch { e => dec_http_err(req, e) }
+}
+
 priv fn route_decisions_reads(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if req.path == "/api/decisions/feed" && req.method == "GET" {
         let eff_app = match resolve_dec_app_scope(req) { .Ok(v) => v, .Err(d) => return .Some(d) }
@@ -313,6 +346,8 @@ priv fn route_decisions_reads(mut db: bsqlite.Database, req: HttpRequest, now: i
         if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
         return .Some(try { dec_ok(req, std.json.encode(get_decision_lineage(mut db, did)?)) } catch { e => dec_http_err(req, e) })
     }
+    if req.path == "/api/decisions/calibration" && req.method == "GET" { return .Some(handle_decision_calibration_get(mut db, req, now)) }
+    if req.path == "/api/decisions/due-review" && req.method == "GET" { return .Some(handle_decision_due_review_get(mut db, req, now)) }
     if req.path == "/api/decisions/settings" && (req.method == "GET" || req.method == "POST") {
         return .Some(handle_http_settings(mut db, req, now))
     }
@@ -335,28 +370,40 @@ priv fn route_decisions_writes_create(mut db: bsqlite.Database, req: HttpRequest
     .None
 }
 
+priv fn run_decision_target_action(
+    mut db: bsqlite.Database, req: HttpRequest, c: Option<std.json.Cursor>,
+    did: str, path_id: str, action: str, now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if req.path == "/api/decisions/decide" || action == "decide" {
+        return .Some(try { dec_ok(req, exec_decide(mut db, c, path_id, false, now)?) } catch { e => dec_http_err(req, e) })
+    }
+    if req.path == "/api/decisions/outcome" || action == "outcome" {
+        return .Some(try { dec_ok(req, exec_outcome(mut db, c, path_id, now)?) } catch { e => dec_http_err(req, e) })
+    }
+    if req.path == "/api/decisions/update" || action == "update" {
+        return .Some(try { dec_ok(req, exec_update(mut db, c, path_id, now)?) } catch { e => dec_http_err(req, e) })
+    }
+    if req.path == "/api/decisions/vote" {
+        return .Some(try { dec_ok(req, exec_vote(mut db, c, now)?) } catch { e => dec_http_err(req, e) })
+    }
+    if req.path == "/api/decisions/skip" {
+        return .Some(try { dec_ok(req, std.json.encode(DecisionRecordPayload { ok: true, decision: skip_decision(mut db, did, now)? })) } catch { e => dec_http_err(req, e) })
+    }
+    .None
+}
+
 priv fn handle_decision_target_post(
     mut db: bsqlite.Database, req: HttpRequest, c: Option<std.json.Cursor>,
     path_id: str, action: str, now: i64,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let is_target = req.path == "/api/decisions/decide" || action == "decide"
+        || req.path == "/api/decisions/outcome" || action == "outcome"
+        || req.path == "/api/decisions/update" || action == "update"
+        || req.path == "/api/decisions/vote" || req.path == "/api/decisions/skip"
+    if !is_target { return .None }
     let did = if !path_id.is_empty() { path_id.clone() } else { d_str2(c, "decision_id", "id", "") }
-    if req.path == "/api/decisions/decide" || action == "decide" {
-        if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
-        return .Some(try { dec_ok(req, exec_decide(mut db, c, path_id, false, now)?) } catch { e => dec_http_err(req, e) })
-    }
-    if req.path == "/api/decisions/update" || action == "update" {
-        if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
-        return .Some(try { dec_ok(req, exec_update(mut db, c, path_id, now)?) } catch { e => dec_http_err(req, e) })
-    }
-    if req.path == "/api/decisions/vote" {
-        if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
-        return .Some(try { dec_ok(req, exec_vote(mut db, c, now)?) } catch { e => dec_http_err(req, e) })
-    }
-    if req.path == "/api/decisions/skip" {
-        if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
-        return .Some(try { dec_ok(req, std.json.encode(DecisionRecordPayload { ok: true, decision: skip_decision(mut db, did, now)? })) } catch { e => dec_http_err(req, e) })
-    }
-    .None
+    if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
+    run_decision_target_action(mut db, req, c, did, path_id, action, now)
 }
 
 priv fn route_decisions_writes(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
@@ -393,12 +440,15 @@ pub fn route_decisions_api(mut db: bsqlite.Database, req: HttpRequest, now: i64)
 pub fn push_tools_decisions(mut tools: Vec<bloodkit.mcp.McpTool>) {
     add_mcp_tool(mut tools, "freewill_propose_decision", "Propose a structured decision card (CHOICE requires 2-3 options, recommendation, and context; supports Four-Stops amount_cents/payee locks)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"app_id":{"type":"string"},"format":{"type":"string"},"bucket":{"type":"string"},"kind":{"type":"string"},"money_gated":{"type":"boolean"},"title":{"type":"string"},"context":{"type":"string"},"proposer_agent":{"type":"string"},"proposed_by":{"type":"string"},"actor":{"type":"string"},"agent_id":{"type":"string"},"amount_cents":{"type":"integer"},"payee":{"type":"string"},"recipient":{"type":"string"},"template_id":{"type":"string"},"recommended_option_id":{"type":"string"},"expected_impact":{"type":"number"},"approval_id":{"type":"string"},"options":{"type":"array"}},"required":["title","context"]}"#, false)
     add_mcp_tool(mut tools, "freewill_decisions_feed", "Return the ranked For-You founder decision feed with 4-bucket balance, template quality, and Shadow CEO stats", r#"{"type":"object","properties":{"app":{"type":"string"},"project_id":{"type":"string"},"bucket":{"type":"string"},"limit":{"type":"integer"},"include_suppressed":{"type":"boolean"}}}"#, false)
-    add_mcp_tool(mut tools, "freewill_decide", "Decide an open decision, save taste rule, resolve linked Four-Stops approval (blocks self-approval and voids on amount/payee drift), and atomically spawn work board task", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"},"chosen_option_id":{"type":"string"},"founder_why":{"type":"string"},"approval_token":{"type":"string"},"decided_by":{"type":"string"},"approver":{"type":"string"},"actor":{"type":"string"},"amount_cents":{"type":"integer"},"payee":{"type":"string"},"recipient":{"type":"string"},"spawn_task":{"type":"boolean"},"auto_decide":{"type":"boolean"}},"required":["chosen_option_id"]}"#, true)
+    add_mcp_tool(mut tools, "freewill_decide", "Decide an open decision, save taste rule, optional confidence (0-100) + review_at, resolve linked Four-Stops approval, and atomically spawn work board task", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"},"chosen_option_id":{"type":"string"},"founder_why":{"type":"string"},"approval_token":{"type":"string"},"decided_by":{"type":"string"},"approver":{"type":"string"},"actor":{"type":"string"},"amount_cents":{"type":"integer"},"payee":{"type":"string"},"recipient":{"type":"string"},"confidence":{"type":"integer"},"confidence_pct":{"type":"integer"},"review_at":{"type":"string"},"spawn_task":{"type":"boolean"},"auto_decide":{"type":"boolean"}},"required":["chosen_option_id"]}"#, true)
     add_mcp_tool(mut tools, "freewill_vote_decision", "Upvote (1) or downvote (-1) a decision question with a reason chip to tune or suppress noisy templates", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"},"vote":{"type":"integer"},"reason":{"type":"string"}},"required":["vote"]}"#, false)
     add_mcp_tool(mut tools, "freewill_skip_decision", "Skip an open decision card (increments skip_count and applies skip decay)", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"}}}"#, false)
     add_mcp_tool(mut tools, "freewill_ask_decision", "Create a founder ASK card and automatically spawn a linked research,decision-options task", r#"{"type":"object","properties":{"project_id":{"type":"string"},"app_id":{"type":"string"},"title":{"type":"string"},"question":{"type":"string"},"context":{"type":"string"},"bucket":{"type":"string"},"proposer_agent":{"type":"string"}},"required":["title"]}"#, false)
     add_mcp_tool(mut tools, "freewill_decision_lineage", "Return end-to-bottom lineage: decision, options, votes, taste_rule, tasks, commit_receipts, otel_summary, experiments, financial_return_cents", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"}}}"#, false)
     add_mcp_tool(mut tools, "freewill_record_commit_receipt", "Record a landed clot commit receipt linked to a task and decision with verified proof and revenue delta", r#"{"type":"object","properties":{"sha":{"type":"string"},"project_id":{"type":"string"},"task_id":{"type":"string"},"decision_id":{"type":"string"},"agent":{"type":"string"},"verified_json":{},"latency_ms":{"type":"integer"},"revenue_delta_cents":{"type":"integer"}},"required":["sha","project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_decision_outcome", "Record a Y (right/yes), N (wrong/no), or A (ambiguous/abstained) outcome with optional note and recorded_by on a decided card", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"},"outcome":{"type":"string","enum":["Y","N","A"]},"note":{"type":"string"},"outcome_note":{"type":"string"},"recorded_by":{"type":"string"}},"required":["outcome"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_decision_calibration", "Compute Brier score, per-bucket calibration stats, outcome counts, and due_for_review_count across decided cards", r#"{"type":"object","properties":{"project_id":{"type":"string"},"app":{"type":"string"},"bucket_size":{"type":"integer"}}}"#, false)
+    add_mcp_tool(mut tools, "freewill_decisions_due_review", "List decided cards with review_at <= now and no recorded outcome yet", r#"{"type":"object","properties":{"project_id":{"type":"string"},"app":{"type":"string"},"as_of":{"type":"string"},"limit":{"type":"integer"}}}"#, false)
 }
 
 priv fn dispatch_mcp_decisions_extra(
@@ -409,6 +459,13 @@ priv fn dispatch_mcp_decisions_extra(
     if name == "freewill_ask_decision" { return .Some(try { (true, exec_ask(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
     if name == "freewill_decision_lineage" { return .Some(try { (true, std.json.encode(get_decision_lineage(mut db, d_str2(args, "decision_id", "id", ""))?)) } catch { e => (false, dec_err_json(e)) }) }
     if name == "freewill_record_commit_receipt" { return .Some(try { (true, std.json.encode(exec_receipt(mut db, args, ts)?)) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill_decision_outcome" { return .Some(try { (true, exec_outcome(mut db, args, "", ts)?) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill_decision_calibration" {
+        return .Some(try { (true, std.json.encode(get_decisions_calibration(mut db, d_str2(args, "project_id", "app", ""), d_i64(args, "bucket_size", 10i64), ts)?)) } catch { e => (false, dec_err_json(e)) })
+    }
+    if name == "freewill_decisions_due_review" {
+        return .Some(try { (true, std.json.encode(list_due_review_decisions(mut db, d_str2(args, "project_id", "app", ""), d_str(args, "as_of", ""), d_i64(args, "limit", 50i64), ts)?)) } catch { e => (false, dec_err_json(e)) })
+    }
     .None
 }
 

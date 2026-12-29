@@ -108,6 +108,84 @@ priv fn ensure_decisions_four_stops_columns(mut db: bsqlite.Database) needs { st
     """)?
 }
 
+priv fn ensure_decisions_calib_tally(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chk = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='fw_decision_calib_tally'")?
+    let existed = !chk.rows.is_empty() && row_i64(chk.rows[0u64], 0u64) > 0i64
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS fw_decision_calib_tally (
+            project_id TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            conf_key INTEGER NOT NULL,
+            cnt INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, outcome, conf_key)
+        ) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS trg_fw_dec_cal_ins AFTER INSERT ON fw_decisions WHEN NEW.outcome != '' BEGIN
+            INSERT OR IGNORE INTO fw_decision_calib_tally (project_id, outcome, conf_key, cnt)
+            VALUES (NEW.project_id, NEW.outcome, CASE WHEN NEW.outcome = 'A' THEN -1 ELSE COALESCE(NEW.confidence_pct, -1) END, 0);
+            UPDATE fw_decision_calib_tally SET cnt = cnt + 1
+            WHERE project_id = NEW.project_id AND outcome = NEW.outcome
+              AND conf_key = CASE WHEN NEW.outcome = 'A' THEN -1 ELSE COALESCE(NEW.confidence_pct, -1) END;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_fw_dec_cal_del AFTER DELETE ON fw_decisions WHEN OLD.outcome != '' BEGIN
+            UPDATE fw_decision_calib_tally SET cnt = cnt - 1
+            WHERE project_id = OLD.project_id AND outcome = OLD.outcome
+              AND conf_key = CASE WHEN OLD.outcome = 'A' THEN -1 ELSE COALESCE(OLD.confidence_pct, -1) END;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_fw_dec_cal_upd_old AFTER UPDATE ON fw_decisions
+        WHEN OLD.outcome != '' AND (OLD.project_id != NEW.project_id OR OLD.outcome != NEW.outcome OR COALESCE(OLD.confidence_pct, -1) != COALESCE(NEW.confidence_pct, -1)) BEGIN
+            UPDATE fw_decision_calib_tally SET cnt = cnt - 1
+            WHERE project_id = OLD.project_id AND outcome = OLD.outcome
+              AND conf_key = CASE WHEN OLD.outcome = 'A' THEN -1 ELSE COALESCE(OLD.confidence_pct, -1) END;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_fw_dec_cal_upd_new AFTER UPDATE ON fw_decisions
+        WHEN NEW.outcome != '' AND (OLD.project_id != NEW.project_id OR OLD.outcome != NEW.outcome OR COALESCE(OLD.confidence_pct, -1) != COALESCE(NEW.confidence_pct, -1)) BEGIN
+            INSERT OR IGNORE INTO fw_decision_calib_tally (project_id, outcome, conf_key, cnt)
+            VALUES (NEW.project_id, NEW.outcome, CASE WHEN NEW.outcome = 'A' THEN -1 ELSE COALESCE(NEW.confidence_pct, -1) END, 0);
+            UPDATE fw_decision_calib_tally SET cnt = cnt + 1
+            WHERE project_id = NEW.project_id AND outcome = NEW.outcome
+              AND conf_key = CASE WHEN NEW.outcome = 'A' THEN -1 ELSE COALESCE(NEW.confidence_pct, -1) END;
+        END;
+    """)?
+    if !existed {
+        let _ = db.exec("""
+            INSERT OR REPLACE INTO fw_decision_calib_tally (project_id, outcome, conf_key, cnt)
+            SELECT project_id, outcome, CASE WHEN outcome = 'A' THEN -1 ELSE COALESCE(confidence_pct, -1) END, COUNT(*)
+            FROM fw_decisions WHERE outcome != ''
+            GROUP BY project_id, outcome, CASE WHEN outcome = 'A' THEN -1 ELSE COALESCE(confidence_pct, -1) END;
+        """)?
+    }
+}
+
+priv fn ensure_decisions_calibration_columns(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let info = db.query("PRAGMA table_info(fw_decisions)")?
+    let has_conf = false
+    let has_rev = false
+    let has_out = false
+    let has_note = false
+    let has_at = false
+    let has_by = false
+    for row in info.rows {
+        let name = row_str(row, 1u64)
+        if name == "confidence_pct" { has_conf = true }
+        else if name == "review_at" { has_rev = true }
+        else if name == "outcome" { has_out = true }
+        else if name == "outcome_note" { has_note = true }
+        else if name == "outcome_at" { has_at = true }
+        else if name == "outcome_by" { has_by = true }
+    }
+    if !has_conf { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN confidence_pct INTEGER")? }
+    if !has_rev { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN review_at TEXT NOT NULL DEFAULT ''")? }
+    if !has_out { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN outcome TEXT NOT NULL DEFAULT ''")? }
+    if !has_note { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN outcome_note TEXT NOT NULL DEFAULT ''")? }
+    if !has_at { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN outcome_at TEXT NOT NULL DEFAULT ''")? }
+    if !has_by { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN outcome_by TEXT NOT NULL DEFAULT ''")? }
+    let _ = db.exec("""
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_calib_outcome ON fw_decisions(project_id, outcome, confidence_pct) WHERE outcome != '';
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_review_range ON fw_decisions(outcome, review_at, project_id, status);
+    """)?
+    ensure_decisions_calib_tally(mut db)?
+}
+
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let uv = db.query("PRAGMA user_version")?
     let ver = if !uv.rows.is_empty() { row_i64(uv.rows[0u64], 0u64) } else { 0i64 }
@@ -116,6 +194,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
         upgrade_otel_watermark(mut db)?
     }
     ensure_decisions_four_stops_columns(mut db)?
+    ensure_decisions_calibration_columns(mut db)?
 }
 
 priv fn init_schema_v6(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -465,7 +544,13 @@ priv fn init_schema_v6(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs } 
             locked_payee TEXT NOT NULL DEFAULT '',
             voided_reason TEXT NOT NULL DEFAULT '',
             superseded_by_id TEXT NOT NULL DEFAULT '',
-            supersedes_id TEXT NOT NULL DEFAULT ''
+            supersedes_id TEXT NOT NULL DEFAULT '',
+            confidence_pct INTEGER,
+            review_at TEXT NOT NULL DEFAULT '',
+            outcome TEXT NOT NULL DEFAULT '',
+            outcome_note TEXT NOT NULL DEFAULT '',
+            outcome_at TEXT NOT NULL DEFAULT '',
+            outcome_by TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_fw_dec_status_app ON fw_decisions(status, app_id, bucket, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_fw_dec_proj ON fw_decisions(project_id, status, decided_at DESC);
@@ -473,6 +558,8 @@ priv fn init_schema_v6(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs } 
         CREATE INDEX IF NOT EXISTS idx_fw_dec_template ON fw_decisions(template_id, status);
         CREATE INDEX IF NOT EXISTS idx_fw_dec_superseded ON fw_decisions(superseded_by_id) WHERE superseded_by_id != '';
         CREATE INDEX IF NOT EXISTS idx_fw_dec_supersedes ON fw_decisions(supersedes_id) WHERE supersedes_id != '';
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_calib_outcome ON fw_decisions(project_id, outcome, confidence_pct) WHERE outcome != '';
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_review_range ON fw_decisions(outcome, review_at, project_id, status);
 
         CREATE TABLE IF NOT EXISTS fw_decision_options (
             id TEXT NOT NULL,

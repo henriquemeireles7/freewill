@@ -54,3 +54,48 @@ pub struct PulseSummary {
     pub probes_unhealthy: i64 = 0i64
     pub incidents_open: i64 = 0i64
 }
+
+// ---------------------------------------------------------------------------
+// Decisions Shared Payload Types
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct DecisionViolationPayload {
+    pub ok: bool = false
+    pub error: str
+    pub error_code: str = ""
+    pub hint: str = ""
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TasteRuleRecord {
+    pub id: str
+    pub project_id: str
+    pub app_id: str = ""
+    pub bucket: str = ""
+    pub template_id: str = ""
+    pub rule_text: str
+    pub chosen_summary: str = ""
+    pub rejected_summary: str = ""
+    pub confidence: f64 = 0.7
+    pub created_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProposeDecisionResult {
+    pub ok: bool = true
+    pub decision: DecisionRecord
+    pub options: Vec<DecisionOptionRecord>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DecideResult {
+    pub ok: bool = true
+    pub decision: DecisionRecord
+    pub taste_rule: TasteRuleRecord
+    pub spawned_tasks: Vec<BoardTask>
+    pub approval_status: str = ""
+}

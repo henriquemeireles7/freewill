@@ -1,0 +1,511 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Decisions Calibration, Confidence, Review Dates, Y/N/A Outcomes & Brier Score
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CalibrationBucket {
+    pub bucket: str
+    pub min_pct: i64 = 0i64
+    pub max_pct: i64 = 0i64
+    pub count: i64 = 0i64
+    pub yes_count: i64 = 0i64
+    pub no_count: i64 = 0i64
+    pub avg_confidence: Option<f64> = .None
+    pub empirical_rate: Option<f64> = .None
+    pub brier: Option<f64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CalibrationSummary {
+    pub ok: bool = true
+    pub project_id: str = ""
+    pub bucket_size: i64 = 10i64
+    pub total_with_outcome: i64 = 0i64
+    pub scored_count: i64 = 0i64
+    pub yes_count: i64 = 0i64
+    pub no_count: i64 = 0i64
+    pub ambiguous_count: i64 = 0i64
+    pub overall_brier: Option<f64> = .None
+    pub due_for_review_count: i64 = 0i64
+    pub buckets: Vec<CalibrationBucket>
+    pub query_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DecisionOutcomeResult {
+    pub ok: bool = true
+    pub decision: DecisionRecord
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DueReviewResult {
+    pub ok: bool = true
+    pub as_of: str = ""
+    pub decisions: Vec<DecisionRecord>
+    pub total: i64 = 0i64
+    pub query_ms: i64 = 0i64
+}
+
+pub fn format_dec_err_json(e: DecisionError) -> str {
+    if e.violation == ERR_CODE_TERMS_CHANGED || e.violation == ERR_CODE_SELF_APPROVAL {
+        return encode_decision_error_json(e)
+    }
+    std.json.encode(DecisionViolationPayload {
+        ok: false,
+        error: "${e.violation}: ${e.why}",
+        error_code: e.violation.clone(),
+        hint: e.fix.clone(),
+        violation: e.violation.clone(),
+        why: e.why.clone(),
+        fix: e.fix.clone(),
+    })
+}
+
+pub fn sql_opt_i64(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => sql_int(n)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+pub fn row_opt_i64(row: bsqlite.OutRow, idx: u64) -> Option<i64> {
+    if idx >= row.vals.len() { return .None }
+    match row.vals[idx] {
+        .Int(v) => .Some(v)
+        .Real(f) => .Some(f.to_i64())
+        _ => .None
+    }
+}
+
+pub fn round6(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    let scaled = v * 1_000_000.0
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    rounded.to_f64() / 1_000_000.0
+}
+
+// ---------------------------------------------------------------------------
+// Pure UTC ISO-8601 / RFC3339 Formatting & Validation
+// ---------------------------------------------------------------------------
+
+priv fn pad2(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad4(v: i64) -> str {
+    if v < 10i64 { "000${v}" }
+    else if v < 100i64 { "00${v}" }
+    else if v < 1000i64 { "0${v}" }
+    else { "${v}" }
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2i64 { return if is_leap_year(y) { 29i64 } else { 28i64 } }
+    if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 { return 30i64 }
+    31i64
+}
+
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yr = y - (if m <= 2i64 { 1i64 } else { 0i64 })
+    let era = (if yr >= 0i64 { yr } else { yr - 399i64 }) / 400i64
+    let yoe = yr - era * 400i64
+    let mp = m + (if m > 2i64 { -3i64 } else { 9i64 })
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn ms_to_rfc3339(ms: i64) -> str {
+    let sec = if ms >= 0i64 { ms / 1000i64 } else { (ms - 999i64) / 1000i64 }
+    let days = if sec >= 0i64 { sec / 86400i64 } else { (sec - 86399i64) / 86400i64 }
+    let rem = sec - days * 86400i64
+    let hh = rem / 3600i64
+    let mm = (rem % 3600i64) / 60i64
+    let ss = rem % 60i64
+    let z = days + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    "${pad4(year)}-${pad2(m)}-${pad2(d)}T${pad2(hh)}:${pad2(mm)}:${pad2(ss)}Z"
+}
+
+priv fn parse_digits(s: str, start: u64, count: u64) -> Option<i64> {
+    if start + count > s.len() { return .None }
+    let acc: i64 = 0i64
+    for i in 0u64..count {
+        let b = s.byte(start + i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10i64 + (b - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_tz_offset_secs(s: str, pos: u64) -> Option<i64> {
+    if pos >= s.len() { return .None }
+    let b = s.byte(pos)
+    if (b == 'Z' || b == 'z') && pos + 1u64 == s.len() { return .Some(0i64) }
+    if b != '+' && b != '-' { return .None }
+    if pos + 6u64 != s.len() || s.byte(pos + 3u64) != ':' { return .None }
+    let .Some(oh) = parse_digits(s, pos + 1u64, 2u64) else { return .None }
+    let .Some(om) = parse_digits(s, pos + 4u64, 2u64) else { return .None }
+    if oh > 23i64 || om > 59i64 { return .None }
+    let mag = oh * 3600i64 + om * 60i64
+    .Some(if b == '+' { mag } else { 0i64 - mag })
+}
+
+priv fn skip_frac_seconds(s: str, pos: u64) -> Option<u64> {
+    if pos >= s.len() || s.byte(pos) != '.' { return .Some(pos) }
+    let p = pos + 1u64
+    let digits: u64 = 0u64
+    while p < s.len() && s.byte(p) >= '0' && s.byte(p) <= '9' {
+        p += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 || digits > 9u64 { .None } else { .Some(p) }
+}
+
+priv fn bad_review_at_err(raw: str) -> DecisionError {
+    dec_err(
+        "invalid_review_at",
+        "invalid review_at timestamp '${sanitize_text(raw, 64u64)}'",
+        "Use ISO-8601/RFC3339 UTC timestamp (e.g. 2026-12-01T00:00:00Z or 2026-12-01)",
+    )
+}
+
+pub fn normalize_review_at(raw: str) -> str fails { DecisionError } {
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    if s.len() < 10u64 || s.byte(4u64) != '-' || s.byte(7u64) != '-' { fail bad_review_at_err(raw) }
+    let .Some(y) = parse_digits(s, 0u64, 4u64) else { fail bad_review_at_err(raw) }
+    let .Some(m) = parse_digits(s, 5u64, 2u64) else { fail bad_review_at_err(raw) }
+    let .Some(d) = parse_digits(s, 8u64, 2u64) else { fail bad_review_at_err(raw) }
+    if y < 1970i64 || y > 9999i64 || m < 1i64 || m > 12i64 || d < 1i64 || d > days_in_month(y, m) {
+        fail bad_review_at_err(raw)
+    }
+    if s.len() == 10u64 { return "${pad4(y)}-${pad2(m)}-${pad2(d)}T00:00:00Z" }
+    let sep = s.byte(10u64)
+    if (sep != 'T' && sep != 't' && sep != ' ') || s.len() < 20u64 || s.byte(13u64) != ':' || s.byte(16u64) != ':' {
+        fail bad_review_at_err(raw)
+    }
+    let .Some(hh) = parse_digits(s, 11u64, 2u64) else { fail bad_review_at_err(raw) }
+    let .Some(mm) = parse_digits(s, 14u64, 2u64) else { fail bad_review_at_err(raw) }
+    let .Some(ss) = parse_digits(s, 17u64, 2u64) else { fail bad_review_at_err(raw) }
+    if hh > 23i64 || mm > 59i64 || ss > 59i64 { fail bad_review_at_err(raw) }
+    let .Some(tz_pos) = skip_frac_seconds(s, 19u64) else { fail bad_review_at_err(raw) }
+    let .Some(tz_off) = parse_tz_offset_secs(s, tz_pos) else { fail bad_review_at_err(raw) }
+    if tz_off == 0i64 {
+        return "${pad4(y)}-${pad2(m)}-${pad2(d)}T${pad2(hh)}:${pad2(mm)}:${pad2(ss)}Z"
+    }
+    let total_sec = days_from_civil(y, m, d) * 86400i64 + hh * 3600i64 + mm * 60i64 + ss - tz_off
+    ms_to_rfc3339(total_sec * 1000i64)
+}
+
+// ---------------------------------------------------------------------------
+// Confidence & Outcome Validators + Cursor Parsers
+// ---------------------------------------------------------------------------
+
+pub fn validate_confidence_pct(opt: Option<i64>) -> Option<i64> fails { DecisionError } {
+    match opt {
+        .None => .None
+        .Some(v) => {
+            if v < 0i64 || v > 100i64 {
+                fail dec_err(
+                    "invalid_confidence",
+                    "confidence must be an integer between 0 and 100 (got ${v})",
+                    "Pass an integer confidence between 0 and 100 (inclusive), or omit it",
+                )
+            }
+            .Some(v)
+        }
+    }
+}
+
+pub fn parse_opt_confidence(c_opt: Option<std.json.Cursor>) -> Option<i64> fails { DecisionError } {
+    let .Some(c) = c_opt else { return .None }
+    for key in ["confidence", "confidence_pct"] {
+        let f_opt: Option<std.json.Cursor> = try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+        let .Some(f) = f_opt else { continue }
+        let kind_res = try f.kind()
+        let .Ok(k) = kind_res else {
+            fail dec_err("invalid_confidence", "malformed confidence field", "Pass an integer confidence between 0 and 100")
+        }
+        if k == .Null { return .None }
+        let val_res = try f.as_i64()
+        match val_res {
+            .Ok(v) => return validate_confidence_pct(.Some(v))?
+            .Err(_) => fail dec_err("invalid_confidence", "confidence must be an integer between 0 and 100", "Pass an integer confidence between 0 and 100 (no quotes or decimals)")
+        }
+    }
+    .None
+}
+
+pub fn normalize_outcome(raw: str) -> str fails { DecisionError } {
+    let u = ascii_upper(raw.trim())
+    if u == "Y" || u == "N" || u == "A" { return u }
+    fail dec_err(
+        "invalid_outcome",
+        "unsupported outcome '${sanitize_text(raw, 32u64)}'",
+        "Use 'Y' (right/yes), 'N' (wrong/no), or 'A' (ambiguous/abstained)",
+    )
+}
+
+pub fn validate_bucket_size(raw: i64) -> i64 fails { DecisionError } {
+    if raw < 1i64 || raw > 100i64 {
+        fail dec_err(
+            "invalid_bucket_size",
+            "bucket_size must be between 1 and 100 (got ${raw})",
+            "Pass a positive integer bucket_size from 1 to 100 (default 10)",
+        )
+    }
+    raw
+}
+
+// ---------------------------------------------------------------------------
+// Record Y / N / A Outcome on Decided Card
+// ---------------------------------------------------------------------------
+
+pub fn record_decision_outcome(
+    mut db: bsqlite.Database,
+    decision_id: str,
+    raw_outcome: str,
+    note: str,
+    recorded_by: str,
+    now: i64,
+) -> DecisionOutcomeResult needs { std.sys.Fs } fails { DecisionError } {
+    let clean_outcome = normalize_outcome(raw_outcome)?
+    let dec = fetch_decision(mut db, decision_id)?
+    if dec.status != "decided" && dec.status != "auto_decided" {
+        fail dec_err(
+            "not_decided",
+            "cannot record outcome on decision ${dec.id} with status '${dec.status}'",
+            "Only decided or auto_decided cards can receive a Y/N/A outcome",
+        )
+    }
+    let clean_note = sanitize_text(note, 1000u64)
+    let clean_by = sanitize_text(recorded_by, 96u64)
+    let out_at = ms_to_rfc3339(now)
+    let up: Vec<bsqlite.OwnedVal> = [
+        sql_text(clean_outcome.clone()),
+        sql_text(clean_note.clone()),
+        sql_text(out_at.clone()),
+        sql_text(clean_by.clone()),
+        sql_int(now),
+        sql_text(dec.id.clone()),
+    ]
+    let changed = dec_db_exec(
+        mut db,
+        "UPDATE fw_decisions SET outcome = ?1, outcome_note = ?2, outcome_at = ?3, outcome_by = ?4, updated_at = ?5 WHERE id = ?6 AND status IN ('decided', 'auto_decided')",
+        up.view_of(),
+    )?
+    if changed != 1i64 {
+        fail dec_err("not_decided", "decision ${dec.id} is no longer in decided state", "Refresh the decision card before recording an outcome")
+    }
+    let updated = dec
+    updated.outcome = clean_outcome
+    updated.outcome_note = clean_note
+    updated.outcome_at = out_at
+    updated.outcome_by = clean_by
+    updated.updated_at = now
+    DecisionOutcomeResult { ok: true, decision: updated }
+}
+
+// ---------------------------------------------------------------------------
+// Calibration & Brier Score Rollup + Due-for-Review Query
+// ---------------------------------------------------------------------------
+
+priv struct BucketAcc {
+    pub count: i64 = 0i64
+    pub yes_count: i64 = 0i64
+    pub no_count: i64 = 0i64
+    pub conf_sum: i64 = 0i64
+    pub brier_num: i64 = 0i64
+}
+
+priv fn num_buckets_for(bs: i64) -> i64 {
+    if 100i64 % bs == 0i64 { 100i64 / bs } else { (100i64 / bs) + 1i64 }
+}
+
+priv fn bucket_idx_for(conf: i64, bs: i64, nb: i64) -> u64 {
+    let raw = conf / bs
+    let clamped = if raw < 0i64 { 0i64 } else if raw >= nb { nb - 1i64 } else { raw }
+    clamped.to_u64()
+}
+
+priv fn build_calibration_buckets(accs: [BucketAcc], bs: i64, nb: i64) -> Vec<CalibrationBucket> {
+    let out: Vec<CalibrationBucket> = Vec.with_capacity(nb.to_u64())
+    for i in 0i64..nb {
+        let min_p = i * bs
+        let max_p = if i == nb - 1i64 { 100i64 } else { (i + 1i64) * bs - 1i64 }
+        let a = accs[i.to_u64()]
+        let (avg_c, emp_r, br): (Option<f64>, Option<f64>, Option<f64>) = if a.count > 0i64 {
+            let n_f = a.count.to_f64()
+            (
+                .Some(round6(a.conf_sum.to_f64() / (100.0 * n_f))),
+                .Some(round6(a.yes_count.to_f64() / n_f)),
+                .Some(round6(a.brier_num.to_f64() / (10_000.0 * n_f))),
+            )
+        } else {
+            (.None, .None, .None)
+        }
+        out.push(CalibrationBucket {
+            bucket: "${min_p}-${max_p}",
+            min_pct: min_p,
+            max_pct: max_p,
+            count: a.count,
+            yes_count: a.yes_count,
+            no_count: a.no_count,
+            avg_confidence: avg_c,
+            empirical_rate: emp_r,
+            brier: br,
+        })
+    }
+    out
+}
+
+priv fn count_due_for_review(mut db: bsqlite.Database, proj: str, now_iso: str) -> i64 needs { std.sys.Fs } fails { DecisionError } {
+    let rs = if proj.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(now_iso)]
+        dec_db_query(
+            mut db,
+            "SELECT COUNT(*) FROM fw_decisions WHERE outcome = '' AND review_at >= '1' AND review_at <= ?1 AND status IN ('decided', 'auto_decided')",
+            p.view_of(),
+        )?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(now_iso), sql_text(proj)]
+        dec_db_query(
+            mut db,
+            "SELECT COUNT(*) FROM fw_decisions WHERE outcome = '' AND review_at >= '1' AND review_at <= ?1 AND project_id = ?2 AND status IN ('decided', 'auto_decided')",
+            p.view_of(),
+        )?
+    }
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+priv fn row_outcome_byte(row: bsqlite.OutRow) -> u8 {
+    if row.vals.is_empty() { return 0u8 }
+    match row.vals[0u64] {
+        .Text(bs) => if bs.len() == 1u64 { bs[0u64] } else { 0u8 }
+        _ => 0u8
+    }
+}
+
+pub fn get_decisions_calibration(
+    mut db: bsqlite.Database,
+    project_id: str,
+    bucket_size_raw: i64,
+    now: i64,
+) -> CalibrationSummary needs { std.sys.Fs, std.sys.Clock } fails { DecisionError } {
+    let timer = std.time.Timer.start()
+    let bs = validate_bucket_size(bucket_size_raw)?
+    let proj = project_id.trim()
+    let nb = num_buckets_for(bs)
+    let accs: Vec<BucketAcc> = Vec.with_capacity(nb.to_u64())
+    for _ in 0i64..nb { accs.push(BucketAcc {}) }
+    let rs = if proj.is_empty() {
+        dec_db_query0(mut db, "SELECT outcome, conf_key, cnt FROM fw_decision_calib_tally WHERE cnt > 0")?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone())]
+        dec_db_query(mut db, "SELECT outcome, conf_key, cnt FROM fw_decision_calib_tally WHERE project_id = ?1 AND cnt > 0", p.view_of())?
+    }
+    let total_out: i64 = 0i64
+    let scored: i64 = 0i64
+    let yes_n: i64 = 0i64
+    let no_n: i64 = 0i64
+    let amb_n: i64 = 0i64
+    let total_brier_num: i64 = 0i64
+    for row in rs.rows {
+        let cnt = row_i64(row, 2u64)
+        if cnt <= 0i64 { continue }
+        let ob = row_outcome_byte(row)
+        total_out += cnt
+        if ob == 'A' {
+            amb_n += cnt
+            continue
+        }
+        let is_yes = ob == 'Y'
+        if is_yes { yes_n += cnt } else if ob == 'N' { no_n += cnt } else { continue }
+        let conf = row_i64(row, 1u64)
+        if conf < 0i64 || conf > 100i64 { continue }
+        let diff = if is_yes { conf - 100i64 } else { conf }
+        let sq_sum = diff * diff * cnt
+        scored += cnt
+        total_brier_num += sq_sum
+        let bi = bucket_idx_for(conf, bs, nb)
+        let cur = accs[bi]
+        cur.count += cnt
+        if is_yes { cur.yes_count += cnt } else { cur.no_count += cnt }
+        cur.conf_sum += conf * cnt
+        cur.brier_num += sq_sum
+        accs[bi] = cur
+    }
+    let overall_brier: Option<f64> = if scored > 0i64 {
+        .Some(round6(total_brier_num.to_f64() / (10_000.0 * scored.to_f64())))
+    } else {
+        .None
+    }
+    let due_n = count_due_for_review(mut db, proj.clone(), ms_to_rfc3339(now))?
+    let buckets = build_calibration_buckets(accs.view_of(), bs, nb)
+    CalibrationSummary {
+        ok: true,
+        project_id: proj,
+        bucket_size: bs,
+        total_with_outcome: total_out,
+        scored_count: scored,
+        yes_count: yes_n,
+        no_count: no_n,
+        ambiguous_count: amb_n,
+        overall_brier: overall_brier,
+        due_for_review_count: due_n,
+        buckets: buckets,
+        query_ms: timer.elapsed_ms().to_i64(),
+    }
+}
+
+pub fn list_due_review_decisions(
+    mut db: bsqlite.Database,
+    project_id: str,
+    as_of_raw: str,
+    limit: i64,
+    now: i64,
+) -> DueReviewResult needs { std.sys.Fs, std.sys.Clock } fails { DecisionError } {
+    let timer = std.time.Timer.start()
+    let proj = project_id.trim()
+    let as_of = if as_of_raw.trim().is_empty() { ms_to_rfc3339(now) } else { normalize_review_at(as_of_raw)? }
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 500i64 { 500i64 } else { limit }
+    let rs = if proj.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(as_of.clone()), sql_int(lim)]
+        dec_db_query(
+            mut db,
+            "SELECT ${DECISION_COLS} FROM fw_decisions WHERE outcome = '' AND review_at >= '1' AND review_at <= ?1 AND status IN ('decided', 'auto_decided') ORDER BY review_at ASC, decided_at ASC LIMIT ?2",
+            p.view_of(),
+        )?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(as_of.clone()), sql_text(proj), sql_int(lim)]
+        dec_db_query(
+            mut db,
+            "SELECT ${DECISION_COLS} FROM fw_decisions WHERE outcome = '' AND review_at >= '1' AND review_at <= ?1 AND project_id = ?2 AND status IN ('decided', 'auto_decided') ORDER BY review_at ASC, decided_at ASC LIMIT ?3",
+            p.view_of(),
+        )?
+    }
+    let out: Vec<DecisionRecord> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows { out.push(row_to_decision(row)) }
+    DueReviewResult {
+        ok: true,
+        as_of: as_of,
+        decisions: out,
+        total: rs.rows.len().to_i64(),
+        query_ms: timer.elapsed_ms().to_i64(),
+    }
+}
