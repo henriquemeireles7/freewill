@@ -513,3 +513,194 @@ test "revenue writes queue the LTV copy; the next ranking read applies it, a hel
         assert cft_count(mut crm, "SELECT COUNT(*) FROM fw_feedback_ltv_pending")? == 0i64
     }
 }
+
+// Authoritative ranking joining fw_feedback_votes with live fw_contacts.ltv_cents.
+const CFT_AUTH_CONTACTS_TOP_SQL: str = "SELECT f.id, f.project_id, f.contact_id, f.title, f.body, f.status, COUNT(v.contact_id), COALESCE(SUM(COALESCE(c.ltv_cents, v.weight_cents)), 0) AS total_ltv, f.created_s FROM fw_feedback f LEFT JOIN fw_feedback_votes v ON v.feedback_id = f.id LEFT JOIN fw_contacts c ON c.id = v.contact_id AND c.project_id = f.project_id WHERE f.project_id = ?1 GROUP BY f.id ORDER BY total_ltv DESC, f.created_s DESC, f.id ASC LIMIT ?2"
+
+priv fn cft_auth_top(mut crm: bsqlite.Database, proj: str, lim: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(lim)]
+    let rs = crm.query_params(CFT_AUTH_CONTACTS_TOP_SQL, p.view_of())?
+    let out: Vec<str> = []
+    for r in rs.rows {
+        out.push("${row_str(r, 0u64)}|${row_str(r, 1u64)}|${row_str(r, 2u64)}|${row_str(r, 3u64)}|${row_str(r, 4u64)}|${row_str(r, 5u64)}|${row_i64(r, 6u64)}|${row_i64(r, 7u64)}|${row_i64(r, 8u64)}")
+    }
+    out
+}
+
+priv fn cft_global_sums_equal(mut crm: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = crm.query("SELECT (SELECT COALESCE(SUM(vote_count), 0) FROM fw_feedback_tally_base), (SELECT COUNT(*) FROM fw_feedback_votes), (SELECT COALESCE(SUM(total_ltv_cents), 0) FROM fw_feedback_tally_base), (SELECT COALESCE(SUM(weight_cents), 0) FROM fw_feedback_votes)")?
+    let r = rs.rows[0u64]
+    row_i64(r, 0u64) == row_i64(r, 1u64) && row_i64(r, 2u64) == row_i64(r, 3u64)
+}
+
+priv fn cft_assert_auth_parity(mut crm: bsqlite.Database, projects: [str]) needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    assert cft_mismatches(mut crm, projects)? == 0i64
+    for proj in projects {
+        let got = cft_new_top(mut crm, proj.clone(), 50i64)?
+        assert got == cft_auth_top(mut crm, proj.clone(), 50i64)?
+    }
+}
+
+priv fn cft_reopen_verify_auth(path: str, projects: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let reopened = open_crm_store(path)?
+    defer bsqlite.Database.close(move reopened)
+    assert !crm_feedback_tally_drifted(mut reopened)?
+    cft_assert_auth_parity(mut reopened, projects)?
+}
+
+// Reproduces opposite changes with identical global totals across same-project,
+// cross-project, zero-vote, metadata-swap, ghost-row, and mixed-version writer
+// scenarios; verifies top_feedback_by_ltv against authoritative GROUP BY over
+// fw_feedback_votes + fw_contacts after both refresh and reopen.
+priv fn cft_verify_offsetting_metadata(path: str, f1: str, f2: str, f_other: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let crm = open_crm_store(path)?
+    defer bsqlite.Database.close(move crm)
+    // Swapped created_s between two equal-LTV items keeps global totals equal.
+    cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET created_s = created_s + 50 WHERE feedback_id = ?1 AND ?2 <> ''", f1.clone(), "x")?
+    cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET created_s = created_s - 50 WHERE feedback_id = ?1 AND ?2 <> ''", f2.clone(), "x")?
+    assert cft_global_sums_equal(mut crm)? && crm_feedback_tally_drifted(mut crm)?
+    assert crm_feedback_tally_reconcile(mut crm)? && !crm_feedback_tally_drifted(mut crm)?
+    cft_assert_auth_parity(mut crm, ["eddy", "stucky"])?
+
+    // Swapped project_id across projects keeps row count and totals equal.
+    cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET project_id = 'stucky' WHERE feedback_id = ?1 AND ?2 <> ''", f1.clone(), "x")?
+    cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET project_id = 'eddy' WHERE feedback_id = ?1 AND ?2 <> ''", f_other.clone(), "x")?
+    assert cft_global_sums_equal(mut crm)? && crm_feedback_tally_drifted(mut crm)?
+    assert crm_feedback_tally_reconcile(mut crm)? && !crm_feedback_tally_drifted(mut crm)?
+    cft_assert_auth_parity(mut crm, ["eddy", "stucky"])?
+
+    // Replaced feedback_id with a 0-vote ghost row keeps row count equal.
+    cft_exec2(mut crm, "DELETE FROM fw_feedback_tally_base WHERE feedback_id = ?1 AND ?2 <> ''", f1, "x")?
+    cft_exec2(mut crm, "INSERT INTO fw_feedback_tally_base (feedback_id, project_id, created_s, vote_count, total_ltv_cents) VALUES (?1, ?2, 0, 0, 0)", "zzz_ghost_fb", "eddy")?
+    assert crm_feedback_tally_drifted(mut crm)?
+}
+
+priv fn cft_mixed_bypass_phase(path: str, f1: str, f2: str, c2: str, do_refresh: bool) -> (bool, bool, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let ext = open_db_base(path)?
+    defer bsqlite.Database.close(move ext)
+    cft_exec2(mut ext, "INSERT OR REPLACE INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1, ?2, 500)", f1, c2.clone())?
+    cft_exec2(mut ext, "DELETE FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2", f2, c2)?
+    let _ = ext.exec("DELETE FROM fw_feedback_tally_dirty")?
+    let same_sum = cft_global_sums_equal(mut ext)?
+    let drifted = crm_feedback_tally_drifted(mut ext)?
+    let wrong_before = cft_new_top(mut ext, "eddy", 50i64)? != cft_auth_top(mut ext, "eddy", 50i64)?
+    if do_refresh {
+        assert crm_feedback_tally_reconcile(mut ext)? && !crm_feedback_tally_drifted(mut ext)?
+        cft_assert_auth_parity(mut ext, ["eddy", "stucky"])?
+    }
+    (same_sum, drifted, wrong_before)
+}
+
+priv fn cft_verify_mixed_writer_offset(path: str, f1: str, f2: str, c1: str, c2: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    // Mixed-version/external writer: INSERT OR REPLACE (+500) on f1 and DELETE
+    // (-500) on f2 without dirty-queue updates (same global vote/LTV totals).
+    let (same_sum, drifted, wrong_before) = cft_mixed_bypass_phase(path, f1.clone(), f2.clone(), c2.clone(), false)?
+    assert same_sum && drifted && wrong_before
+    // Reopen heals automatically and matches authoritative GROUP BY.
+    cft_reopen_verify_auth(path, ["eddy", "stucky"])?
+
+    // Same bypassed-dirty-queue offsetting write in reverse, healed by refresh without reopen.
+    let (same2, drifted2, wrong2) = cft_mixed_bypass_phase(path, f2.clone(), f1.clone(), c2.clone(), true)?
+    assert same2 && drifted2 && wrong2
+
+    // Live mixed-version writer WITH triggers intact (INSERT OR REPLACE + DELETE)
+    // plus offsetting contact LTV updates (+500 / -500).
+    let live = open_crm_store(path)?
+    defer bsqlite.Database.close(move live)
+    cft_exec2(mut live, "INSERT OR REPLACE INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1, ?2, 500)", f1.clone(), c2.clone())?
+    cft_exec2(mut live, "DELETE FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2", f2.clone(), c2.clone())?
+    let _ = record_revenue_event(mut live, "eddy", c1, "stripe", "ev-mix-p1", 500i64, "USD", "paid", 1_700_000_100i64)?
+    let _ = record_revenue_event(mut live, "eddy", c2, "stripe", "ev-mix-r1", 500i64, "USD", "refunded", 1_700_000_100i64)?
+    assert !crm_feedback_tally_drifted(mut live)?
+    cft_assert_auth_parity(mut live, ["eddy", "stucky"])?
+}
+
+priv fn cft_seed_offset_phases(path: str, now_s: i64) -> (str, str, str, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let crm = open_crm_store(path)?
+    defer bsqlite.Database.close(move crm)
+    let c1 = cft_contact(mut crm, "eddy", 1u64, 1000i64, now_s)?
+    let c2 = cft_contact(mut crm, "eddy", 2u64, 500i64, now_s)?
+    let c3 = cft_contact(mut crm, "stucky", 3u64, 1000i64, now_s)?
+    let f1 = create_feedback(mut crm, "eddy", c1.clone(), "Alpha", "", now_s)?.id
+    let f2 = create_feedback(mut crm, "eddy", c2.clone(), "Beta", "", now_s + 10i64)?.id
+    let f0 = create_feedback(mut crm, "eddy", c2.clone(), "Zero", "", now_s + 20i64)?.id
+    // Leave f0 with 0 votes so we also test stale non-zero base vs 0 votes.
+    cft_exec2(mut crm, "DELETE FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2", f0.clone(), c2.clone())?
+    let f_other = create_feedback(mut crm, "stucky", c3, "Gamma", "", now_s)?.id
+    cft_assert_auth_parity(mut crm, ["eddy", "stucky"])?
+
+    // 1. Same-project offsetting drift (+1/+500 on f2, -1/-500 on f1) + refresh.
+    cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET vote_count = vote_count + 1, total_ltv_cents = total_ltv_cents + 500 WHERE feedback_id = ?1 AND ?2 <> ''", f2.clone(), "x")?
+    cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET vote_count = vote_count - 1, total_ltv_cents = total_ltv_cents - 500 WHERE feedback_id = ?1 AND ?2 <> ''", f1.clone(), "x")?
+    assert cft_global_sums_equal(mut crm)? && crm_feedback_tally_drifted(mut crm)?
+    assert cft_new_top(mut crm, "eddy", 50i64)? != cft_auth_top(mut crm, "eddy", 50i64)?
+    assert crm_feedback_tally_reconcile(mut crm)? && !crm_feedback_tally_drifted(mut crm)?
+    cft_assert_auth_parity(mut crm, ["eddy", "stucky"])?
+
+    // 2. Zero-vote item (+1/+500 on f0) vs voted item (-1/-500 on f2) + refresh.
+    cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET vote_count = 1, total_ltv_cents = 500 WHERE feedback_id = ?1 AND ?2 <> ''", f0, "x")?
+    cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET vote_count = 0, total_ltv_cents = 0 WHERE feedback_id = ?1 AND ?2 <> ''", f2.clone(), "x")?
+    assert cft_global_sums_equal(mut crm)? && crm_feedback_tally_drifted(mut crm)?
+    assert crm_feedback_tally_reconcile(mut crm)? && !crm_feedback_tally_drifted(mut crm)?
+    cft_assert_auth_parity(mut crm, ["eddy", "stucky"])?
+
+    // 3. Cross-project offsetting drift (+1/+500 on eddy/f1, -1/-500 on stucky/f_other) left for reopen.
+    cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET vote_count = vote_count + 1, total_ltv_cents = total_ltv_cents + 500 WHERE feedback_id = ?1 AND ?2 <> ''", f1.clone(), "x")?
+    cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET vote_count = vote_count - 1, total_ltv_cents = total_ltv_cents - 500 WHERE feedback_id = ?1 AND ?2 <> ''", f_other.clone(), "x")?
+    assert cft_global_sums_equal(mut crm)? && crm_feedback_tally_drifted(mut crm)?
+    (f1, f2, f_other, c1, c2)
+}
+
+test "offsetting drift (same/cross-project, zero-vote, metadata, mixed-version writers) heals on refresh and reopen" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/fw-crm-offset-drift-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/crm.db"
+        let (f1, f2, f_other, c1, c2) = cft_seed_offset_phases(path, 1_700_000_000i64)?
+        cft_reopen_verify_auth(path, ["eddy", "stucky"])?
+
+        // 4. Metadata offsetting drift (swapped created_s, swapped project_id, ghost row) + reopen.
+        cft_verify_offsetting_metadata(path, f1.clone(), f2.clone(), f_other)?
+        cft_reopen_verify_auth(path, ["eddy", "stucky"])?
+
+        // 5. Mixed-version writers (bypassed dirty queue + live triggers + offsetting LTV).
+        cft_verify_mixed_writer_offset(path, f1, f2, c1, c2)?
+        cft_reopen_verify_auth(path, ["eddy", "stucky"])?
+    }
+}
+
+priv fn cft_seed_c6dd_pending_ltv(path: str, now_s: i64) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let db = cft_open_legacy(path)?
+    defer bsqlite.Database.close(move db)
+    let c1 = cft_contact(mut db, "eddy", 1u64, 1000i64, now_s)?
+    let c2 = cft_contact(mut db, "eddy", 2u64, 1000i64, now_s)?
+    let f1 = create_feedback(mut db, "eddy", c1.clone(), "First", "", now_s)?.id
+    let f2 = create_feedback(mut db, "eddy", c2.clone(), "Second", "", now_s + 5i64)?.id
+    let _ = db.exec(CFT_C6DD_TALLY_DDL)?
+    let _ = db.exec("CREATE TABLE fw_feedback_ltv_pending (contact_id TEXT PRIMARY KEY) WITHOUT ROWID")?
+    // Offsetting LTV updates queued under cl-c6dd before upgrade (+500 / -500).
+    cft_exec2(mut db, "UPDATE fw_contacts SET ltv_cents = 1500 WHERE id = ?1 AND ?2 <> ''", c1.clone(), "x")?
+    cft_exec2(mut db, "UPDATE fw_contacts SET ltv_cents = 500 WHERE id = ?1 AND ?2 <> ''", c2.clone(), "x")?
+    cft_exec2(mut db, "INSERT INTO fw_feedback_ltv_pending (contact_id) VALUES (?1), (?2)", c1, c2)?
+    (f1, f2)
+}
+
+test "cl-c6dd upgrade with pending offsetting LTV flushes votes and tally atomically on reopen" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/fw-crm-c6dd-ltv-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/crm.db"
+        let (f1, f2) = cft_seed_c6dd_pending_ltv(path, 1_700_000_000i64)?
+
+        // Immediately after open_crm_store, pending LTV is flushed and tallies match live contacts.
+        let crm = open_crm_store(path)?
+        defer bsqlite.Database.close(move crm)
+        assert cft_count(mut crm, "SELECT COUNT(*) FROM fw_feedback_ltv_pending")? == 0i64
+        assert cft_count(mut crm, "SELECT vote_count FROM fw_feedback_tally WHERE feedback_id = '${f1}'")? == 1i64
+        assert cft_count(mut crm, "SELECT total_ltv_cents FROM fw_feedback_tally WHERE feedback_id = '${f1}'")? == 1500i64
+        assert cft_count(mut crm, "SELECT total_ltv_cents FROM fw_feedback_tally WHERE feedback_id = '${f2}'")? == 500i64
+        cft_assert_auth_parity(mut crm, ["eddy"])?
+    }
+}

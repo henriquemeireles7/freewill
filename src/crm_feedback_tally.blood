@@ -126,6 +126,7 @@ priv fn crm_write_txn(mut db: bsqlite.Database, upgrade: bool) needs { std.sys.F
             crm_feedback_drop_legacy_tally(mut db)?
             let _ = db.exec(CRM_FEEDBACK_TALLY_DDL)?
         }
+        crm_feedback_apply_ltv_batch(mut db)?
         let _ = db.exec(CRM_FEEDBACK_TALLY_REBUILD)?
         .Ok(())
     } catch { e => .Err(e) }
@@ -281,12 +282,13 @@ priv fn crm_load_dirty_set(mut db: bsqlite.Database) -> Set<str> needs { std.sys
 }
 
 // Streaming lockstep per-item check in PK order: catches every per-item
-// discrepancy including cancelling drift (+1/-1 across items) while skipping
-// orphaned votes (feedback_id absent from fw_feedback) and pending dirty items.
+// discrepancy including cancelling vote/LTV drift (+1/-1 across items),
+// missing/ghost tally rows, and drifted project_id/created_s on
+// fw_feedback_tally_base while skipping orphaned votes and pending dirty items.
 // Loads fw_feedback_tally_dirty lazily only on the first mismatch (zero extra
 // queries or hash lookups on clean databases).
-priv fn crm_tally_stream_mismatch(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let st_t = db.prepare("SELECT feedback_id, vote_count, total_ltv_cents FROM fw_feedback_tally_base ORDER BY feedback_id")?
+priv fn crm_tally_stream_mismatch(mut db: bsqlite.Database, f_count: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st_t = db.prepare("SELECT t.feedback_id, t.vote_count, t.total_ltv_cents, (f.id IS NULL OR t.project_id IS NOT f.project_id OR t.created_s IS NOT f.created_s) FROM fw_feedback_tally_base t LEFT JOIN fw_feedback f ON f.id = t.feedback_id ORDER BY t.feedback_id")?
     let st_v = match try db.prepare("SELECT feedback_id, COUNT(*), COALESCE(SUM(weight_cents), 0) FROM fw_feedback_votes GROUP BY feedback_id ORDER BY feedback_id") {
         .Ok(s) => move s
         .Err(e) => { bloodkit.sqlite.finish_statement_quiet(move st_t, mut db); fail e }
@@ -294,9 +296,15 @@ priv fn crm_tally_stream_mismatch(mut db: bsqlite.Database) -> bool needs { std.
     let dirty_loaded = false
     let dirty = Set.new<str>()
     let drifted = false
+    let t_rows = 0i64
     let res: Result<(), bsqlite.Error> = try {
         let (has_v, v_id, v_cnt, v_ltv) = crm_step_vote_agg(mut st_v, mut db)?
         while st_t.step(mut db)? == .Row {
+            t_rows = t_rows + 1i64
+            if crm_val_i64(st_t.column(3u32)?) != 0i64 {
+                drifted = true
+                break
+            }
             let t_id = val_to_str(st_t.column(0u32)?)
             let t_cnt = crm_val_i64(st_t.column(1u32)?)
             let t_ltv = crm_val_i64(st_t.column(2u32)?)
@@ -327,17 +335,21 @@ priv fn crm_tally_stream_mismatch(mut db: bsqlite.Database) -> bool needs { std.
     bloodkit.sqlite.finish_statement_quiet(move st_v, mut db)
     bloodkit.sqlite.finish_statement_quiet(move st_t, mut db)
     res?
-    drifted
+    drifted || t_rows != f_count
 }
 
-// True when fw_feedback_tally_base disagrees with fw_feedback or with votes
-// on any non-dirty item (including cancelling drift across items). Read-only.
+// True when fw_feedback_tally_base disagrees with fw_feedback (missing/extra
+// rows or drifted project_id/created_s) or with votes on any non-dirty item
+// (including cancelling drift across items). Read-only, single WAL snapshot.
 pub fn crm_feedback_tally_drifted(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let counts = db.query("SELECT (SELECT COUNT(*) FROM fw_feedback), (SELECT COUNT(*) FROM fw_feedback_tally_base)")?
-    if counts.rows.is_empty() || row_i64(counts.rows[0u64], 0u64) != row_i64(counts.rows[0u64], 1u64) {
-        return true
-    }
-    crm_tally_stream_mismatch(mut db)?
+    let _ = db.exec("SAVEPOINT fw_tally_chk")?
+    let res: Result<bool, bsqlite.Error> = try {
+        let fc = db.query("SELECT COUNT(*) FROM fw_feedback")?
+        let f_count = if fc.rows.is_empty() { -1i64 } else { row_i64(fc.rows[0u64], 0u64) }
+        .Ok(crm_tally_stream_mismatch(mut db, f_count)?)
+    } catch { e => .Err(e) }
+    let _ = try db.exec("RELEASE SAVEPOINT fw_tally_chk")
+    res?
 }
 
 // Self-heal: rebuilds fw_feedback_tally_base only when the per-item check
