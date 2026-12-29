@@ -69,7 +69,7 @@ priv fn gdpr_has_sections(json: str) -> bool {
 }
 
 test "crm gdpr export lists account links, owners, custom fields, deals and tickets of this project only" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -126,7 +126,7 @@ test "crm gdpr export lists account links, owners, custom fields, deals and tick
 
 @tag("bench")
 test "crm gdpr export bench: contact with 200 links, deals and tickets" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -177,7 +177,7 @@ priv fn gdpr_count(mut crm: bsqlite.Database, sql: str, a: str, b: str) -> i64 n
 }
 
 test "crm gdpr export lists every timeline event past the 200 ui cap" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -213,7 +213,7 @@ test "crm gdpr export lists every timeline event past the 200 ui cap" {
 }
 
 test "crm gdpr deal and ticket custom fields are exported, then erased by forget with zero residue" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -274,7 +274,7 @@ test "crm gdpr deal and ticket custom fields are exported, then erased by forget
 }
 
 test "crm gdpr export receipt proof covers a count for every section" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -337,7 +337,7 @@ priv fn gdpr_median(mut xs: Vec<f64>) -> f64 {
 // 5 runs; each seeds a fresh contact (untimed), then times one export and one forget.
 @tag("bench")
 test "crm gdpr bench: export and forget, 250 timeline events, 200 deals and tickets with fields" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?

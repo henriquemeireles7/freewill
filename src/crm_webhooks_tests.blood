@@ -14,7 +14,7 @@ priv fn wh_test_setup_contact(mut crm: bsqlite.Database, proj: str, now_s: i64) 
 }
 
 test "crm webhooks: registration, secret masking, enable/disable, and SSRF URL blocking" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0 = 1_760_000_000i64
@@ -83,7 +83,7 @@ test "crm webhooks: registration, secret masking, enable/disable, and SSRF URL b
 }
 
 test "crm webhooks: auto-enqueue on contact.stage_changed, deal.won, ticket.opened, ticket.sla_breached + PII-free + HMAC" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0 = 1_760_000_000i64
@@ -180,7 +180,7 @@ test "crm webhooks: PII filtering vs include_pii opt-in and secret redaction" {
 }
 
 test "crm webhooks: retry backoff -> dead_letter -> replay preserves exact idempotency_key" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0 = 1_760_000_000i64
@@ -228,7 +228,7 @@ test "crm webhooks: retry backoff -> dead_letter -> replay preserves exact idemp
 }
 
 test "crm webhooks: HTTP P-02 project_required, stdio MCP, and remote MCP crm:read / crm:write scopes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -301,7 +301,7 @@ priv fn wh_bench_median(mut xs: Vec<f64>) -> f64 {
 }
 
 test "crm webhooks: speed bench (zero-endpoint fast-path + 1000-event enqueue and signing)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0 = 1_760_000_000i64

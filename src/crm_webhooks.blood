@@ -86,8 +86,8 @@ pub struct CrmWebhookDeliverResult {
 // ---------------------------------------------------------------------------
 
 pub fn init_crm_webhooks_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_webhook_endpoints','fw_webhook_deliveries')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 2i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('fw_webhook_endpoints','fw_webhook_deliveries')) OR (type = 'index' AND name IN ('idx_crm_wh_del_created','idx_crm_wh_del_status_created'))")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 4i64 {
         return
     }
     let ddl = """
@@ -124,6 +124,8 @@ pub fn init_crm_webhooks_schema(mut db: bsqlite.Database) needs { std.sys.Fs } f
             UNIQUE (endpoint_id, idempotency_key)
         );
         CREATE INDEX IF NOT EXISTS idx_crm_wh_del_due ON fw_webhook_deliveries(project_id, status, next_attempt_at);
+        CREATE INDEX IF NOT EXISTS idx_crm_wh_del_created ON fw_webhook_deliveries(project_id, created_at DESC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_crm_wh_del_status_created ON fw_webhook_deliveries(project_id, status, created_at DESC, id ASC);
         COMMIT;
     """
     let _ = db.exec(ddl)?
@@ -439,6 +441,43 @@ priv fn record_delivery_attempt(
     (next_status, next_attempts)
 }
 
+priv fn due_delivery_before(a: CrmWebhookDelivery, b: CrmWebhookDelivery) -> bool {
+    if a.created_at != b.created_at { return a.created_at < b.created_at }
+    a.id < b.id
+}
+
+priv fn due_rows_from_rs(rs: bsqlite.RowSet) -> Vec<(CrmWebhookDelivery, str, str)> {
+    let out: Vec<(CrmWebhookDelivery, str, str)> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push((webhook_delivery_from_row(r), row_str(r, 15u64), row_str(r, 16u64)))
+    }
+    out
+}
+
+priv fn merge_due_deliveries(
+    a: [(CrmWebhookDelivery, str, str)],
+    b: [(CrmWebhookDelivery, str, str)],
+    limit: u64,
+) -> Vec<(CrmWebhookDelivery, str, str)> {
+    let cap = if a.len() + b.len() < limit { a.len() + b.len() } else { limit }
+    let out: Vec<(CrmWebhookDelivery, str, str)> = Vec.with_capacity(cap)
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while out.len() < limit && (ia < a.len() || ib < b.len()) {
+        if ia >= a.len() {
+            out.push(b[ib].clone())
+            ib += 1u64
+        } else if ib >= b.len() || due_delivery_before(a[ia].0, b[ib].0) {
+            out.push(a[ia].clone())
+            ia += 1u64
+        } else {
+            out.push(b[ib].clone())
+            ib += 1u64
+        }
+    }
+    out
+}
+
 priv fn due_deliveries_rows(
     mut db: bsqlite.Database,
     proj: str,
@@ -446,23 +485,79 @@ priv fn due_deliveries_rows(
     force_retry: bool,
     now_s: i64,
 ) -> Vec<(CrmWebhookDelivery, str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let sql = if force_retry {
-        "SELECT d.id, d.project_id, d.endpoint_id, d.event_type, d.idempotency_key, d.payload_json, d.signature, d.status, d.attempts, d.max_attempts, d.next_attempt_at, d.last_status_code, d.last_error, d.created_at, d.updated_at, e.url, e.secret_hmac FROM fw_webhook_deliveries d JOIN fw_webhook_endpoints e ON e.id = d.endpoint_id AND e.project_id = d.project_id WHERE d.project_id = ?1 AND e.enabled = 1 AND d.status IN ('pending','retry_wait') ORDER BY d.created_at ASC, d.id ASC LIMIT ?2"
+    let pend_p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(limit)]
+    let pend_rs = db.query_params(
+        "SELECT d.id, d.project_id, d.endpoint_id, d.event_type, d.idempotency_key, d.payload_json, d.signature, d.status, d.attempts, d.max_attempts, d.next_attempt_at, d.last_status_code, d.last_error, d.created_at, d.updated_at, e.url, e.secret_hmac FROM fw_webhook_deliveries d CROSS JOIN fw_webhook_endpoints e WHERE d.project_id = ?1 AND d.status = 'pending' AND e.id = d.endpoint_id AND e.project_id = d.project_id AND e.enabled = 1 ORDER BY d.created_at ASC, d.id ASC LIMIT ?2",
+        pend_p.view_of(),
+    )?
+    let retry_rs = if force_retry {
+        let rp: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(limit)]
+        db.query_params(
+            "SELECT d.id, d.project_id, d.endpoint_id, d.event_type, d.idempotency_key, d.payload_json, d.signature, d.status, d.attempts, d.max_attempts, d.next_attempt_at, d.last_status_code, d.last_error, d.created_at, d.updated_at, e.url, e.secret_hmac FROM fw_webhook_deliveries d CROSS JOIN fw_webhook_endpoints e WHERE d.project_id = ?1 AND d.status = 'retry_wait' AND e.id = d.endpoint_id AND e.project_id = d.project_id AND e.enabled = 1 ORDER BY d.created_at ASC, d.id ASC LIMIT ?2",
+            rp.view_of(),
+        )?
     } else {
-        "SELECT d.id, d.project_id, d.endpoint_id, d.event_type, d.idempotency_key, d.payload_json, d.signature, d.status, d.attempts, d.max_attempts, d.next_attempt_at, d.last_status_code, d.last_error, d.created_at, d.updated_at, e.url, e.secret_hmac FROM fw_webhook_deliveries d JOIN fw_webhook_endpoints e ON e.id = d.endpoint_id AND e.project_id = d.project_id WHERE d.project_id = ?1 AND e.enabled = 1 AND (d.status = 'pending' OR (d.status = 'retry_wait' AND d.next_attempt_at <= ?3)) ORDER BY d.created_at ASC, d.id ASC LIMIT ?2"
+        let rp: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(limit), sql_int(now_s)]
+        db.query_params(
+            "SELECT d.id, d.project_id, d.endpoint_id, d.event_type, d.idempotency_key, d.payload_json, d.signature, d.status, d.attempts, d.max_attempts, d.next_attempt_at, d.last_status_code, d.last_error, d.created_at, d.updated_at, e.url, e.secret_hmac FROM fw_webhook_deliveries d CROSS JOIN fw_webhook_endpoints e WHERE d.project_id = ?1 AND d.status = 'retry_wait' AND d.next_attempt_at <= ?3 AND e.id = d.endpoint_id AND e.project_id = d.project_id AND e.enabled = 1 ORDER BY d.created_at ASC, d.id ASC LIMIT ?2",
+            rp.view_of(),
+        )?
     }
-    let rs = if force_retry {
-        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(limit)]
-        db.query_params(sql, p.view_of())?
-    } else {
-        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(limit), sql_int(now_s)]
-        db.query_params(sql, p.view_of())?
+    let pend = due_rows_from_rs(pend_rs)
+    let retry = due_rows_from_rs(retry_rs)
+    if retry.is_empty() { return pend }
+    if pend.is_empty() { return retry }
+    merge_due_deliveries(pend.view_of(), retry.view_of(), limit.to_u64())
+}
+
+priv fn dispatch_due_webhook_http(
+    due: [(CrmWebhookDelivery, str, str)],
+    allow_local: bool,
+) -> Vec<(i64, str)> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    if due.len() <= 1u64 {
+        let out: Vec<(i64, str)> = Vec.with_capacity(due.len())
+        for (d, url, _) in due {
+            out.push(send_webhook_http(url.clone(), d.clone(), allow_local))
+        }
+        return out
     }
-    let out: Vec<(CrmWebhookDelivery, str, str)> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
-        out.push((webhook_delivery_from_row(r), row_str(r, 15u64), row_str(r, 16u64)))
+    let max_c = if due.len() < 16u64 { due.len() } else { 16u64 }
+    std.tasks.for_n_bounded(due.len(), max_c, |i| {
+        let (d, url, _) = due[i]
+        send_webhook_http(url.clone(), d.clone(), allow_local)
+    })
+}
+
+priv fn record_due_deliveries_tx(
+    mut db: bsqlite.Database,
+    due: [(CrmWebhookDelivery, str, str)],
+    sent: [(i64, str)],
+    now_s: i64,
+    mut res: CrmWebhookDeliverResult,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let tx_res: Result<(), bsqlite.Error> = try {
+        for i in 0u64..due.len() {
+            let (d, _, secret) = due[i]
+            let (code, err) = sent[i]
+            let sig_ok = crm_webhook_verify_signature(secret, d.signature, d.payload_json)
+            let (st, att) = record_delivery_attempt(mut db, d.clone(), code, err.clone(), now_s)?
+            res.processed += 1i64
+            if st == "delivered" { res.delivered += 1i64 }
+            else if st == "dead_letter" { res.dead_lettered += 1i64 }
+            else { res.retry_wait += 1i64 }
+            res.outcomes.push(CrmWebhookDeliveryOutcome {
+                delivery_id: d.id.clone(), endpoint_id: d.endpoint_id.clone(), event_type: d.event_type.clone(),
+                idempotency_key: d.idempotency_key.clone(), status: st, attempts: att,
+                status_code: code, signature_valid: sig_ok, error: err.clone(),
+            })
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match tx_res {
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
-    out
 }
 
 pub fn crm_webhook_deliver_due_with(
@@ -473,34 +568,27 @@ pub fn crm_webhook_deliver_due_with(
     force_retry: bool,
     allow_local: bool,
     now_s: i64,
-) -> CrmWebhookDeliverResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bsqlite.Error, CrmError } {
+) -> CrmWebhookDeliverResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { bsqlite.Error, CrmError } {
     let proj = project_id.trim()
     validate_crm_project(proj)?
     let lim = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
     let due = due_deliveries_rows(mut db, proj.clone(), lim, force_retry, now_s)?
     let res = CrmWebhookDeliverResult { ok: true, project_id: proj, dry_run: dry_run, outcomes: Vec.with_capacity(due.len()) }
-    for (d, url, secret) in due {
-        let sig_ok = crm_webhook_verify_signature(secret, d.signature, d.payload_json)
-        res.processed += 1i64
-        if dry_run {
+    if due.is_empty() { return res }
+    if dry_run {
+        for (d, _, secret) in due {
+            let sig_ok = crm_webhook_verify_signature(secret, d.signature, d.payload_json)
+            res.processed += 1i64
             res.outcomes.push(CrmWebhookDeliveryOutcome {
                 delivery_id: d.id, endpoint_id: d.endpoint_id, event_type: d.event_type,
                 idempotency_key: d.idempotency_key, status: "dry_run", attempts: d.attempts,
                 status_code: 0i64, signature_valid: sig_ok, error: "",
             })
-            continue
         }
-        let (code, err) = send_webhook_http(url, d.clone(), allow_local)
-        let (st, att) = record_delivery_attempt(mut db, d.clone(), code, err.clone(), now_s)?
-        if st == "delivered" { res.delivered += 1i64 }
-        else if st == "dead_letter" { res.dead_lettered += 1i64 }
-        else { res.retry_wait += 1i64 }
-        res.outcomes.push(CrmWebhookDeliveryOutcome {
-            delivery_id: d.id, endpoint_id: d.endpoint_id, event_type: d.event_type,
-            idempotency_key: d.idempotency_key, status: st, attempts: att,
-            status_code: code, signature_valid: sig_ok, error: err,
-        })
+        return res
     }
+    let sent = dispatch_due_webhook_http(due.view_of(), allow_local)
+    record_due_deliveries_tx(mut db, due.view_of(), sent.view_of(), now_s, mut res)?
     res
 }
 
@@ -510,7 +598,7 @@ pub fn crm_webhook_deliver_due(
     limit: i64,
     dry_run: bool,
     now_s: i64,
-) -> CrmWebhookDeliverResult needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bsqlite.Error, CrmError } {
+) -> CrmWebhookDeliverResult needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { bsqlite.Error, CrmError } {
     crm_webhook_deliver_due_with(mut db, project_id, limit, dry_run, false, webhook_allow_local_env(), now_s)?
 }
 

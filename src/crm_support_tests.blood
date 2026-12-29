@@ -43,7 +43,7 @@ priv fn sup_count(mut crm: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs
 }
 
 test "support tickets on threads: open, idempotent external_ref, cross-project and foreign-thread refusal" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let now_s: i64 = 1_760_000_000i64
@@ -101,7 +101,7 @@ test "support tickets on threads: open, idempotent external_ref, cross-project a
 }
 
 test "support status machine, priority recompute and SLA pause math with fixed timestamps" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -190,7 +190,7 @@ test "support status machine, priority recompute and SLA pause math with fixed t
 }
 
 test "support replies, inbound reopen, macro placeholder injection and csat" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -271,7 +271,7 @@ test "support replies, inbound reopen, macro placeholder injection and csat" {
 }
 
 test "support money lock: billing ticket solve needs a human four-stops approval" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -323,7 +323,7 @@ test "support money lock: billing ticket solve needs a human four-stops approval
 }
 
 test "support http routes, mcp tools, exact tool count, header isolation and gdpr forget scrub" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?

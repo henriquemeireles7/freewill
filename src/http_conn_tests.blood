@@ -38,7 +38,7 @@ priv fn hct_drain_eof(c: std.os.Fd, mut got: std.bytes.Bytes, max_ms: i64) -> bo
 priv fn hct_until_eof(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, listener: std.os.Fd, client: std.os.Fd, mut got: std.bytes.Bytes, max_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
     let deadline = now_ms() + max_ms
     while now_ms() < deadline {
         let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000_000u64)
@@ -55,7 +55,7 @@ priv fn hct_until_eof(
 priv fn hct_until_reply(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, listener: std.os.Fd, client: std.os.Fd, mut got: std.bytes.Bytes, max_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
     let deadline = now_ms() + max_ms
     while now_ms() < deadline {
         let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000_000u64)
@@ -71,7 +71,7 @@ priv fn hct_until_reply(
 priv fn hct_pump_until_empty(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, listener: std.os.Fd, max_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
     let deadline = now_ms() + max_ms
     while now_ms() < deadline {
         let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000_000u64)
@@ -141,7 +141,7 @@ test "connection limits parse with bounds and fall back to defaults on bad input
 }
 
 test "one-byte stalled header never blocks a healthy GET and is answered 408 at its read deadline" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Poll.Live } {
             let db = open_store(":memory:")?
             defer bsqlite.Database.close(move db)
@@ -177,7 +177,7 @@ test "one-byte stalled header never blocks a healthy GET and is answered 408 at 
 }
 
 test "400 open/drop/stall cycles answer drops with 400, stalls with 408 and leak no descriptors" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Poll.Live } {
             let db = open_store(":memory:")?
             defer bsqlite.Database.close(move db)
@@ -233,7 +233,7 @@ test "400 open/drop/stall cycles answer drops with 400, stalls with 408 and leak
 }
 
 test "full table evicts the oldest idle keep-alive connection and still serves the newcomer" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Poll.Live } {
             let db = open_store(":memory:")?
             defer bsqlite.Database.close(move db)
@@ -284,7 +284,7 @@ test "full table evicts the oldest idle keep-alive connection and still serves t
 }
 
 test "backpressured response flushes on writable, then a stalled reader is cut at the write deadline" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Poll.Live } {
             let db = open_store(":memory:")?
             defer bsqlite.Database.close(move db)
@@ -341,7 +341,7 @@ test "backpressured response flushes on writable, then a stalled reader is cut a
 test "descriptor exhaustion evicts the oldest idle connection, then pauses accepting instead of spinning" {
     assert fd_pressure(std.sys.IoKind.Other { code: std.os.EMFILE }) && fd_pressure(std.sys.IoKind.Other { code: std.os.ENFILE })
     assert !fd_pressure(std.sys.IoKind.WouldBlock) && !fd_pressure(std.sys.IoKind.Other { code: std.os.ECONNABORTED })
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Poll.Live } {
             let db = open_store(":memory:")?
             defer bsqlite.Database.close(move db)

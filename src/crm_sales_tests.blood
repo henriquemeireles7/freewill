@@ -26,7 +26,7 @@ priv fn timeline_kind_count(mut crm: bsqlite.Database, proj: str, cid: str, kind
 }
 
 test "crm sales default pipeline, stage moves, win promotes lead to paid, reopen and history" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0: i64 = 1766000000i64
@@ -86,7 +86,7 @@ test "crm sales default pipeline, stage moves, win promotes lead to paid, reopen
 }
 
 test "crm sales hostile: cross-project, invalid stages, lost reason, amounts, injection and oversize text" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0: i64 = 1766000000i64
@@ -212,7 +212,7 @@ test "crm sales hostile: cross-project, invalid stages, lost reason, amounts, in
 }
 
 test "crm sales forecast math on known numbers, window, revenue link and stale list" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0: i64 = 1766000000i64
@@ -283,7 +283,7 @@ test "crm sales forecast math on known numbers, window, revenue link and stale l
 }
 
 test "crm sales lead inbox, lead conversion and gdpr forget scrubs deal text" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0: i64 = 1766000000i64
@@ -329,7 +329,7 @@ test "crm sales lead inbox, lead conversion and gdpr forget scrubs deal text" {
 }
 
 test "crm sales http routes and mcp tools round-trip with project isolation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -411,7 +411,7 @@ test "crm sales http routes and mcp tools round-trip with project isolation" {
 
 @tag("bench")
 test "crm sales bench: forecast and stage move over 2000 deals in 3 pipelines" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0: i64 = 1766000000i64

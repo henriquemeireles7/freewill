@@ -49,20 +49,57 @@ pub fn kb_url_is_safe(raw: str) -> bool {
     u.starts_with("/") && !u.starts_with("//")
 }
 
-priv fn kb_find_byte(s: str, from: u64, needle: u8) -> Option<u64> {
-    for i in from..s.len() {
-        if s.byte(i) == needle { return .Some(i) }
-    }
-    .None
+@derive(Copy)
+priv struct KbInlineScanState {
+    no_backtick: bool = false
+    no_rbracket: bool = false
+    no_rparen: bool = false
+    has_rbracket: bool = false
+    next_rbracket: u64 = 0u64
+    has_rparen: bool = false
+    next_rparen: u64 = 0u64
+    has_bad_link_rb: bool = false
+    bad_link_rb: u64 = 0u64
 }
 
-priv fn kb_try_inline_link(mut out: std.bytes.Bytes, line: str, i: u64) -> Option<u64> {
-    let .Some(rb) = kb_find_byte(line, i + 1u64, ']') else { return .None }
-    if rb + 1u64 >= line.len() || line.byte(rb + 1u64) != '(' { return .None }
-    let .Some(rp) = kb_find_byte(line, rb + 2u64, ')') else { return .None }
-    let label = line[i + 1u64..rb].clone()
+@inline
+priv fn kb_find_byte(raw: [u8], from: u64, needle: u8) -> Option<u64> {
+    let n = raw.len()
+    if from >= n { return .None }
+    let idx = std.bytes.find_byte(raw, from, n, needle)
+    if idx < n { .Some(idx) } else { .None }
+}
+
+priv fn kb_find_rbracket(raw: [u8], from: u64, mut st: KbInlineScanState) -> Option<u64> {
+    if st.no_rbracket { return .None }
+    if st.has_rbracket && st.next_rbracket >= from { return .Some(st.next_rbracket) }
+    match kb_find_byte(raw, from, ']') {
+        .None => { st.no_rbracket = true; .None }
+        .Some(idx) => { st.has_rbracket = true; st.next_rbracket = idx; .Some(idx) }
+    }
+}
+
+priv fn kb_find_rparen(raw: [u8], from: u64, mut st: KbInlineScanState) -> Option<u64> {
+    if st.no_rparen { return .None }
+    if st.has_rparen && st.next_rparen >= from { return .Some(st.next_rparen) }
+    match kb_find_byte(raw, from, ')') {
+        .None => { st.no_rparen = true; .None }
+        .Some(idx) => { st.has_rparen = true; st.next_rparen = idx; .Some(idx) }
+    }
+}
+
+priv fn kb_try_inline_link(mut out: std.bytes.Bytes, line: str, raw: [u8], i: u64, mut st: KbInlineScanState) -> Option<u64> {
+    let .Some(rb) = kb_find_rbracket(raw, i + 1u64, mut st) else { return .None }
+    if st.has_bad_link_rb && st.bad_link_rb == rb { return .None }
+    if rb + 1u64 >= raw.len() || raw[rb + 1u64] != '(' { return .None }
+    let .Some(rp) = kb_find_rparen(raw, rb + 2u64, mut st) else { return .None }
     let href = line[rb + 2u64..rp].trim()
-    if !kb_url_is_safe(href) { return .None }
+    if !kb_url_is_safe(href) {
+        st.has_bad_link_rb = true
+        st.bad_link_rb = rb
+        return .None
+    }
+    let label = line[i + 1u64..rb].clone()
     out.push_str("<a href=\"")
     kb_html_escape_into(mut out, href)
     out.push_str("\" rel=\"noopener noreferrer\">")
@@ -71,8 +108,12 @@ priv fn kb_try_inline_link(mut out: std.bytes.Bytes, line: str, i: u64) -> Optio
     .Some(rp + 1u64)
 }
 
-priv fn kb_try_inline_code(mut out: std.bytes.Bytes, line: str, i: u64) -> Option<u64> {
-    let .Some(end) = kb_find_byte(line, i + 1u64, '`') else { return .None }
+priv fn kb_try_inline_code(mut out: std.bytes.Bytes, line: str, raw: [u8], i: u64, mut st: KbInlineScanState) -> Option<u64> {
+    if st.no_backtick { return .None }
+    let .Some(end) = kb_find_byte(raw, i + 1u64, '`') else {
+        st.no_backtick = true
+        return .None
+    }
     out.push_str("<code>")
     kb_html_escape_into(mut out, line[i + 1u64..end].clone())
     out.push_str("</code>")
@@ -88,19 +129,46 @@ priv fn kb_push_escaped_byte(mut out: std.bytes.Bytes, b: u8) {
     else { out.push_byte(b) }
 }
 
-priv fn kb_render_inline_md(mut out: std.bytes.Bytes, line: str) {
-    let n = line.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b = line.byte(i)
-        if b == '`' {
-            if kb_try_inline_code(mut out, line, i) is .Some(next) { i = next; continue }
-        } else if b == '[' {
-            if kb_try_inline_link(mut out, line, i) is .Some(next) { i = next; continue }
-        }
-        kb_push_escaped_byte(mut out, b)
-        i += 1u64
+@inline
+priv fn kb_try_inline_token(
+    mut out: std.bytes.Bytes, line: str, raw: [u8], i: u64, b: u8, mut st: KbInlineScanState,
+) -> Option<u64> {
+    if b == '`' && !st.no_backtick {
+        return kb_try_inline_code(mut out, line, raw, i, mut st)
     }
+    if b == '[' && !st.no_rbracket {
+        return kb_try_inline_link(mut out, line, raw, i, mut st)
+    }
+    .None
+}
+
+priv fn kb_render_inline_md(mut out: std.bytes.Bytes, line: str) {
+    let raw: [u8] = line
+    let n = raw.len()
+    let st = KbInlineScanState {}
+    let i: u64 = 0u64
+    let plain_start: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if (b == '`' && !st.no_backtick) || (b == '[' && !st.no_rbracket) {
+            if i > plain_start { out.push_bytes(raw[plain_start..i]) }
+            if kb_try_inline_token(mut out, line, raw, i, b, mut st) is .Some(next) {
+                i = next
+                plain_start = next
+                continue
+            }
+            plain_start = i
+            i += 1u64
+        } else if kb_is_html_special(b) {
+            if i > plain_start { out.push_bytes(raw[plain_start..i]) }
+            kb_push_escaped_byte(mut out, b)
+            i += 1u64
+            plain_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if plain_start < n { out.push_bytes(raw[plain_start..n]) }
 }
 
 priv fn kb_close_list(mut out: std.bytes.Bytes, mut list_tag: str) {

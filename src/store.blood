@@ -94,9 +94,6 @@ priv fn ensure_decisions_four_stops_columns(mut db: bsqlite.Database) needs { st
         else if name == "superseded_by_id" { has_sup_by = true }
         else if name == "supersedes_id" { has_sup_id = true }
     }
-    if has_amt && has_payee && has_vreason && has_sup_by && has_sup_id {
-        return
-    }
     if !has_amt { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN locked_amount_cents INTEGER NOT NULL DEFAULT 0")? }
     if !has_payee { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN locked_payee TEXT NOT NULL DEFAULT ''")? }
     if !has_vreason { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN voided_reason TEXT NOT NULL DEFAULT ''")? }
@@ -186,15 +183,42 @@ priv fn ensure_decisions_calibration_columns(mut db: bsqlite.Database) needs { s
     ensure_decisions_calib_tally(mut db)?
 }
 
+// v8: gates four-stops + calibration columns/indexes/tally behind user_version = 8
+// so already-migrated DBs execute 0 write-lock DDLs on open_store().
+priv fn upgrade_decisions_v8(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        ensure_decisions_four_stops_columns(mut db)?
+        ensure_decisions_calibration_columns(mut db)?
+        let _ = db.exec("PRAGMA user_version = 8")?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => {
+            let c_res = try db.exec("COMMIT")
+            if c_res is .Err(e) {
+                let _ = try db.exec("ROLLBACK")
+                fail e
+            }
+        }
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK")
+            fail e
+        }
+    }
+}
+
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let uv = db.query("PRAGMA user_version")?
     let ver = if !uv.rows.is_empty() { row_i64(uv.rows[0u64], 0u64) } else { 0i64 }
+    if ver >= 8i64 {
+        return
+    }
     if ver < 7i64 {
         init_schema_v6(mut db, ver)?
         upgrade_otel_watermark(mut db)?
     }
-    ensure_decisions_four_stops_columns(mut db)?
-    ensure_decisions_calibration_columns(mut db)?
+    upgrade_decisions_v8(mut db)?
 }
 
 priv fn init_schema_v6(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs } fails { bsqlite.Error } {

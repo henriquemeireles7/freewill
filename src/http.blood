@@ -512,7 +512,7 @@ priv fn finish_read(buf: std.bytes.Bytes, hdr_end: u64, scan: HeadScan, cfg: Htt
 
 pub fn run_http_server_with_crm(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, host: str, port: u16,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
     let h_trim = host.trim()
     let is_loopback = is_loopback_bind(h_trim)
     let api_tok = (std.sys.Env.var("FREEWILL_API_TOKEN") ?? "").trim()
@@ -535,7 +535,7 @@ pub fn run_http_server_with_crm(
 
 pub fn run_http_server(
     mut db: bsqlite.Database, host: str, port: u16,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
     match move try open_crm_store(":memory:") {
         .Ok(crm_db) => {
             defer bsqlite.Database.close(move crm_db)

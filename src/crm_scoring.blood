@@ -70,8 +70,8 @@ pub struct CrmLeadScoreRow {
 // ---------------------------------------------------------------------------
 
 pub fn init_crm_scoring_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_score_rules','fw_lead_scores','fw_routing_cursors','fw_owners','idx_crm_score_rules_proj','idx_crm_lead_scores_rank','idx_crm_owners_pool','idx_crm_deals_forecast')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 8i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_score_rules','fw_lead_scores','fw_routing_cursors','fw_owners','idx_crm_score_rules_proj','idx_crm_lead_scores_rank','idx_crm_owners_pool','idx_crm_deals_forecast','idx_crm_contacts_proj_created','idx_crm_contacts_proj_stage_created')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 10i64 {
         return
     }
     let ddl = """
@@ -119,6 +119,8 @@ pub fn init_crm_scoring_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fa
         );
         CREATE INDEX IF NOT EXISTS idx_crm_owners_pool ON fw_owners(project_id, pool_key, active, owner_id);
         CREATE INDEX IF NOT EXISTS idx_crm_deals_forecast ON fw_deals(project_id, currency, status);
+        CREATE INDEX IF NOT EXISTS idx_crm_contacts_proj_created ON fw_contacts(project_id, created_s DESC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_crm_contacts_proj_stage_created ON fw_contacts(project_id, lifecycle_stage, created_s DESC, id ASC);
         COMMIT;
     """
     let _ = db.exec(ddl)?
@@ -483,33 +485,90 @@ priv fn load_single_eval_cache(
     ProjectEvalCache { sources: sources, accounts: accounts, custom: custom }
 }
 
-priv fn load_project_eval_cache(
-    mut db: bsqlite.Database, proj: str, needs_f: RuleNeeds,
-) -> ProjectEvalCache needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
-    let sources = Map.new<str, str>()
-    if needs_f.sources {
-        let ars = db.query_params("SELECT contact_id, utm_source FROM fw_attributions WHERE project_id = ?1 AND utm_source <> ''", p.view_of())?
-        for r in ars.rows {
-            let cid = row_str(r, 0u64)
-            let src = row_str(r, 1u64)
-            let next_v = match sources.get_view(cid) {
-                .Some(prev) => "${prev}\n${src}"
-                .None => src
+priv fn load_scoped_sources(
+    mut db: bsqlite.Database, proj: str, contact_ids: [str], mut sources: Map<str, str>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare("SELECT utm_source FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2")?
+    let res: Result<(), bsqlite.Error> = try {
+        st.bind(1u32, sql_text(proj))?
+        for cid in contact_ids {
+            st.bind(2u32, sql_text(cid.clone()))?
+            let joined = ""
+            while st.step(mut db)? == .Row {
+                let s = val_to_str(st.column(0u32)?)
+                if s.is_empty() { continue }
+                joined = if joined.is_empty() { s } else { "${joined}\n${s}" }
             }
-            sources.insert(cid, next_v)
+            if !joined.is_empty() { sources.insert(cid.clone(), joined) }
+            st.reset(mut db)?
         }
+        ()
     }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
+}
+
+priv fn load_scoped_accounts(
+    mut db: bsqlite.Database, proj: str, contact_ids: [str], mut accounts: Set<str>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare("SELECT 1 FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2 LIMIT 1")?
+    let res: Result<(), bsqlite.Error> = try {
+        st.bind(1u32, sql_text(proj))?
+        for cid in contact_ids {
+            st.bind(2u32, sql_text(cid.clone()))?
+            if st.step(mut db)? == .Row {
+                let _ = accounts.insert(cid.clone())
+            }
+            st.reset(mut db)?
+        }
+        ()
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
+}
+
+priv fn load_scoped_custom(
+    mut db: bsqlite.Database, proj: str, contact_ids: [str], mut custom: Map<str, str>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare("SELECT key, value_text FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2")?
+    let res: Result<(), bsqlite.Error> = try {
+        st.bind(1u32, sql_text(proj))?
+        for cid in contact_ids {
+            st.bind(2u32, sql_text(cid.clone()))?
+            while st.step(mut db)? == .Row {
+                let k = val_to_str(st.column(0u32)?)
+                let v = val_to_str(st.column(1u32)?)
+                custom.insert("${cid}\n${k}", v)
+            }
+            st.reset(mut db)?
+        }
+        ()
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
+}
+
+priv fn load_project_eval_cache(
+    mut db: bsqlite.Database, proj: str, contact_ids: [str], needs_f: RuleNeeds,
+) -> ProjectEvalCache needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sources = Map.new<str, str>()
     let accounts = Set.new<str>()
-    if needs_f.accounts {
-        let acc_rs = db.query_params("SELECT DISTINCT contact_id FROM fw_contact_accounts WHERE project_id = ?1", p.view_of())?
-        for r in acc_rs.rows { let _ = accounts.insert(row_str(r, 0u64)) }
-    }
     let custom = Map.new<str, str>()
-    if needs_f.custom {
-        let cf_rs = db.query_params("SELECT record_id, key, value_text FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact'", p.view_of())?
-        for r in cf_rs.rows { custom.insert("${row_str(r, 0u64)}\n${row_str(r, 1u64)}", row_str(r, 2u64)) }
+    if contact_ids.is_empty() || (!needs_f.sources && !needs_f.accounts && !needs_f.custom) {
+        return ProjectEvalCache { sources: sources, accounts: accounts, custom: custom }
     }
+    let started_tx = !db.is_in_transaction()
+    if started_tx { let _ = db.exec("BEGIN")? }
+    let res: Result<(), bsqlite.Error> = try {
+        if needs_f.sources { load_scoped_sources(mut db, proj.clone(), contact_ids, mut sources)? }
+        if needs_f.accounts { load_scoped_accounts(mut db, proj.clone(), contact_ids, mut accounts)? }
+        if needs_f.custom { load_scoped_custom(mut db, proj, contact_ids, mut custom)? }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if started_tx {
+        let _ = try db.exec("COMMIT")
+    }
+    res?
     ProjectEvalCache { sources: sources, accounts: accounts, custom: custom }
 }
 
@@ -524,40 +583,80 @@ priv fn persist_lead_score(mut db: bsqlite.Database, ls: CrmLeadScore, bjson: st
     )?
 }
 
-priv fn upsert_score_chunk(
-    mut db: bsqlite.Database, items: [CrmLeadScore], jsons: [str], from: u64, to: u64,
+priv fn find_score_rowids(
+    mut db: bsqlite.Database, items: [CrmLeadScore], mut existing: Vec<(u64, i64)>, mut missing: Vec<u64>,
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let n = to - from
-    let sql = std.bytes.Bytes.with_capacity(180u64 + n * 24u64)
-    sql.push_str("INSERT INTO fw_lead_scores (project_id, contact_id, score, breakdown_json, computed_at) VALUES ")
-    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(n * 5u64)
-    let k: u64 = 0u64
-    while k < n {
-        if k > 0u64 { sql.push_byte(',') }
-        let base = (k * 5u64).to_i64()
-        sql.push_str("(?${base + 1i64},?${base + 2i64},?${base + 3i64},?${base + 4i64},?${base + 5i64})")
-        let ls = items[from + k]
-        params.push(sql_text(ls.project_id.clone()))
-        params.push(sql_text(ls.contact_id.clone()))
-        params.push(sql_int(ls.score))
-        params.push(sql_text(jsons[from + k].clone()))
-        params.push(sql_int(ls.computed_at))
-        k += 1u64
+    let st = db.prepare("SELECT rowid FROM fw_lead_scores WHERE project_id = ?1 AND contact_id = ?2 LIMIT 1")?
+    let res: Result<(), bsqlite.Error> = try {
+        for i in 0u64..items.len() {
+            let ls = items[i]
+            st.bind(1u32, sql_text(ls.project_id.clone()))?
+            st.bind(2u32, sql_text(ls.contact_id.clone()))?
+            if st.step(mut db)? == .Row {
+                existing.push((i, bloodkit.sqlite.stmt_col_i64(st, 0u32)?))
+            } else {
+                missing.push(i)
+            }
+            st.reset(mut db)?
+        }
+        ()
     }
-    sql.push_str(" ON CONFLICT(project_id, contact_id) DO UPDATE SET score=excluded.score, breakdown_json=excluded.breakdown_json, computed_at=excluded.computed_at")
-    let _ = db.exec_params(std.bytes.Bytes.into_str_lossy(move sql), params.view_of())?
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
+}
+
+priv fn update_scores_by_rowid(
+    mut db: bsqlite.Database, items: [CrmLeadScore], jsons: [str], existing: [(u64, i64)],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if existing.is_empty() { return }
+    let st = db.prepare("UPDATE fw_lead_scores SET score = ?1, breakdown_json = ?2, computed_at = ?3 WHERE rowid = ?4")?
+    let res: Result<(), bsqlite.Error> = try {
+        for (idx, rid) in existing {
+            let ls = items[idx]
+            st.bind(1u32, sql_int(ls.score))?
+            st.bind(2u32, sql_text(jsons[idx].clone()))?
+            st.bind(3u32, sql_int(ls.computed_at))?
+            st.bind(4u32, sql_int(rid))?
+            let _ = st.step(mut db)?
+            st.reset(mut db)?
+        }
+        ()
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
+}
+
+priv fn insert_missing_scores(
+    mut db: bsqlite.Database, items: [CrmLeadScore], jsons: [str], missing: [u64],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if missing.is_empty() { return }
+    let st = db.prepare("INSERT INTO fw_lead_scores (project_id, contact_id, score, breakdown_json, computed_at) VALUES (?1,?2,?3,?4,?5)")?
+    let res: Result<(), bsqlite.Error> = try {
+        for idx in missing {
+            let ls = items[idx]
+            st.bind(1u32, sql_text(ls.project_id.clone()))?
+            st.bind(2u32, sql_text(ls.contact_id.clone()))?
+            st.bind(3u32, sql_int(ls.score))?
+            st.bind(4u32, sql_text(jsons[idx].clone()))?
+            st.bind(5u32, sql_int(ls.computed_at))?
+            let _ = st.step(mut db)?
+            st.reset(mut db)?
+        }
+        ()
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
 }
 
 priv fn persist_lead_scores_batch(mut db: bsqlite.Database, items: [CrmLeadScore], jsons: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
     if items.is_empty() { return }
     let _ = db.exec("BEGIN IMMEDIATE")?
     let res: Result<(), bsqlite.Error> = try {
-        let pos: u64 = 0u64
-        while pos < items.len() {
-            let end = if pos + 120u64 < items.len() { pos + 120u64 } else { items.len() }
-            upsert_score_chunk(mut db, items, jsons, pos, end)?
-            pos = end
-        }
+        let existing: Vec<(u64, i64)> = Vec.with_capacity(items.len())
+        let missing: Vec<u64> = []
+        find_score_rowids(mut db, items, mut existing, mut missing)?
+        update_scores_by_rowid(mut db, items, jsons, existing.view_of())?
+        insert_missing_scores(mut db, items, jsons, missing.view_of())?
         .Ok(())
     } catch { e => .Err(e) }
     match res {
@@ -592,18 +691,33 @@ pub fn crm_lead_score_batch(
     validate_crm_project(proj)?
     let stage = if stage_raw.trim().is_empty() { "" } else { lifecycle_stage_str(parse_lifecycle_stage(stage_raw)?) }
     let lim = if limit <= 0i64 { 100i64 } else if limit > SCORE_BATCH_MAX { SCORE_BATCH_MAX } else { limit }
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(stage), sql_int(lim)]
-    let rs = db.query_params(
-        "SELECT id, lifecycle_stage, ltv_cents, tags_csv FROM fw_contacts WHERE project_id = ?1 AND (?2 = '' OR lifecycle_stage = ?2) ORDER BY created_s DESC, id ASC LIMIT ?3",
-        p.view_of(),
-    )?
+    let rs = if stage.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(lim)]
+        db.query_params(
+            "SELECT id, lifecycle_stage, ltv_cents, tags_csv FROM fw_contacts WHERE project_id = ?1 ORDER BY created_s DESC, id ASC LIMIT ?2",
+            p.view_of(),
+        )?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(stage), sql_int(lim)]
+        db.query_params(
+            "SELECT id, lifecycle_stage, ltv_cents, tags_csv FROM fw_contacts WHERE project_id = ?1 AND lifecycle_stage = ?2 ORDER BY created_s DESC, id ASC LIMIT ?3",
+            p.view_of(),
+        )?
+    }
+    if rs.rows.is_empty() { return [] }
+    let slims: Vec<LeadRowSlim> = Vec.with_capacity(rs.rows.len())
+    let cids: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let cid = row_str(r, 0u64)
+        cids.push(cid.clone())
+        slims.push(LeadRowSlim { id: cid, lifecycle_stage: row_str(r, 1u64), ltv_cents: row_i64(r, 2u64), tags_csv: row_str(r, 3u64) })
+    }
     let rules = crm_score_rule_list(mut db, proj.clone(), true)?
     let (compiled, nf) = compile_score_rules(rules.view_of())
-    let cache = load_project_eval_cache(mut db, proj.clone(), nf)?
-    let out: Vec<CrmLeadScore> = Vec.with_capacity(rs.rows.len())
-    let jsons: Vec<str> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
-        let slim = LeadRowSlim { id: row_str(r, 0u64), lifecycle_stage: row_str(r, 1u64), ltv_cents: row_i64(r, 2u64), tags_csv: row_str(r, 3u64) }
+    let cache = load_project_eval_cache(mut db, proj.clone(), cids.view_of(), nf)?
+    let out: Vec<CrmLeadScore> = Vec.with_capacity(slims.len())
+    let jsons: Vec<str> = Vec.with_capacity(slims.len())
+    for slim in slims {
         let (ls, bjson) = eval_compiled_contact(proj.clone(), slim, cache, compiled.view_of(), now_s)
         out.push(ls)
         jsons.push(bjson)
@@ -619,21 +733,54 @@ pub fn crm_lead_scores_list(
     let proj = project_id.trim()
     validate_crm_project(proj)?
     let lim = if limit <= 0i64 { 50i64 } else if limit > 500i64 { 500i64 } else { limit }
-    let has_min = if min_score is .Some(_) { 1i64 } else { 0i64 }
-    let min_val = min_score ?? 0i64
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(has_min), sql_int(min_val), sql_int(lim)]
-    let rs = db.query_params(
-        "SELECT s.project_id, s.contact_id, COALESCE(c.full_name, ''), COALESCE(c.email_norm, ''), COALESCE(c.lifecycle_stage, ''), COALESCE(c.ltv_cents, 0), s.score, s.breakdown_json, s.computed_at FROM fw_lead_scores s LEFT JOIN fw_contacts c ON c.project_id = s.project_id AND c.id = s.contact_id WHERE s.project_id = ?1 AND (?2 = 0 OR s.score >= ?3) ORDER BY s.score DESC, s.contact_id ASC LIMIT ?4",
-        p.view_of(),
-    )?
-    let out: Vec<CrmLeadScoreRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
-        out.push(CrmLeadScoreRow {
-            project_id: row_str(r, 0u64), contact_id: row_str(r, 1u64), full_name: row_str(r, 2u64),
-            email_norm: row_str(r, 3u64), lifecycle_stage: row_str(r, 4u64), ltv_cents: row_i64(r, 5u64),
-            score: row_i64(r, 6u64), breakdown_json: row_str(r, 7u64), computed_at: row_i64(r, 8u64),
-        })
+    let rs = match min_score {
+        .None => {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(lim)]
+            db.query_params(
+                "SELECT project_id, contact_id, score, breakdown_json, computed_at FROM fw_lead_scores WHERE project_id = ?1 ORDER BY score DESC, contact_id ASC LIMIT ?2",
+                p.view_of(),
+            )?
+        }
+        .Some(min_val) => {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(min_val), sql_int(lim)]
+            db.query_params(
+                "SELECT project_id, contact_id, score, breakdown_json, computed_at FROM fw_lead_scores WHERE project_id = ?1 AND score >= ?2 ORDER BY score DESC, contact_id ASC LIMIT ?3",
+                p.view_of(),
+            )?
+        }
     }
+    if rs.rows.is_empty() { return [] }
+    let out: Vec<CrmLeadScoreRow> = Vec.with_capacity(rs.rows.len())
+    let started_tx = !db.is_in_transaction()
+    if started_tx { let _ = db.exec("BEGIN")? }
+    let st = db.prepare("SELECT full_name, email_norm, lifecycle_stage, ltv_cents FROM fw_contacts WHERE id = ?1 AND project_id = ?2 LIMIT 1")?
+    let res: Result<(), bsqlite.Error> = try {
+        st.bind(2u32, sql_text(proj))?
+        for r in rs.rows {
+            let cid = row_str(r, 1u64)
+            st.bind(1u32, sql_text(cid.clone()))?
+            let full_name = ""
+            let email_norm = ""
+            let stage = ""
+            let ltv: i64 = 0i64
+            if st.step(mut db)? == .Row {
+                full_name = val_to_str(st.column(0u32)?)
+                email_norm = val_to_str(st.column(1u32)?)
+                stage = val_to_str(st.column(2u32)?)
+                ltv = bloodkit.sqlite.stmt_col_i64(st, 3u32)?
+            }
+            st.reset(mut db)?
+            out.push(CrmLeadScoreRow {
+                project_id: row_str(r, 0u64), contact_id: cid, full_name: full_name,
+                email_norm: email_norm, lifecycle_stage: stage, ltv_cents: ltv,
+                score: row_i64(r, 2u64), breakdown_json: row_str(r, 3u64), computed_at: row_i64(r, 4u64),
+            })
+        }
+        ()
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    if started_tx { let _ = try db.exec("COMMIT") }
+    res?
     out
 }
 

@@ -63,7 +63,7 @@ test "cl-1360: shared scan keeps the clean/secret verdicts freewill relies on" {
 }
 
 test "cl-1360: stdio MCP echoes the request id on -32602 and stays silent for bad notifications" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let r = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":\"bad\"}") ?? ""
@@ -76,7 +76,7 @@ test "cl-1360: stdio MCP echoes the request id on -32602 and stays silent for ba
 }
 
 test "cl-1360: remote MCP echoes the request id on -32602 and accepts bad notifications with 202" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?

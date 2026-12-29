@@ -144,7 +144,7 @@ test "v6 ops store upgrades to v7 with the span watermark table and triggers, id
         let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_otel_span_gen','trg_fw_spans_gen_del','trg_fw_spans_gen_upd')")?
         assert row_i64(rs.rows[0u64], 0u64) == 3i64
         let uv = db.query("PRAGMA user_version")?
-        assert row_i64(uv.rows[0u64], 0u64) == 7i64
+        assert row_i64(uv.rows[0u64], 0u64) == 8i64
         let g = db.query("SELECT COUNT(*), MAX(gen) FROM fw_otel_span_gen")?
         assert row_i64(g.rows[0u64], 0u64) == 1i64 && row_i64(g.rows[0u64], 1u64) == 0i64
         let cnt = db.query("SELECT COUNT(*) FROM fw_otel_spans")?

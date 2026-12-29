@@ -301,6 +301,7 @@ test "calibrate-5: dot-free MCP tools (freewill_decision_outcome, freewill_decis
             );
             INSERT INTO fw_decisions (id, project_id, app_id, title, context, status, decided_at)
             VALUES ('dec_legacy_cal', 'decidy', 'decidy', 'Legacy decided card', 'Old ctx', 'decided', 1700000000000);
+            PRAGMA user_version = 7;
         """)?
         init_schema(mut db)?
         init_schema(mut db)?
@@ -342,7 +343,7 @@ test "calibrate-5: dot-free MCP tools (freewill_decision_outcome, freewill_decis
         assert ok5 && txt5.contains("\"overall_brier\":0.04") && txt5.contains("\"due_for_review_count\":0")
 
         // 4. Dropping tally table and re-running init_schema twice backfills tally idempotently
-        let _ = db.exec("DROP TABLE fw_decision_calib_tally")?
+        let _ = db.exec("DROP TABLE fw_decision_calib_tally; PRAGMA user_version = 7")?
         init_schema(mut db)?
         init_schema(mut db)?
         let rebuilt = get_decisions_calibration(mut db, "decidy", 10i64, now_ms())?

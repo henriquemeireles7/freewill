@@ -8,7 +8,7 @@ priv fn skip_dispatch_probe(name: str) -> bool {
 }
 
 test "cl-e3ca: every listed db command is dispatched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let checked: u64 = 0u64

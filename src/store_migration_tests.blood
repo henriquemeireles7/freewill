@@ -83,7 +83,7 @@ test "pre-a21ab5a v3 database file with rows gains the read indexes idempotently
             bsqlite.Database.close(move db)
             let (indexes, mcp_tables, ver, rows, integrity, wm_objects) = seen?
             assert indexes == 7i64 && mcp_tables == 2i64
-            assert ver == 7i64 && wm_objects == 3i64
+            assert ver == 8i64 && wm_objects == 3i64
             assert rows == legacy_rows
             assert integrity == "ok"
         }
@@ -101,7 +101,7 @@ test "v2 and unversioned legacy schemas with rows also converge on the current r
             init_schema(mut db)?
             init_schema(mut db)?
             assert smt_index_count(mut db)? == 7i64 && smt_mcp_tables(mut db)? == 2i64
-            assert smt_user_version(mut db)? == 7i64 && smt_watermark_objects(mut db)? == 3i64
+            assert smt_user_version(mut db)? == 8i64 && smt_watermark_objects(mut db)? == 3i64
             assert smt_row_counts(mut db)? == "3/5/4/2"
             let prio = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_fw_tasks_prio'")?
             assert row_i64(prio.rows[0u64], 0u64) == 1i64

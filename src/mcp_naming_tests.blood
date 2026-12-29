@@ -19,7 +19,7 @@ priv fn is_valid_mcp_tool_name(name: str) -> bool {
 }
 
 test "cl-eac0: tools/list emits zero dotted names and all 83 tools match ^[a-zA-Z0-9_-]{1,64}$" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -52,7 +52,7 @@ test "cl-eac0: tools/list emits zero dotted names and all 83 tools match ^[a-zA-
 }
 
 test "cl-eac0: canonical underscore and 1-release legacy dotted aliases behave identically on stdio and remote /mcp" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -133,7 +133,7 @@ test "cl-eac0: canonical underscore and 1-release legacy dotted aliases behave i
 }
 
 test "cl-5dff: crm_lookup_contact schema exposes identity kind enum and CRM inputs return what/why/fix errors" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -230,7 +230,7 @@ priv fn mcp_name_bench_median(mut xs: Vec<f64>) -> f64 {
 
 @tag("bench")
 test "cl-eac0 bench: 7-run medians for tools/list size+latency and canonical/alias tools/call dispatch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?

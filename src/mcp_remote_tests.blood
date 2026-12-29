@@ -32,7 +32,7 @@ priv fn is_forbidden_rpc(res: HttpResponse) -> bool {
 }
 
 test "sec-17: /mcp without a bearer token is 401 with WWW-Authenticate, loopback included" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -53,7 +53,7 @@ test "sec-17: /mcp without a bearer token is 401 with WWW-Authenticate, loopback
 }
 
 test "sec-18: wrong or malformed bearer tokens are 401 invalid_token" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -74,7 +74,7 @@ test "sec-18: wrong or malformed bearer tokens are 401 invalid_token" {
 }
 
 test "sec-19: a revoked token is rejected with 401" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -92,7 +92,7 @@ test "sec-19: a revoked token is rejected with 401" {
 }
 
 test "sec-20: an expired token is rejected with 401" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -109,7 +109,7 @@ test "sec-20: an expired token is rejected with 401" {
 }
 
 test "sec-21: a crm:read token cannot call a crm:write tool" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -126,7 +126,7 @@ test "sec-21: a crm:read token cannot call a crm:write tool" {
 }
 
 test "sec-22: approval_decide is never callable remotely, even with every scope" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -148,7 +148,7 @@ test "sec-22: approval_decide is never callable remotely, even with every scope"
 }
 
 test "sec-23: a cross-project project_id is denied without leaking data" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -167,7 +167,7 @@ test "sec-23: a cross-project project_id is denied without leaking data" {
 }
 
 test "sec-24: a missing project_id never falls back to a project outside the allow-list" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -192,7 +192,7 @@ test "sec-24: a missing project_id never falls back to a project outside the all
 }
 
 test "sec-25: a foreign Origin is rejected; loopback and allow-listed origins pass" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -216,7 +216,7 @@ test "sec-25: a foreign Origin is rejected; loopback and allow-listed origins pa
 }
 
 test "sec-26: per-token fixed-window rate limit returns 429 with Retry-After" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -240,7 +240,7 @@ test "sec-26: per-token fixed-window rate limit returns 429 with Retry-After" {
 }
 
 test "sec-27: tools/list shows only the tools the token may call" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -281,7 +281,7 @@ test "sec-27: tools/list shows only the tools the token may call" {
 }
 
 test "sec-28: mcp-token list never returns the token or its digest; only the digest is stored" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let now_s = now_ms() / 1000i64
@@ -301,7 +301,7 @@ test "sec-28: mcp-token list never returns the token or its digest; only the dig
 }
 
 test "sec-29: mcp-token CLI validates scopes, projects and ttl and prints the token once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let created = dispatch_mcp_token(mut db, "mcp-token", ["create", "--label", "Claude", "--scopes", "crm:read,crm:write", "--projects=eddy,scaly", "--ttl-days", "7"]) ?? ""
@@ -330,7 +330,7 @@ test "sec-29: mcp-token CLI validates scopes, projects and ttl and prints the to
 }
 
 test "sec-30: /mcp transport rules: POST only, 202 notifications, version negotiation, no batches" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -367,7 +367,7 @@ test "sec-30: /mcp transport rules: POST only, 202 notifications, version negoti
 }
 
 test "sec-31: an allowed CRM read matches stdio byte-for-byte and the audit row holds no arguments or PII" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -396,7 +396,7 @@ test "sec-31: an allowed CRM read matches stdio byte-for-byte and the audit row 
 }
 
 test "sec-32: every tools/call is guarded and audited, even with a blank or missing tool name" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -419,7 +419,7 @@ test "sec-32: every tools/call is guarded and audited, even with a blank or miss
 }
 
 test "sec-33: a v5 ops store upgrades to v7 with the token and audit tables, idempotently" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("DROP TABLE fw_mcp_tokens; DROP TABLE fw_mcp_audit; PRAGMA user_version = 5")?
@@ -428,7 +428,7 @@ test "sec-33: a v5 ops store upgrades to v7 with the token and audit tables, ide
         let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_mcp_tokens','fw_mcp_audit','idx_fw_mcp_tokens_digest')")?
         assert row_i64(rs.rows[0u64], 0u64) == 3i64
         let uv = db.query("PRAGMA user_version")?
-        assert row_i64(uv.rows[0u64], 0u64) == 7i64
+        assert row_i64(uv.rows[0u64], 0u64) == 8i64
     }
 }
 
@@ -465,7 +465,7 @@ test "sec-34: every pillar tool is mapped, takes project_id, and is never human-
 }
 
 test "sec-35: a crm:read token reads each pillar but gets -32003 on each pillar write" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -507,7 +507,7 @@ test "sec-35: a crm:read token reads each pillar but gets -32003 on each pillar 
 }
 
 test "sec-36: money-gated pillar tools need crm:write and keep the Four-Stops solve lock remotely" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -550,7 +550,7 @@ test "sec-36: money-gated pillar tools need crm:write and keep the Four-Stops so
 }
 
 test "sec-37: pillar tools deny cross-project calls and never read another project's records" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let crm_db = open_crm_store(":memory:")?
@@ -590,7 +590,7 @@ priv fn remote_bench_median(mut xs: Vec<f64>) -> f64 {
 
 @tag("bench")
 test "sec-38 bench: remote tools/call auth+guard+dispatch for crm_ticket_list on file stores (5-run medians)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("fw-mcp-bench")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let db = open_store(dir.join("ops.db"))?

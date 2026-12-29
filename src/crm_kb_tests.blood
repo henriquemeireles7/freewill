@@ -25,7 +25,7 @@ priv fn kb_vote_code(mut crm: bsqlite.Database, proj: str, key: str, helpful: bo
 }
 
 test "kb crud, project isolation, search ranking, and helpful/unhelpful votes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0: i64 = 1_760_000_000i64
@@ -88,7 +88,7 @@ test "kb crud, project isolation, search ranking, and helpful/unhelpful votes" {
 }
 
 test "help center html: XSS escaping, safe markdown links, dark/light CSS, and draft hiding" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -139,7 +139,7 @@ test "help center html: XSS escaping, safe markdown links, dark/light CSS, and d
 }
 
 test "kb ticket answer drafts: grounded citations, Four-Stops money lock, zero PII in ops.db, zero auto-send" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -210,7 +210,7 @@ test "kb ticket answer drafts: grounded citations, Four-Stops money lock, zero P
 }
 
 test "kb http api and remote mcp scopes enforce project_id and crm:read vs crm:write" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -284,7 +284,7 @@ priv fn kb_bench_median(mut xs: Vec<f64>) -> f64 {
 
 @tag("bench")
 test "kb speed bench: 7-run median search + help html render over 500 articles" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let crm = open_crm_store(":memory:")?
         defer bsqlite.Database.close(move crm)
         let t0: i64 = 1_760_000_000i64

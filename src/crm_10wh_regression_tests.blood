@@ -211,3 +211,137 @@ test "10wh regression: legacy crm db upgrades all new companion indexes idempote
         assert row_i64(rs.rows[0u64], 0u64) == 11i64
     }
 }
+
+test "10wh r13: kb_render_markdown O(N) inline scan parity on unmatched/unsafe/nested/valid syntax" {
+    // Mixed valid, unsafe, unmatched brackets, unmatched links, nested brackets, and backticks
+    let sample = "[[a](javascript:alert(1))[b](https://ok.dev/x) [unmatched](no_close and `code <x>` and `unclosed & [tail"
+    let rendered = kb_render_markdown(sample)
+    assert rendered == "<p>[[a](javascript:alert(1))<a href=\"https://ok.dev/x\" rel=\"noopener noreferrer\">b</a> [unmatched](no_close and <code>code &lt;x&gt;</code> and `unclosed &amp; [tail</p>"
+
+    let nested_ok = "[[nested](https://ok.dev/y)"
+    assert kb_render_markdown(nested_ok) == "<p><a href=\"https://ok.dev/y\" rel=\"noopener noreferrer\">[nested</a></p>"
+
+    // 64 KiB adversarial line completes in linear time with exact escaped output
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    for _ in 0u64..65536u64 { buf.push_byte('[') }
+    let adv = std.bytes.Bytes.into_str_lossy(move buf)
+    let out = kb_render_markdown(adv)
+    assert out.len() == 65536u64 + 7u64
+    assert out.starts_with("<p>[[[[") && out.ends_with("]]]]" ) == false
+    assert out.ends_with("[[[[</p>")
+}
+
+test "10wh r13: ops store user_version=8 gates four-stops/calibration DDL cleanly" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let uv = db.query("PRAGMA user_version")?
+        assert row_i64(uv.rows[0u64], 0u64) == 8i64
+        // Repeat init_schema is a pure read no-op
+        init_schema(mut db)?
+        let uv2 = db.query("PRAGMA user_version")?
+        assert row_i64(uv2.rows[0u64], 0u64) == 8i64
+        let objs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_decision_calib_tally','idx_fw_dec_calib_outcome','idx_fw_dec_review_range','idx_fw_dec_superseded','idx_fw_dec_supersedes')")?
+        assert row_i64(objs.rows[0u64], 0u64) == 5i64
+    }
+}
+
+test "10wh r13: webhooks split due merge order, enabled filter, indexes and parallel delivery parity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_760_000_000i64
+
+        // Verify both new webhook delivery indexes exist & survive legacy upgrade
+        let _ = crm.exec("DROP INDEX idx_crm_wh_del_created; DROP INDEX idx_crm_wh_del_status_created;")?
+        init_crm_webhooks_schema(mut crm)?
+        let idx = crm.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_crm_wh_del_created','idx_crm_wh_del_status_created')")?
+        assert row_i64(idx.rows[0u64], 0u64) == 2i64
+
+        let all_evs: Vec<str> = ["*"]
+        let ep_on = crm_webhook_register_with(mut crm, "eddy", "http://127.0.0.1:1/on", all_evs.view_of(), "whsec_r13_wh_on_123456", false, true, t0)?
+        let ep_off = crm_webhook_register_with(mut crm, "eddy", "http://127.0.0.1:1/off", all_evs.view_of(), "whsec_r13_wh_off_12345", false, true, t0)?
+        let _ = crm_webhook_set_enabled(mut crm, "eddy", ep_off.endpoint.id.clone(), false, t0)?
+
+        // Seed interleaved pending, due retry_wait, future retry_wait, disabled-endpoint pending, and delivered
+        let _ = crm.exec("""
+            INSERT INTO fw_webhook_deliveries (id, project_id, endpoint_id, event_type, idempotency_key, payload_json, signature, status, attempts, max_attempts, next_attempt_at, last_status_code, last_error, created_at, updated_at) VALUES
+                ('d_r1', 'eddy', '${ep_on.endpoint.id}', 'deal.won', 'k1', '{}', '', 'retry_wait', 1, 3, 100, 500, 'err', 10, 10),
+                ('d_p1', 'eddy', '${ep_on.endpoint.id}', 'deal.won', 'k2', '{}', '', 'pending', 0, 3, 0, 0, '', 20, 20),
+                ('d_r2', 'eddy', '${ep_on.endpoint.id}', 'deal.won', 'k3', '{}', '', 'retry_wait', 1, 3, 150, 500, 'err', 20, 20),
+                ('d_p2', 'eddy', '${ep_on.endpoint.id}', 'deal.won', 'k4', '{}', '', 'pending', 0, 3, 0, 0, '', 30, 30),
+                ('d_fut', 'eddy', '${ep_on.endpoint.id}', 'deal.won', 'k5', '{}', '', 'retry_wait', 1, 3, 999, 500, 'err', 5, 5),
+                ('d_off', 'eddy', '${ep_off.endpoint.id}', 'deal.won', 'k6', '{}', '', 'pending', 0, 3, 0, 0, '', 1, 1),
+                ('d_done', 'eddy', '${ep_on.endpoint.id}', 'deal.won', 'k7', '{}', '', 'delivered', 1, 3, 0, 200, '', 2, 2);
+        """)?
+
+        // Dry run at now=200 must return exact (created_at ASC, id ASC) order: d_r1 (10), d_p1 (20), d_r2 (20), d_p2 (30)
+        let dry = crm_webhook_deliver_due_with(mut crm, "eddy", 10i64, true, false, true, 200i64)?
+        assert dry.processed == 4i64
+        assert dry.outcomes[0u64].delivery_id == "d_r1"
+        assert dry.outcomes[1u64].delivery_id == "d_p1"
+        assert dry.outcomes[2u64].delivery_id == "d_r2"
+        assert dry.outcomes[3u64].delivery_id == "d_p2"
+
+        // Limit=2 trims merged result cleanly
+        let lim2 = crm_webhook_deliver_due_with(mut crm, "eddy", 2i64, true, false, true, 200i64)?
+        assert lim2.processed == 2i64
+        assert lim2.outcomes[0u64].delivery_id == "d_r1" && lim2.outcomes[1u64].delivery_id == "d_p1"
+
+        // force_retry includes d_fut (created_at=5) first
+        let forced = crm_webhook_deliver_due_with(mut crm, "eddy", 10i64, true, true, true, 200i64)?
+        assert forced.processed == 5i64 && forced.outcomes[0u64].delivery_id == "d_fut"
+
+        // Non-dry-run parallel fanout (>=2 items) preserves exact outcome order and updates DB atomically
+        let live = crm_webhook_deliver_due_with(mut crm, "eddy", 3i64, false, false, true, 200i64)?
+        assert live.processed == 3i64 && live.retry_wait == 3i64
+        assert live.outcomes[0u64].delivery_id == "d_r1"
+        assert live.outcomes[1u64].delivery_id == "d_p1"
+        assert live.outcomes[2u64].delivery_id == "d_r2"
+    }
+}
+
+test "10wh r13: lead scoring indexes, scoped eval cache, rowid upsert (new+existing), and scores list" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_760_000_000i64
+
+        // Verify both new contact indexes exist & survive legacy upgrade
+        let _ = crm.exec("DROP INDEX idx_crm_contacts_proj_created; DROP INDEX idx_crm_contacts_proj_stage_created;")?
+        init_crm_scoring_schema(mut crm)?
+        let idx = crm.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_crm_contacts_proj_created','idx_crm_contacts_proj_stage_created')")?
+        assert row_i64(idx.rows[0u64], 0u64) == 2i64
+
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Trial", field: "stage", op: "eq", value: "trial", points: 40i64 }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Google", field: "source", op: "contains", value: "google", points: 30i64 }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "HasAcc", field: "has_account", op: "exists", value: "", points: 20i64 }, t0)?
+
+        let c1 = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "First", email: "c1@ex.com" }, t0)?
+        let c2 = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Second", email: "c2@ex.com" }, t0 + 10i64)?
+        let _ = set_lifecycle_stage(mut crm, "eddy", c2.id.clone(), "trial", t0 + 11i64)?
+        let _ = record_attribution(mut crm, "eddy", c2.id.clone(), "first", "google_cpc", "cpc", "", "", "", "", t0 + 12i64)?
+        let acc = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Beta", domain: "beta.ex" }, t0 + 12i64)?
+        let _ = link_contact_account(mut crm, "eddy", c2.id.clone(), acc.id.clone(), "owner", true, t0 + 12i64)?
+
+        // First batch inserts both new score rows (c2=90, c1=0)
+        let b1 = crm_lead_score_batch(mut crm, "eddy", "", 10i64, t0 + 20i64)?
+        assert b1.len() == 2u64 && b1[0u64].contact_id == c2.id && b1[0u64].score == 90i64 && b1[1u64].score == 0i64
+
+        // Add third contact & re-run batch -> exercises mixed UPDATE (existing rowids) + INSERT (missing)
+        let c3 = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Third", email: "c3@ex.com" }, t0 + 30i64)?
+        let _ = set_lifecycle_stage(mut crm, "eddy", c3.id.clone(), "trial", t0 + 31i64)?
+        let b2 = crm_lead_score_batch(mut crm, "eddy", "trial", 10i64, t0 + 40i64)?
+        assert b2.len() == 2u64 && b2[0u64].contact_id == c2.id && b2[0u64].score == 90i64 && b2[1u64].contact_id == c3.id && b2[1u64].score == 40i64
+
+        // Verify list with None, Some(min), and orphan score row LEFT JOIN fallback
+        let _ = crm.exec("INSERT INTO fw_lead_scores (project_id, contact_id, score, breakdown_json, computed_at) VALUES ('eddy', 'cnt_orphan', 95, '[]', 1)")?
+        let all_scores = crm_lead_scores_list(mut crm, "eddy", .None, 10i64)?
+        assert all_scores.len() == 4u64
+        assert all_scores[0u64].contact_id == "cnt_orphan" && all_scores[0u64].full_name == "" && all_scores[0u64].score == 95i64
+        assert all_scores[1u64].contact_id == c2.id && all_scores[1u64].full_name == "Second" && all_scores[1u64].score == 90i64
+
+        let high_scores = crm_lead_scores_list(mut crm, "eddy", .Some(50i64), 10i64)?
+        assert high_scores.len() == 2u64 && high_scores[0u64].contact_id == "cnt_orphan" && high_scores[1u64].contact_id == c2.id
+    }
+}

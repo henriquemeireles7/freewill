@@ -27,7 +27,7 @@ priv fn crm_row_count(mut crm: bsqlite.Database, table: str) -> i64 needs { std.
 }
 
 test "crm http: all 51 write endpoints reject omitted, empty, and whitespace project_id with 400 project_required" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -129,7 +129,7 @@ test "crm http: all 51 write endpoints reject omitted, empty, and whitespace pro
 }
 
 test "crm http: explicit project_id via body, header, or query succeeds; conflicts 403; unknown 404; reads unbroken" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -241,7 +241,7 @@ test "crm http: explicit project_id via body, header, or query succeeds; conflic
 }
 
 test "crm stdio mcp: all 29 write tools reject missing/blank project_id with project_required; reads remain working" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
@@ -337,7 +337,7 @@ priv fn proj_bench_median(mut xs: Vec<f64>) -> f64 {
 
 @tag("bench")
 test "crm project_required bench: 5-run median HTTP + MCP write validation & dispatch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
         let crm = open_crm_store(":memory:")?
