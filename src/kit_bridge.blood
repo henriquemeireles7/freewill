@@ -1,7 +1,7 @@
 namespace freewill
 
 // ---------------------------------------------------------------------------
-// Bloodkit v0.2.0 & Clot v0.11.0 Bridge:
+// Bloodkit & Clot.lib Bridge:
 // - Hybrid decision & context recall (bloodkit.search) + evals + stale guard
 // - Conflict-free 3-way policy/draft JSON merge (clot.lib.structured)
 // - Durable SQLite WAL orchestration job queue (bloodkit.queue)
@@ -9,10 +9,7 @@ namespace freewill
 
 pub const KIT_DEFAULT_NS: str = "decisions"
 pub const KIT_DEFAULT_QUEUE: str = "orchestration"
-
-priv fn kit_protected_prefixes() -> Vec<str> {
-    ["system/", "policy/"]
-}
+const KIT_PROTECTED_PREFIXES: [str; 2] = ["system/", "policy/"]
 
 priv fn norm_kit_ns(project_id: str) -> str {
     let t = project_id.trim()
@@ -32,8 +29,7 @@ pub fn init_kit_bridge(mut db: bsqlite.Database) -> Result<bool, str> needs { st
 
 /// Returns true if `doc_id` is protected (`system/`, `policy/`).
 pub fn is_protected_context_id(doc_id: str) -> bool {
-    let prefixes = kit_protected_prefixes()
-    bloodkit.search.is_protected_doc_id(doc_id, prefixes.view_of())
+    bloodkit.search.is_protected_doc_id(doc_id, KIT_PROTECTED_PREFIXES)
 }
 
 /// Indexes or updates a decision/context document with protected-prefix enforcement.
@@ -46,7 +42,6 @@ pub fn index_decision_context(
     metadata_json: str,
     now_ms: i64,
 ) -> Result<str, str> needs { std.sys.Fs } {
-    let prefixes = kit_protected_prefixes()
     bloodkit.search.upsert_doc(
         mut db,
         norm_kit_ns(project_id),
@@ -55,7 +50,7 @@ pub fn index_decision_context(
         content,
         metadata_json,
         now_ms,
-        prefixes.view_of(),
+        KIT_PROTECTED_PREFIXES,
     )
 }
 
@@ -119,6 +114,9 @@ pub fn enqueue_orchestration_job(
     now_ms: i64,
 ) -> Result<str, str> needs { std.sys.Fs } {
     let q = norm_kit_queue(spec.queue)
+    if q == spec.queue {
+        return bloodkit.queue.enqueue(mut db, spec, now_ms)
+    }
     let normalized = bloodkit.queue.JobSpec {
         id: spec.id.clone(),
         queue: q,
