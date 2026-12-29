@@ -7,7 +7,8 @@ pub struct WebAsset {
     pub body: str
 }
 
-pub const GZIP_ASSET_LEVEL: u8 = 6u8
+// Compressed once at server start (warm_gzip_asset_cache), so max compression pays zero per-request CPU.
+pub const GZIP_ASSET_LEVEL: u8 = 9u8
 
 // Gzipped copies of the embedded assets, filled once per server (warm_gzip_asset_cache) so a
 // request never pays for compression.
@@ -25,27 +26,42 @@ pub fn gzip_compress_str(body: str) -> std.bytes.Bytes {
     std.bytes.Bytes.from_vec(std.compress.gzip.compress_level(raw.view_of(), GZIP_ASSET_LEVEL))
 }
 
-priv fn get_or_fill_gz(mut slot: Option<std.bytes.Bytes>, body: str) -> std.bytes.Bytes {
-    if slot is .Some(cached) { return cached.clone() }
+priv fn gz_slot_or_fill(mut slot: Option<std.bytes.Bytes>, ctype: str, body: str) -> Option<(str, std.bytes.Bytes)> {
+    if slot is .Some(cached) { return .Some((ctype.clone(), cached.clone())) }
     let gz = gzip_compress_str(body)
     slot = .Some(gz.clone())
-    gz
+    .Some((ctype.clone(), gz))
 }
 
-priv fn gz_for_path(mut cache: GzipAssetCache, path: str, body: str) -> std.bytes.Bytes {
-    if path == "/" || path == "/index.html" { return get_or_fill_gz(mut cache.index_html, body) }
-    if path == "/styles.css" { return get_or_fill_gz(mut cache.styles_css, body) }
-    if path == "/app.js" { return get_or_fill_gz(mut cache.app_js, body) }
-    if path == "/crm.js" { return get_or_fill_gz(mut cache.crm_js, body) }
-    if path == "/crm.css" { return get_or_fill_gz(mut cache.crm_css, body) }
-    if path == "/favicon.svg" { return get_or_fill_gz(mut cache.favicon_svg, body) }
-    gzip_compress_str(body)
-}
-
-// Same paths and content types as get_web_asset; the body is the gzip member of the asset.
+// Single-dispatch warm cache lookup: avoids building WebAsset or cloning path on cache hits.
 pub fn get_web_asset_gzip_cached(mut cache: GzipAssetCache, path: str) -> Option<(str, std.bytes.Bytes)> {
-    let .Some(asset) = get_web_asset(path) else { return .None }
-    .Some((asset.content_type.clone(), gz_for_path(mut cache, path, asset.body)))
+    match path {
+        "/" | "/index.html" => {
+            if cache.index_html is .Some(cached) { return .Some(("text/html; charset=utf-8", cached.clone())) }
+            gz_slot_or_fill(mut cache.index_html, "text/html; charset=utf-8", web_asset_index_html())
+        }
+        "/styles.css" => {
+            if cache.styles_css is .Some(cached) { return .Some(("text/css; charset=utf-8", cached.clone())) }
+            gz_slot_or_fill(mut cache.styles_css, "text/css; charset=utf-8", web_asset_styles_css())
+        }
+        "/app.js" => {
+            if cache.app_js is .Some(cached) { return .Some(("application/javascript; charset=utf-8", cached.clone())) }
+            gz_slot_or_fill(mut cache.app_js, "application/javascript; charset=utf-8", web_asset_app_js())
+        }
+        "/crm.js" => {
+            if cache.crm_js is .Some(cached) { return .Some(("application/javascript; charset=utf-8", cached.clone())) }
+            gz_slot_or_fill(mut cache.crm_js, "application/javascript; charset=utf-8", web_asset_crm_js())
+        }
+        "/crm.css" => {
+            if cache.crm_css is .Some(cached) { return .Some(("text/css; charset=utf-8", cached.clone())) }
+            gz_slot_or_fill(mut cache.crm_css, "text/css; charset=utf-8", web_asset_crm_css())
+        }
+        "/favicon.svg" => {
+            if cache.favicon_svg is .Some(cached) { return .Some(("image/svg+xml", cached.clone())) }
+            gz_slot_or_fill(mut cache.favicon_svg, "image/svg+xml", web_asset_favicon_svg())
+        }
+        _ => .None
+    }
 }
 
 pub fn warm_gzip_asset_cache(mut cache: GzipAssetCache) {
@@ -56,10 +72,10 @@ pub fn warm_gzip_asset_cache(mut cache: GzipAssetCache) {
 
 priv fn web_asset_favicon_svg() -> str {
     r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-  <rect width="24" height="24" rx="4" fill="#0D1117"/>
-  <rect x="2" y="2" width="20" height="20" rx="3" stroke="#F1F5F9" stroke-width="1.75"/>
+  <rect width="24" height="24" rx="4" fill="#0F172A"/>
+  <rect x="2" y="2" width="20" height="20" rx="3" stroke="#F8FAFC" stroke-width="1.75"/>
   <path d="M7 8h10M7 12h6M7 16h3" stroke="#3B82F6" stroke-width="2" stroke-linecap="square"/>
-  <circle cx="16.5" cy="15.5" r="2.25" fill="#14B8A6"/>
+  <circle cx="16.5" cy="15.5" r="2.25" fill="#10B981"/>
 </svg>
 "###
 }
@@ -69,47 +85,37 @@ pub fn list_web_asset_paths() -> Vec<str> {
 }
 
 pub fn get_web_asset(path: str) -> Option<WebAsset> {
-    if path == "/" || path == "/index.html" {
-        return .Some(WebAsset {
+    match path {
+        "/" | "/index.html" => .Some(WebAsset {
             path: path.clone(),
             content_type: "text/html; charset=utf-8",
             body: web_asset_index_html(),
         })
-    }
-    if path == "/styles.css" {
-        return .Some(WebAsset {
+        "/styles.css" => .Some(WebAsset {
             path: "/styles.css",
             content_type: "text/css; charset=utf-8",
             body: web_asset_styles_css(),
         })
-    }
-    if path == "/app.js" {
-        return .Some(WebAsset {
+        "/app.js" => .Some(WebAsset {
             path: "/app.js",
             content_type: "application/javascript; charset=utf-8",
             body: web_asset_app_js(),
         })
-    }
-    if path == "/crm.js" {
-        return .Some(WebAsset {
+        "/crm.js" => .Some(WebAsset {
             path: "/crm.js",
             content_type: "application/javascript; charset=utf-8",
             body: web_asset_crm_js(),
         })
-    }
-    if path == "/crm.css" {
-        return .Some(WebAsset {
+        "/crm.css" => .Some(WebAsset {
             path: "/crm.css",
             content_type: "text/css; charset=utf-8",
             body: web_asset_crm_css(),
         })
-    }
-    if path == "/favicon.svg" {
-        return .Some(WebAsset {
+        "/favicon.svg" => .Some(WebAsset {
             path: "/favicon.svg",
             content_type: "image/svg+xml",
             body: web_asset_favicon_svg(),
         })
+        _ => .None
     }
-    .None
 }

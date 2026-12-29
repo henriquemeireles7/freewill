@@ -36,6 +36,7 @@ test "web assets include required Mission Control UI markers" {
         assert a.body.contains("view-crm-pipeline")
         assert a.body.contains("view-crm-tickets")
         assert a.body.contains("crm-dialog")
+        assert a.body.contains("var(--bui-accent)")
     }
 
     let css = get_web_asset("/styles.css")
@@ -44,8 +45,28 @@ test "web assets include required Mission Control UI markers" {
         assert a.content_type == "text/css; charset=utf-8"
         assert a.body.contains("[data-theme=\"dark\"]")
         assert a.body.contains("[data-theme=\"light\"]")
-        assert a.body.contains("#0D1117")
-        assert a.body.contains("#F6F4EF")
+        assert a.body.contains("@media (prefers-color-scheme: dark)")
+        assert a.body.contains("--bui-bg:")
+        assert a.body.contains("--bui-surface:")
+        assert a.body.contains("--bui-surface-elevated:")
+        assert a.body.contains("--bui-border:")
+        assert a.body.contains("--bui-text:")
+        assert a.body.contains("--bui-text-muted:")
+        assert a.body.contains("--bui-accent:")
+        assert a.body.contains("--bui-accent-ink:")
+        assert a.body.contains("--bui-accent-text:")
+        assert a.body.contains("--bui-success:")
+        assert a.body.contains("--bui-warning:")
+        assert a.body.contains("--bui-danger:")
+        assert a.body.contains("--bui-focus-ring:")
+        assert a.body.contains("outline: 2px solid var(--bui-focus-ring)")
+        // Legacy hand-rolled theme hex and variables must stay gone.
+        assert !a.body.contains("#0D1117")
+        assert !a.body.contains("#F6F4EF")
+        assert !a.body.contains("--cobalt:")
+        assert !a.body.contains("--terracotta:")
+        assert !a.body.contains("--ink:")
+        assert !a.body.contains("--panel:")
     }
 
     let js = get_web_asset("/app.js")
@@ -72,6 +93,13 @@ test "web assets include required Mission Control UI markers" {
     if crm_css is .Some(a) {
         assert a.content_type == "text/css; charset=utf-8"
         assert a.body.contains(".crm-kanban")
+        assert a.body.contains("var(--bui-text-muted)")
+        assert a.body.contains("var(--bui-border)")
+        assert a.body.contains("var(--bui-accent)")
+        assert !a.body.contains("var(--ink")
+        assert !a.body.contains("var(--cobalt")
+        assert !a.body.contains("var(--terracotta")
+        assert !a.body.contains("var(--panel")
         assert !a.body.contains("@import")
         assert !a.body.contains("url(")
     }
@@ -82,6 +110,20 @@ test "web assets include required Mission Control UI markers" {
         assert a.content_type == "image/svg+xml"
         assert a.body.contains("<svg")
     }
+}
+
+test "mission control gzipped first-load stays well below 72 KB target" {
+    let cache = GzipAssetCache {}
+    warm_gzip_asset_cache(mut cache)
+    let .Some((_, html_gz)) = get_web_asset_gzip_cached(mut cache, "/") else { assert false; return }
+    let .Some((_, css_gz)) = get_web_asset_gzip_cached(mut cache, "/styles.css") else { assert false; return }
+    let .Some((_, js_gz)) = get_web_asset_gzip_cached(mut cache, "/app.js") else { assert false; return }
+    let .Some((_, crm_css_gz)) = get_web_asset_gzip_cached(mut cache, "/crm.css") else { assert false; return }
+    let first_load_gz = html_gz.len() + css_gz.len() + js_gz.len()
+    // Target is < 72 KB (73,728 bytes); keep generous headroom (< 32 KB first load, < 5 KB styles.css).
+    assert first_load_gz < 32_768u64
+    assert css_gz.len() < 5_120u64
+    assert crm_css_gz.len() < 4_096u64
 }
 
 test "embedded web assets match web directory files byte for byte" {
