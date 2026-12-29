@@ -1,0 +1,42 @@
+namespace freewill
+
+test "completions: bash, zsh, and fish scripts list core commands" {
+    let (bash_out, bash_code) = cmd_completions(["bash"])
+    assert bash_code == 0u8
+    assert bash_out.contains("_freewill_completions")
+    assert bash_out.contains("complete -F _freewill_completions freewill")
+    assert bash_out.contains("doctor") && bash_out.contains("serve") && bash_out.contains("completions")
+
+    let (zsh_out, zsh_code) = cmd_completions(["zsh"])
+    assert zsh_code == 0u8
+    assert zsh_out.starts_with("#compdef freewill")
+    assert zsh_out.contains("'doctor:") && zsh_out.contains("'completions:")
+
+    let (fish_out, fish_code) = cmd_completions(["fish"])
+    assert fish_code == 0u8
+    assert fish_out.contains("complete -c freewill")
+    assert fish_out.contains("-a 'doctor'") && fish_out.contains("-a 'completions'")
+}
+
+test "completions: missing or unsupported shell returns exit 2 JSON error" {
+    let (miss_out, miss_code) = cmd_completions([])
+    assert miss_code == 2u8
+    assert json_get_bool(miss_out, "ok", true) == false
+    assert json_get_str(miss_out, "error_code", "") == "invalid_shell"
+
+    let (bad_out, bad_code) = cmd_completions(["powershell"])
+    assert bad_code == 2u8
+    assert bad_out.contains("unsupported shell")
+
+    let (help_out, help_code) = cmd_completions(["--help"])
+    assert help_code == 0u8
+    assert help_out.contains("freewill completions")
+}
+
+test "no_color: strip_ansi_escapes removes CSI color codes and preserves plain JSON" {
+    let esc = std.text.from_utf8_lossy([27u8])
+    let colored = "${esc}[32mok${esc}[0m {\"ok\":true}"
+    assert strip_ansi_escapes(colored) == "ok {\"ok\":true}"
+    let plain = "{\"ok\":true,\"name\":\"freewill\"}"
+    assert strip_ansi_escapes(plain) == plain
+}

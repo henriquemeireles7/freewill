@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freewill.getzeny.app/schemas/doctor.schema.json",
+  "title": "freewill doctor --json Output",
+  "description": "Machine-readable JSON contract emitted by `freewill doctor --json` (read-only in-memory self-check).",
+  "type": "object",
+  "required": [
+    "ok",
+    "name",
+    "version",
+    "sqlite_ok",
+    "crm_sqlite_ok",
+    "crypto_ok",
+    "redaction_ok",
+    "four_stops_locked",
+    "subsystems"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "ok": {
+      "type": "boolean",
+      "description": "True when all in-memory stores, crypto, and secret redaction checks pass."
+    },
+    "name": {
+      "type": "string",
+      "const": "freewill"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "sqlite_ok": {
+      "type": "boolean",
+      "description": "In-memory freewill.db WAL/schema check status."
+    },
+    "crm_sqlite_ok": {
+      "type": "boolean",
+      "description": "In-memory PII-isolated crm.db check status."
+    },
+    "crypto_ok": {
+      "type": "boolean",
+      "description": "SHA-256 hashing, 52-bit bucketing, and JSON parser check status."
+    },
+    "redaction_ok": {
+      "type": "boolean",
+      "description": "Secret/token redaction check status."
+    },
+    "four_stops_locked": {
+      "type": "boolean",
+      "const": true,
+      "description": "Always true; verifies fail-closed Four-Stops money gates are active."
+    },
+    "subsystems": {
+      "type": "integer",
+      "minimum": 8,
+      "description": "Count of active subsystems (CRM, Decisions, plus 6 ops engines)."
+    }
+  }
+}

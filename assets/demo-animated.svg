@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 440" width="880" height="440" role="img" aria-labelledby="fw-title fw-desc">
+  <title id="fw-title">freewill — Animated Decision Stage &amp; Four-Stops Money Lock Demo</title>
+  <desc id="fw-desc">Animated pipeline showing freewill propose_decision, For-You 4-bucket feed ranking, Four-Stops money lock blocking autonomous spend, and verified commit-to-revenue lineage receipt.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .s1 { opacity: 0; animation: step 10s infinite; animation-delay: 0.2s; }
+      .s2 { opacity: 0; animation: step 10s infinite; animation-delay: 1.8s; }
+      .s3 { opacity: 0; animation: step 10s infinite; animation-delay: 3.6s; }
+      .s4 { opacity: 0; animation: step 10s infinite; animation-delay: 5.5s; }
+      .s5 { opacity: 0; animation: step 10s infinite; animation-delay: 7.0s; }
+      .pulse { animation: blink 2s ease-in-out infinite; }
+      .prog { transform-origin: left center; animation: sweep 10s infinite; }
+      @keyframes step {
+        0%, 2% { opacity: 0; transform: translateY(4px); }
+        8%, 88% { opacity: 1; transform: translateY(0); }
+        95%, 100% { opacity: 0; transform: translateY(0); }
+      }
+      @keyframes blink {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.35; }
+      }
+      @keyframes sweep {
+        0%, 4% { transform: scaleX(0.04); }
+        75%, 88% { transform: scaleX(1); }
+        95%, 100% { transform: scaleX(0.04); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .s1, .s2, .s3, .s4, .s5 { opacity: 1; animation: none; }
+        .pulse, .prog { animation: none; transform: scaleX(1); }
+      }
+    </style>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="2" y="2" width="876" height="436" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="2"/>
+
+  <!-- Topbar -->
+  <path d="M 3 14 Q 3 3 14 3 L 866 3 Q 877 3 877 14 L 877 42 L 3 42 Z" fill="#161B22"/>
+  <line x1="3" y1="42" x2="877" y2="42" stroke="#30363D"/>
+  <circle cx="24" cy="22" r="5.5" fill="#F85149"/>
+  <circle cx="42" cy="22" r="5.5" fill="#D29922"/>
+  <circle cx="60" cy="22" r="5.5" fill="#3FB950"/>
+  <text x="440" y="26" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#8B949E">freewill — Decision Stage · For-You Feed · Four-Stops Lock · Lineage</text>
+  <rect x="708" y="11" width="154" height="22" rx="11" fill="#2A1A17" stroke="#D95D39"/>
+  <circle cx="722" cy="22" r="3.5" fill="#FCA58C" class="pulse"/>
+  <text x="733" y="26" class="mono" font-size="10" font-weight="700" fill="#FCA58C">FOUR-STOPS LOCKED</text>
+
+  <!-- Stage 1: propose_decision -->
+  <g class="s1" transform="translate(24, 58)">
+    <rect x="0" y="0" width="832" height="72" rx="8" fill="#161B22" stroke="#3B82F6"/>
+    <rect x="12" y="12" width="24" height="24" rx="5" fill="#17253D" stroke="#3B82F6"/>
+    <text x="24" y="28" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#93C5FD">1</text>
+    <text x="48" y="28" class="mono" font-size="12.5" font-weight="700" fill="#F0F6FC">POST /api/decisions/propose</text>
+    <text x="818" y="28" text-anchor="end" class="mono" font-size="11" fill="#7EE787">200 OK · dec_9f4a21c0</text>
+    <text x="48" y="52" class="mono" font-size="11.5" fill="#8B949E">title: <tspan fill="#E6EDF3">"Ship 60s onboarding checklist"</tspan> · options: <tspan fill="#79C0FF">[A: Interactive, B: README]</tspan> · rec: <tspan fill="#7EE787">A</tspan></text>
+  </g>
+
+  <!-- Stage 2: For-You Feed -->
+  <g class="s2" transform="translate(24, 142)">
+    <rect x="0" y="0" width="832" height="72" rx="8" fill="#161B22" stroke="#14B8A6"/>
+    <rect x="12" y="12" width="24" height="24" rx="5" fill="#10292A" stroke="#14B8A6"/>
+    <text x="24" y="28" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#5EEAD4">2</text>
+    <text x="48" y="28" class="mono" font-size="12.5" font-weight="700" fill="#F0F6FC">GET /api/decisions/feed?project_id=demo</text>
+    <text x="818" y="28" text-anchor="end" class="mono" font-size="11" fill="#5EEAD4">RANKED · 4 BUCKETS</text>
+    <rect x="48" y="40" width="96" height="20" rx="4" fill="#17253D" stroke="#3B82F6"/>
+    <text x="96" y="54" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#93C5FD">FEATURES #1</text>
+    <text x="156" y="54" class="mono" font-size="11.5" fill="#B4C1D4">impact: <tspan fill="#F0F6FC">0.84</tspan> · voter LTV: <tspan fill="#7EE787">$4,200</tspan> · shadow prediction: <tspan fill="#D2A8FF">A (91%)</tspan></text>
+  </g>
+
+  <!-- Stage 3: Four-Stops Money Lock -->
+  <g class="s3" transform="translate(24, 226)">
+    <rect x="0" y="0" width="832" height="78" rx="8" fill="#1F1615" stroke="#D95D39"/>
+    <rect x="12" y="12" width="24" height="24" rx="5" fill="#2A1A17" stroke="#D95D39"/>
+    <text x="24" y="28" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#FCA58C">3</text>
+    <text x="48" y="28" class="mono" font-size="12.5" font-weight="700" fill="#FCA58C">FOUR-STOPS MONEY LOCK · freewill_crm_queue_campaign</text>
+    <rect x="654" y="12" width="164" height="22" rx="4" fill="#2A1A17" stroke="#D95D39"/>
+    <text x="736" y="27" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#FCA58C">auto_heal_allowed: false</text>
+    <text x="48" y="50" class="mono" font-size="11.5" fill="#E6EDF3">{"ok":false,"reason":"four_stops_approval_required","approval_id":"apr_7c1e04"}</text>
+    <text x="48" y="67" class="mono" font-size="10.5" fill="#8B949E">fail-closed: remote POST /mcp cannot self-approve · awaiting explicit human token</text>
+  </g>
+
+  <!-- Stage 4: Lineage Receipt -->
+  <g class="s4" transform="translate(24, 316)">
+    <rect x="0" y="0" width="832" height="68" rx="8" fill="#132A23" stroke="#2EA043"/>
+    <rect x="12" y="12" width="24" height="24" rx="5" fill="#10292A" stroke="#3FB950"/>
+    <text x="24" y="28" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#7EE787">4</text>
+    <text x="48" y="28" class="mono" font-size="12.5" font-weight="700" fill="#7EE787">COMMIT-TO-REVENUE LINEAGE RECEIPT</text>
+    <text x="818" y="28" text-anchor="end" class="mono" font-size="11" fill="#7EE787">PII ISOLATED (crm.db)</text>
+    <text x="48" y="52" class="mono" font-size="11.5" fill="#E6EDF3">trailer: <tspan fill="#79C0FF">Decision: dec_9f4a21c0</tspan> → task: <tspan fill="#D2A8FF">tsk_41b</tspan> → commit → <tspan fill="#7EE787">taste_rule + LTV audit</tspan></text>
+  </g>
+
+  <!-- Footer -->
+  <g class="s5">
+    <text x="24" y="408" class="mono" font-size="11" fill="#8B949E">freewill doctor --json → subsystems: 8 · sqlite_ok: true · crm_sqlite_ok: true · four_stops_locked: true</text>
+  </g>
+
+  <rect x="24" y="424" width="832" height="3" rx="1.5" fill="#21262D"/>
+  <rect x="24" y="424" width="832" height="3" rx="1.5" fill="#3B82F6" class="prog"/>
+</svg>

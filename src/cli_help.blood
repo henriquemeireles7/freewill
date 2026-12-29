@@ -45,6 +45,7 @@ priv fn cli_commands_core() -> Vec<CliCommand> {
     [
         cmd("help", "core", " [command] [--json]", "Show this help, or the usage of one command."),
         cmd("version", "core", "", "Print the version (also --version)."),
+        cmd("completions", "core", " <bash|zsh|fish>", "Print shell completion script for bash, zsh, or fish."),
         cmd("doctor", "core", "", "Run in-memory self-checks of both stores; prints JSON, touches no files."),
         cmd("pulse", "core", "", "PII-free ops snapshot of loops, board, OTel and health."),
         cmd("serve", "core", " [--host H] [--port N] [--addr H:N]", "Run the HTTP API, Mission Control and POST /mcp."),
@@ -146,7 +147,7 @@ pub fn is_help_command(cmd: str) -> bool {
 
 /// Commands that main.blood answers before any store opens.
 pub fn is_storeless_command(cmd: str) -> bool {
-    cmd.is_empty() || cmd == "--version" || cmd == "version" || cmd == "doctor" || cmd == "ui-assets" || is_help_command(cmd)
+    cmd.is_empty() || cmd == "--version" || cmd == "version" || cmd == "completions" || cmd == "doctor" || cmd == "ui-assets" || is_help_command(cmd)
 }
 
 pub fn args_have_flag(args: [str], flag: str) -> bool {

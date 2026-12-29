@@ -65,3 +65,9 @@ kill "$FW_PID" && rm -rf "$TMP_DIR"
    - All canonical tool names in `tools/list` are dot-free (`freewill_*`); every CRM write requires `project_id` matching `^[a-z0-9][a-z0-9._-]{0,63}$`.
 4. **Layer 2 Wall:**
    - Run `sh scripts/check-layer-wall.sh` before finishing any code edit.
+
+## Integrations, Schemas & Shell Completions
+
+- Copy-paste setup (`spine`, Claude Code, Codex, Cursor, GitHub Actions, `clot`, `bloodbot`): [`docs/INTEGRATIONS.md`](../../docs/INTEGRATIONS.md)
+- Checked-in JSON Schemas: [`schemas/doctor.schema.json`](../../schemas/doctor.schema.json) · [`schemas/decision.schema.json`](../../schemas/decision.schema.json)
+- Shell completions & plain output: `freewill completions bash|zsh|fish` and `NO_COLOR=1`

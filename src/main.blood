@@ -204,6 +204,10 @@ pub fn main() -> u8 {
             text
         } else if cmd == "doctor" {
             "${doctor_json()}\n"
+        } else if cmd == "completions" {
+            let (comp_out, comp_code) = cmd_completions(rest.view_of())
+            exit_code = comp_code
+            comp_out
         } else if cmd.is_empty() || cmd == "--version" || cmd == "version" {
             "${version_str()}\n"
         } else if cmd == "serve" {
@@ -217,7 +221,8 @@ pub fn main() -> u8 {
             if res.is_empty() { "" } else { "${res}\n" }
         }
         if !out.is_empty() {
-            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out))
+            let final_out = if no_color_enabled() { strip_ansi_escapes(out) } else { out }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(final_out))
         }
         exit_code
     }

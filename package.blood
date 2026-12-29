@@ -2,7 +2,6 @@ Package {
     name: "freewill"
     version: "0.1.0"
     entry: "freewill.main"
-    toolchain: "0.0.23"
     caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
@@ -16,9 +15,5 @@ Package {
         Dep { name: "bloodkit.vault", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "c21e5bb1d5e919e62b739b048f2c2b58888883b1", path: "packages/vault" }, caps: [.Fs, .Random] }
         Dep { name: "bloodkit.search", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "c21e5bb1d5e919e62b739b048f2c2b58888883b1", path: "packages/search" }, caps: [.Fs, .Clock, .Random, .Stdio] }
         Dep { name: "bloodkit.queue", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "c21e5bb1d5e919e62b739b048f2c2b58888883b1", path: "packages/queue" }, caps: [.Fs, .Clock, .Random, .Stdio] }
-    ]
-    grants: [
-        Grant { via: ["bloodkit.http", "tls"], caps: [.Fs] }
-        Grant { via: ["bloodkit.http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

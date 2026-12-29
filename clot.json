@@ -9,43 +9,74 @@
   "entropy_secrets": true,
   "duplication": false,
   "unused_exports": false,
-  "protected_paths": [".github/workflows/"],
+  "protected_paths": [
+    ".github/workflows/"
+  ],
   "max_changed_files": 80,
   "max_changed_lines": 5000,
   "commit_conventional": true,
-  "required_trailers": ["Task:", "Why:", "Verified:", "Unchecked:"],
+  "required_trailers": [
+    "Task:",
+    "Why:",
+    "Verified:",
+    "Unchecked:"
+  ],
   "wt_pool_size": 4,
   "wt_max_age_min": 60,
   "wt_deps_cache": true,
   "gate_max_load": 0.0,
   "ci_autostart": true,
-  "skip_dirs": [".git", ".blood", ".cache", "build", "dist", "target"],
+  "skip_dirs": [
+    ".git",
+    ".blood",
+    ".cache",
+    "build",
+    "dist",
+    "target"
+  ],
   "rules": [],
   "steps": [
     {
       "id": "layer-wall",
       "cmd": "sh scripts/check-layer-wall.sh",
-      "inputs": ["src/", "package.blood", "package.lock", "scripts/check-layer-wall.sh"],
+      "inputs": [
+        "src/",
+        "package.blood",
+        "package.lock",
+        "scripts/check-layer-wall.sh"
+      ],
       "timeout_s": 60
     },
     {
       "id": "blood-check",
       "cmd": "blood check",
-      "inputs": ["src/", "package.blood", "package.lock"],
+      "inputs": [
+        "src/",
+        "package.blood",
+        "package.lock"
+      ],
       "timeout_s": 300
     },
     {
       "id": "blood-test",
       "cmd": "blood test",
-      "after": ["blood-check"],
-      "inputs": ["src/", "package.blood", "package.lock"],
+      "after": [
+        "blood-check"
+      ],
+      "inputs": [
+        "src/",
+        "package.blood",
+        "package.lock"
+      ],
       "timeout_s": 600,
       "min_tests": 60
     },
     {
-      "id": "bandage",
-      "cmd": "bandage . && bandage complexity .",
-      "inputs": ["src/"],
+      "id": "quality",
+      "cmd": "clot quality . --complexity",
+      "inputs": [
+        "src/"
+      ],
       "timeout_s": 300
     },
     {
@@ -56,15 +87,28 @@
     {
       "id": "build",
       "cmd": "mkdir -p build && rm -f build/freewill && blood build -o build/freewill && ./build/freewill doctor --json >/dev/null",
-      "after": ["blood-test"],
-      "inputs": ["src/", "package.blood", "package.lock"],
+      "after": [
+        "blood-test"
+      ],
+      "inputs": [
+        "src/",
+        "package.blood",
+        "package.lock"
+      ],
       "timeout_s": 600
     }
   ],
   "queue_policies": [
     {
       "branch": "main",
-      "required": ["layer-wall", "blood-check", "blood-test", "bandage", "clot-check", "build"],
+      "required": [
+        "layer-wall",
+        "blood-check",
+        "blood-test",
+        "bandage",
+        "clot-check",
+        "build"
+      ],
       "min_tests": 60
     }
   ],

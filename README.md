@@ -16,9 +16,13 @@
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="docs/INTEGRATIONS.md">Integrations</a> ·
+  <a href="schemas/doctor.schema.json">Schemas</a> ·
   <a href="#agent-skill">Agent Skill</a> ·
   <a href="#contributing">Contributing</a>
 </p>
+
+<img src="assets/demo-animated.svg" alt="freewill animated Decision Stage and Four-Stops demo" width="840">
 
 </div>
 
@@ -139,6 +143,16 @@ FREEWILL_DB="$TMP_DIR/freewill.db" ./build/freewill mcp-token create \
 | `FREEWILL_ALLOWED_HOSTS` | Extra allowed `Host` headers behind a reverse proxy or tunnel |
 | `FREEWILL_MCP_ALLOWED_ORIGINS` | Extra exact `Origin` values allowed on `POST /mcp` (loopback always allowed) |
 | `FREEWILL_MCP_RATE_PER_MIN` | Per-token rate limit on `POST /mcp` (default `120`) |
+| `NO_COLOR` | Non-empty suppresses ANSI color sequences on stdout (https://no-color.org/) |
+
+### Shell Completions
+
+```sh
+# Bash, Zsh, or Fish completions generated from the live command table
+eval "$(./build/freewill completions bash)"
+./build/freewill completions zsh > ~/.zsh/completions/_freewill
+./build/freewill completions fish > ~/.config/fish/completions/freewill.fish
+```
 
 ## Agent Skill
 
@@ -173,6 +187,9 @@ FREEWILL_DB="$TMP_DIR/freewill.db" ./build/freewill mcp-token create \
 | `web/` | Embedded zero-CDN Mission Control UI assets (`index.html`, `app.js`, `crm.js`, CSS) |
 | [`examples/`](examples/README.md) | Disposable 60-second quickstart script and MCP client config template |
 | [`docs/QUICKSTART.md`](docs/QUICKSTART.md) | Full build, HTTP, stdio MCP, hosted `POST /mcp`, and OTel guide |
+| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Copy-paste setup for `spine`, Claude Code, Codex, Cursor, GitHub Actions, `clot`, and `bloodbot` |
+| [`schemas/doctor.schema.json`](schemas/doctor.schema.json) | Draft 2020-12 JSON Schema for `freewill doctor --json` |
+| [`schemas/decision.schema.json`](schemas/decision.schema.json) | Draft 2020-12 JSON Schema for `propose_decision` responses & `DecisionRecord` |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | `crm.db` / `freewill.db` split, CRM routes, decision engine, and ops internals |
 | [`docs/MCP-REFERENCE.md`](docs/MCP-REFERENCE.md) | Complete 83-tool MCP reference, remote scopes, and Four-Stops annotations |
 | [`docs/RIVALS.md`](docs/RIVALS.md) | Competitor teardown and CRM-first roadmap |
