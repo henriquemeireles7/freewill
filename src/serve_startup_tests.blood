@@ -1,0 +1,117 @@
+namespace freewill
+
+// cl-2583: `freewill serve` emits a single parseable startup line on stderr after socket bind.
+
+priv fn count_newlines(s: str) -> u64 {
+    let bs: [u8] = s
+    let n: u64 = 0u64
+    for b in bs {
+        if b == 10u8 { n += 1u64 }
+    }
+    n
+}
+
+test "cl-2583: serve_auth_mode classifies open vs token without exposing token" {
+    assert serve_auth_mode("") == "open"
+    assert serve_auth_mode("   \t ") == "open"
+    assert serve_auth_mode("demo-token") == "token"
+    assert serve_auth_mode("  demo-token  ") == "token"
+}
+
+test "cl-2583: format_serve_startup_line formats open and token modes without leaking secret" {
+    let open_cfg = HttpServerConfig { bind_host: "127.0.0.1", port: 18787u16, api_token: "" }
+    let open_line = format_serve_startup_line(open_cfg, "/tmp/ops.db", "/tmp/crm.db")
+    assert open_line == "freewill serve: listening=http://127.0.0.1:18787 db=/tmp/ops.db crm_db=/tmp/crm.db auth=open\n"
+    assert count_newlines(open_line) == 1u64
+
+    let secret = "example-bearer-do-not-print"
+    let tok_cfg = HttpServerConfig { bind_host: "0.0.0.0", port: 9090u16, api_token: secret.clone() }
+    let tok_line = format_serve_startup_line(tok_cfg, "/var/lib/freewill.db", "/var/lib/crm.db")
+    assert tok_line == "freewill serve: listening=http://0.0.0.0:9090 db=/var/lib/freewill.db crm_db=/var/lib/crm.db auth=token\n"
+    assert !tok_line.contains(secret)
+    assert count_newlines(tok_line) == 1u64
+}
+
+test "cl-2583: format_serve_startup_line normalizes empty fields, spaces and line breaks" {
+    let fallback_cfg = HttpServerConfig { bind_host: "", port: 8787u16, api_token: "   " }
+    let fb_line = format_serve_startup_line(fallback_cfg, "", "  ")
+    assert fb_line == "freewill serve: listening=http://127.0.0.1:8787 db=- crm_db=- auth=open\n"
+
+    let tricky_cfg = HttpServerConfig { bind_host: "localhost", port: 18888u16, api_token: "" }
+    let tricky_line = format_serve_startup_line(tricky_cfg, "/tmp/my dir/ops.db", "/tmp/a\nb.db")
+    assert tricky_line == "freewill serve: listening=http://localhost:18888 db=\"/tmp/my dir/ops.db\" crm_db=\"/tmp/a b.db\" auth=open\n"
+    assert count_newlines(tricky_line) == 1u64
+}
+
+test "cl-2583: bind_http_server binds ephemeral port 0 and reports actual port and bind errors" {
+    provide { std.sys.Host } {
+        match move bind_http_server("127.0.0.1", 0u16) {
+            .Err(e) => assert e == "expected ephemeral loopback bind to succeed"
+            .Ok((listener, cfg)) => {
+                defer std.sys.Net.close_quiet(move listener)
+                assert cfg.bind_host == "127.0.0.1"
+                assert cfg.port > 0u16
+                let line = format_serve_startup_line(cfg, ":memory:", ":memory:")
+                assert line.starts_with("freewill serve: listening=http://127.0.0.1:${cfg.port} db=:memory: crm_db=:memory: auth=")
+                assert count_newlines(line) == 1u64
+
+                // Re-binding the exact same address while held must fail cleanly without panicking.
+                match move bind_http_server("127.0.0.1", cfg.port) {
+                    .Ok((dup, _)) => {
+                        std.sys.Net.close_quiet(move dup)
+                        assert false
+                    }
+                    .Err(err_json) => {
+                        assert json_get_bool(err_json.clone(), "ok", true) == false
+                        assert err_json.contains("failed to listen")
+                    }
+                }
+            }
+        }
+        if (std.sys.Env.var("FREEWILL_API_TOKEN") ?? "").trim().is_empty() {
+            match move bind_http_server("0.0.0.0", 0u16) {
+                .Ok((pub_fd, _)) => {
+                    std.sys.Net.close_quiet(move pub_fd)
+                    assert false
+                }
+                .Err(err_json) => {
+                    assert json_get_bool(err_json.clone(), "ok", true) == false
+                    assert err_json.contains("FREEWILL_API_TOKEN")
+                }
+            }
+        }
+    }
+}
+
+test "cl-2583: benchmark format_serve_startup_line and bind_http_server latency" {
+    provide { std.sys.Host } {
+        let cfg = HttpServerConfig { bind_host: "127.0.0.1", port: 18787u16, api_token: "bench-token" }
+        let expected_len = format_serve_startup_line(cfg.clone(), "/tmp/freewill.db", "/tmp/freewill-crm.db").len()
+        let rounds: u64 = 10_000u64
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0u64
+        for _ in 0u64..rounds {
+            let line = format_serve_startup_line(cfg.clone(), "/tmp/freewill.db", "/tmp/freewill-crm.db")
+            acc += line.len()
+        }
+        let fmt_ns = (std.sys.Clock.now() - t0) / rounds
+        assert acc == rounds * expected_len
+
+        let bind_rounds: u64 = 50u64
+        let b0 = std.sys.Clock.now()
+        let bound_ok: u64 = 0u64
+        for _ in 0u64..bind_rounds {
+            match move bind_http_server("127.0.0.1", 0u16) {
+                .Ok((fd, bcfg)) => {
+                    let line = format_serve_startup_line(bcfg, "/tmp/freewill.db", "/tmp/freewill-crm.db")
+                    if line.contains("listening=http://127.0.0.1:") { bound_ok += 1u64 }
+                    std.sys.Net.close_quiet(move fd)
+                }
+                .Err(_) => {}
+            }
+        }
+        let bind_us = (std.sys.Clock.now() - b0) / (bind_rounds * 1000u64)
+        assert bound_ok == bind_rounds
+        std.sys.Stdio.eprintln("BENCH_SERVE_STARTUP fmt_ns=${fmt_ns} bind_plus_fmt_us=${bind_us}")
+    }
+}

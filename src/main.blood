@@ -107,20 +107,20 @@ priv fn extract_db_flags(args: [str]) -> (str, str, Vec<str>) needs { std.sys.En
     (resolved_db, resolved_crm, rest)
 }
 
-priv fn run_serve_command(rest: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+priv fn run_serve_command(rest: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
     let (db_path, crm_db_path, clean_rest) = extract_db_flags(rest)
     let (host, port) = try {
         parse_serve_args(clean_rest.view_of())?
     } catch {
         ServeArgError { message } => return (cli_err_json(message), 1u8)
     }
-    match move try open_store_retry(db_path) {
+    match move try open_store_retry(db_path.clone()) {
         .Ok(db) => {
             defer bsqlite.Database.close(move db)
-            match move try open_crm_store_retry(crm_db_path) {
+            match move try open_crm_store_retry(crm_db_path.clone()) {
                 .Ok(crm_db) => {
                     defer bsqlite.Database.close(move crm_db)
-                    let res = run_http_server_with_crm(mut db, mut crm_db, host, port)
+                    let res = run_http_server_cli(mut db, mut crm_db, host, port, db_path, crm_db_path)
                     let code = if json_get_bool(res.clone(), "ok", false) { 0u8 } else { 1u8 }
                     (res, code)
                 }

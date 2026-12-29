@@ -510,27 +510,84 @@ priv fn finish_read(buf: std.bytes.Bytes, hdr_end: u64, scan: HeadScan, cfg: Htt
     }
 }
 
-pub fn run_http_server_with_crm(
-    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, host: str, port: u16,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn serve_auth_mode(api_token: str) -> str {
+    if api_token.trim().is_empty() { "open" } else { "token" }
+}
+
+priv fn has_special_startup_byte(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b == 9u8 || b == 10u8 || b == 13u8 || b == 32u8 || b == 34u8 { return true }
+    }
+    false
+}
+
+priv fn format_startup_field(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "-" }
+    if !has_special_startup_byte(t) { return t }
+    let clean = t.replace("\r", " ").replace("\n", " ")
+    let esc = clean.replace("\"", "\\\"")
+    "\"${esc}\""
+}
+
+pub fn format_serve_startup_line(cfg: HttpServerConfig, db_path: str, crm_db_path: str) -> str {
+    let h = cfg.bind_host.trim()
+    let host = if h.is_empty() { "127.0.0.1" } else { format_startup_field(h) }
+    let db = format_startup_field(db_path)
+    let crm = format_startup_field(crm_db_path)
+    let auth = serve_auth_mode(cfg.api_token)
+    "freewill serve: listening=http://${host}:${cfg.port} db=${db} crm_db=${crm} auth=${auth}\n"
+}
+
+pub fn bind_http_server(host: str, port: u16) -> Result<(std.os.Fd, HttpServerConfig), str> needs { std.sys.Env, std.sys.Net } {
     let h_trim = host.trim()
     let is_loopback = is_loopback_bind(h_trim)
     let api_tok = (std.sys.Env.var("FREEWILL_API_TOKEN") ?? "").trim()
     if !is_loopback && api_tok.is_empty() {
-        return std.json.encode(ErrorPayload { ok: false, error: "refusing to bind non-loopback host '${h_trim}' without FREEWILL_API_TOKEN" })
+        return .Err(std.json.encode(ErrorPayload { ok: false, error: "refusing to bind non-loopback host '${h_trim}' without FREEWILL_API_TOKEN" }))
     }
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: parse_ipv4(h_trim), port: port }, std.sys.ListenOptions {})?
     } catch {
-        std.sys.IoError { path, .. } => return std.json.encode(ErrorPayload { ok: false, error: "failed to listen on ${h_trim}:${port} (${path})" })
+        std.sys.IoError { path, .. } => return .Err(std.json.encode(ErrorPayload { ok: false, error: "failed to listen on ${h_trim}:${port} (${path})" }))
     }
-    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => port }
     let cfg = HttpServerConfig {
-        bind_host: if h_trim.is_empty() { "127.0.0.1" } else { h_trim }, port: port,
-        api_token: api_tok, extra_hosts: std.sys.Env.var("FREEWILL_ALLOWED_HOSTS") ?? "",
+        bind_host: if h_trim.is_empty() { "127.0.0.1" } else { h_trim },
+        port: actual_port,
+        api_token: api_tok,
+        extra_hosts: std.sys.Env.var("FREEWILL_ALLOWED_HOSTS") ?? "",
     }
-    serve_http_loop_with_crm(mut db, mut crm_db, listener, cfg)
-    std.json.encode(OkPayload { ok: true, id: "serve", message: "stopped" })
+    .Ok((move listener, cfg))
+}
+
+pub fn run_http_server_with_crm(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, host: str, port: u16,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    match move bind_http_server(host, port) {
+        .Err(err_json) => err_json
+        .Ok((listener, cfg)) => {
+            defer std.sys.Net.close_quiet(move listener)
+            serve_http_loop_with_crm(mut db, mut crm_db, listener, cfg)
+            std.json.encode(OkPayload { ok: true, id: "serve", message: "stopped" })
+        }
+    }
+}
+
+pub fn run_http_server_cli(
+    mut db: bsqlite.Database, mut crm_db: bsqlite.Database, host: str, port: u16, db_path: str, crm_db_path: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    match move bind_http_server(host, port) {
+        .Err(err_json) => err_json
+        .Ok((listener, cfg)) => {
+            defer std.sys.Net.close_quiet(move listener)
+            let startup = format_serve_startup_line(cfg, db_path, crm_db_path)
+            let _ = try std.sys.Stdio.write_err_bytes(startup)
+            serve_http_loop_with_crm(mut db, mut crm_db, listener, cfg)
+            std.json.encode(OkPayload { ok: true, id: "serve", message: "stopped" })
+        }
+    }
 }
 
 pub fn run_http_server(
