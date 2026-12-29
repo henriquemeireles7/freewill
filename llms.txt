@@ -1,0 +1,36 @@
+# freewill
+
+> Headless decision ledger, For-You ranking, CRM, Four-Stops money locks, and execution telemetry.
+
+- Kind: infra (Layer 2)
+- License: Apache-2.0
+- Stage: core
+- Repository: https://github.com/henriquemeireles7/freewill
+- Website: https://henriquemeireles7.github.io/freewill/
+- Telemetry: none (local-first, fail-closed defaults)
+
+## Documentation & Machine-Readable Endpoints
+
+- [Full Agent Context (README + SKILL)](https://henriquemeireles7.github.io/freewill/llms-full.txt): Complete single-file context for coding agents.
+- [Docs & Quickstart](https://henriquemeireles7.github.io/freewill/docs/): Build commands, local verification, and FAQs.
+- [Interactive Playground](https://henriquemeireles7.github.io/freewill/playground/): Zero-install browser simulator.
+- [Honest Comparison](https://henriquemeireles7.github.io/freewill/compare/): Side-by-side matrix and explicit trade-offs.
+- [Search Index JSON](https://henriquemeireles7.github.io/freewill/search.json): Structured page, command, and FAQ index.
+- [Repository Agent Skill](https://github.com/henriquemeireles7/freewill/blob/main/skills/freewill/SKILL.md): Canonical read-only-first workflow.
+
+## Quickstart
+
+```sh
+git clone https://github.com/henriquemeireles7/freewill.git && cd freewill
+blood check && blood build -o build/freewill
+
+# 1. Read-only in-memory self-check (zero disk writes)
+./build/freewill doctor --json
+
+# 2. Disposable HTTP server + Mission Control UI on loopback
+TMP_DIR=$(mktemp -d)
+FREEWILL_DB="$TMP_DIR/freewill.db" ./build/freewill serve --host 127.0.0.1 --port 8787 &
+FW_PID=$!
+curl -fsS http://127.0.0.1:8787/api/pulse
+kill "$FW_PID" && rm -rf "$TMP_DIR"
+```

@@ -1,0 +1,154 @@
+[
+  {
+    "id": "page-home",
+    "title": "freewill Overview",
+    "kind": "Page",
+    "href": "./",
+    "snippet": "Headless decision ledger, For-You ranking, CRM, Four-Stops money locks, and execution telemetry.",
+    "keywords": "freewill infra Apache-2.0 home overview"
+  },
+  {
+    "id": "page-playground",
+    "title": "freewill Interactive Playground",
+    "kind": "Playground",
+    "href": "playground/",
+    "snippet": "Zero-install browser playground to test freewill workflows live with zero network calls.",
+    "keywords": "playground interactive demo try browser live"
+  },
+  {
+    "id": "page-compare",
+    "title": "freewill vs Ad-hoc Agent Logs",
+    "kind": "Page",
+    "href": "compare/",
+    "snippet": "Structured decision ledger, For-You ranking, PII-isolated CRM & Four-Stops money locks vs scattered markdown/JSONL logs.",
+    "keywords": "compare vs alternatives tradeoffs Ad-hoc Agent Logs (Markdown/JSONL) Generic BI / Issue Trackers"
+  },
+  {
+    "id": "page-features",
+    "title": "freewill Features",
+    "kind": "Page",
+    "href": "features/",
+    "snippet": "PII-Isolated Dual-SQLite Architecture · Five Full CRM Pillars Over HTTP & MCP · Four-Stops Fail-Closed Money Locks · Revenue-Weighted Decision Lineage",
+    "keywords": "features capabilities layer"
+  },
+  {
+    "id": "page-use-cases",
+    "title": "freewill Use Cases",
+    "kind": "Page",
+    "href": "use-cases/",
+    "snippet": "Blood & Spine Builders · Open-Source Maintainers · Self-Hosted Engineering Fleets",
+    "keywords": "use cases audience workflows"
+  },
+  {
+    "id": "page-materials",
+    "title": "freewill Materials & Specs",
+    "kind": "Page",
+    "href": "materials/",
+    "snippet": "freewill Quickstart & Source README · Agent Context (/llms.txt & /llms-full.txt) · Honest Comparison & Trade-Offs",
+    "keywords": "materials specs llms architecture"
+  },
+  {
+    "id": "page-docs",
+    "title": "freewill Documentation & Quickstart",
+    "kind": "Page",
+    "href": "docs/",
+    "snippet": "Install, build, verify, and run freewill locally.",
+    "keywords": "docs quickstart install readme cli"
+  },
+  {
+    "id": "page-llms",
+    "title": "Agent Context (/llms.txt)",
+    "kind": "Page",
+    "href": "llms.txt",
+    "snippet": "Concise machine-readable index for AI coding agents consuming freewill.",
+    "keywords": "llms.txt ai agent skill context mcp"
+  },
+  {
+    "id": "cmd-0",
+    "title": "Quickstart Command",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "git clone https://github.com/henriquemeireles7/freewill.git && cd freewill | blood check && blood build -o build/freewill",
+    "keywords": "git clone https://github.com/henriquemeireles7/freewill.git && cd freewill\nblood check && blood build -o build/freewill\n\n# 1. Read-only in-memory self-check (zero disk writes)\n./build/freewill doctor --json\n\n# 2. Disposable HTTP server + Mission Control UI on loopback\nTMP_DIR=$(mktemp -d)\nFREEWILL_DB=\"$TMP_DIR/freewill.db\" ./build/freewill serve --host 127.0.0.1 --port 8787 &\nFW_PID=$!\ncurl -fsS http://127.0.0.1:8787/api/pulse\nkill \"$FW_PID\" && rm -rf \"$TMP_DIR\" cli shell command"
+  },
+  {
+    "id": "cmd-1",
+    "title": "Example Workflow 2",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "curl -fsS -X POST http://127.0.0.1:8787/api/decisions/propose \\ |   -H 'Content-Type: application/json' \\",
+    "keywords": "curl -fsS -X POST http://127.0.0.1:8787/api/decisions/propose \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"project_id\":\"demo\",\"title\":\"Ship onboarding checklist\",\"context\":\"Newcomers want a 60s guide\",\"proposed_by\":\"agent\",\"options\":[{\"label\":\"A\",\"title\":\"Interactive checklist\"},{\"label\":\"B\",\"title\":\"README only\"}],\"recommended_option_id\":\"A\"}'\n\ncurl -fsS \"http://127.0.0.1:8787/api/decisions/feed?project_id=demo\"\n# => {\"ok\":true,\"items\":[{\"id\":\"dec_...\",\"bucket\":\"FEATURES\",\"title\":\"Ship onboarding checklist\",\"recommended_option_id\":\"A\",\"status\":\"open\"}]} cli shell command"
+  },
+  {
+    "id": "cmd-2",
+    "title": "Example Workflow 3",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "# Calling a money-gated tool over stdio MCP opens a Four-Stops approval instead of executing: | printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"freewill_crm_queue_campaign\",\"arguments\":{\"project_id\":\"demo\",\"name\":\"Launch blast\",\"channel\":\"email\",\"cold_outbound\":true}}}\\n' \\",
+    "keywords": "# Calling a money-gated tool over stdio MCP opens a Four-Stops approval instead of executing:\nprintf '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"freewill_crm_queue_campaign\",\"arguments\":{\"project_id\":\"demo\",\"name\":\"Launch blast\",\"channel\":\"email\",\"cold_outbound\":true}}}\\n' \\\n  | FREEWILL_DB=\"$TMP_DIR/freewill.db\" ./build/freewill mcp\n# => {\"ok\":false,\"reason\":\"four_stops_approval_required\",\"approval_id\":\"apr_...\"}\n\n# Human operator approves explicitly (remote POST /mcp never accepts approval decisions):\ncurl -fsS -X POST http://127.0.0.1:8787/api/approvals/decide \\\n  -H 'Content-Type: application/json' -H \"Authorization: Bearer $FREEWILL_API_TOKEN\" \\\n  -d '{\"approval_id\":\"apr_...\",\"decision\":\"approved\",\"decided_by\":\"founder\"}' cli shell command"
+  },
+  {
+    "id": "ex-0",
+    "title": "PII-Isolated Dual-SQLite Architecture",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Customer PII lives strictly in crm.db while ops, workflows, and telemetry stay PII-free in freewill.db.",
+    "keywords": "PII-Isolated Dual-SQLite Architecture Customer PII lives strictly in crm.db while ops, workflows, and telemetry stay PII-free in freewill.db."
+  },
+  {
+    "id": "ex-1",
+    "title": "Five Full CRM Pillars Over HTTP & MCP",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Contacts, companies, deals, support tickets, consent ledgers, and atomic GDPR/LGPD forget receipts in one binary.",
+    "keywords": "Five Full CRM Pillars Over HTTP & MCP Contacts, companies, deals, support tickets, consent ledgers, and atomic GDPR/LGPD forget receipts in one binary."
+  },
+  {
+    "id": "ex-2",
+    "title": "Four-Stops Fail-Closed Money Locks",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Spending, refunds, payouts, and outbound blasts stay locked until explicitly approved locally by a human.",
+    "keywords": "Four-Stops Fail-Closed Money Locks Spending, refunds, payouts, and outbound blasts stay locked until explicitly approved locally by a human."
+  },
+  {
+    "id": "ex-3",
+    "title": "Revenue-Weighted Decision Lineage",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Ranks features and experiments by verified customer LTV and links every Decision: dec_<id> to shipped commits.",
+    "keywords": "Revenue-Weighted Decision Lineage Ranks features and experiments by verified customer LTV and links every Decision: dec_<id> to shipped commits."
+  },
+  {
+    "id": "faq-0",
+    "title": "Is freewill free and open-source?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Yes. freewill is released under Apache-2.0 at github.com/henriquemeireles7/freewill with 100% of core functionality available for local and self-hosted use.",
+    "keywords": "Is freewill free and open-source? Yes. freewill is released under Apache-2.0 at github.com/henriquemeireles7/freewill with 100% of core functionality available for local and self-hosted use. faq help"
+  },
+  {
+    "id": "faq-1",
+    "title": "Does freewill collect telemetry or require an account?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "No. freewill ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in.",
+    "keywords": "Does freewill collect telemetry or require an account? No. freewill ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in. faq help"
+  },
+  {
+    "id": "faq-2",
+    "title": "What is the status of optional managed Cloud (freewill.getzeny.app)?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Self-hosting from GitHub is the primary supported path today. Optional managed hosting on freewill.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core.",
+    "keywords": "What is the status of optional managed Cloud (freewill.getzeny.app)? Self-hosting from GitHub is the primary supported path today. Optional managed hosting on freewill.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core. faq help"
+  },
+  {
+    "id": "faq-3",
+    "title": "How do AI coding agents learn freewill?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/freewill/SKILL.md in the repository.",
+    "keywords": "How do AI coding agents learn freewill? Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/freewill/SKILL.md in the repository. faq help"
+  }
+]
