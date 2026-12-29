@@ -398,6 +398,16 @@ pub fn row_f64(row: bsqlite.OutRow, idx: u64) -> f64 { bloodkit.sqlite.row_f64(r
 @inline
 pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool { bloodkit.sqlite.row_bool(row, idx) }
 
+/// Commits the current SQLite transaction, rolling back (best-effort) if COMMIT fails
+/// so the shared connection never remains stuck in an open transaction.
+@inline
+pub fn commit_or_rollback(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (try db.exec("COMMIT")) is .Err(e) {
+        if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+        fail e
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSON Cursor Field Helpers
 // ---------------------------------------------------------------------------

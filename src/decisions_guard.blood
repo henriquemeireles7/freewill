@@ -324,7 +324,7 @@ pub fn update_decision_terms(
     let res = try update_decision_terms_core(mut db, decision_id, title_opt, ctx_opt, amount_opt, payee_opt, now)
     match res {
         .Ok((rec_opt, void_opt)) => {
-            let _ = try { db.exec("COMMIT")? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry update commit") }
+            let _ = try { commit_or_rollback(mut db)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry update commit") }
             match void_opt { .Some(e) => fail e, .None => () }
             match rec_opt { .Some(r) => r, .None => fail dec_err("db_error", "missing updated decision", "Retry update") }
         }

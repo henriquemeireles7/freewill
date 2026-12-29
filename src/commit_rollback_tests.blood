@@ -1,0 +1,348 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Rollback-on-COMMIT-Failure Regression & Performance Tests (cl-8934)
+// ---------------------------------------------------------------------------
+
+priv fn cr_setup_trap(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA foreign_keys = ON")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS zz_cr_parent (id TEXT PRIMARY KEY)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS zz_cr_child (pid TEXT REFERENCES zz_cr_parent(id) DEFERRABLE INITIALLY DEFERRED)")?
+}
+
+priv fn cr_arm_trap(mut db: bsqlite.Database, event_sql: str, table: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("DROP TRIGGER IF EXISTS trg_cr_commit_trap")?
+    let _ = db.exec("CREATE TRIGGER trg_cr_commit_trap ${event_sql} ON ${table} BEGIN INSERT INTO zz_cr_child (pid) VALUES ('missing_parent'); END")?
+}
+
+priv fn cr_disarm_trap(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("DROP TRIGGER IF EXISTS trg_cr_commit_trap")?
+    let _ = db.exec("DELETE FROM zz_cr_child")?
+}
+
+priv fn cr_assert_clean_conn(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    assert !db.is_in_transaction()
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let _ = db.exec("ROLLBACK")?
+    assert !db.is_in_transaction()
+}
+
+priv fn cr_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+test "cl-8934: commit_or_rollback helper commits cleanly and rolls back on deferred COMMIT failure" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE cr_items (id TEXT PRIMARY KEY)")?
+        cr_setup_trap(mut db)?
+
+        // Failed COMMIT via deferred FK constraint must rollback and restore autocommit.
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("INSERT INTO cr_items (id) VALUES ('half_done')")?
+        let _ = db.exec("INSERT INTO zz_cr_child (pid) VALUES ('missing_parent')")?
+        assert db.is_in_transaction()
+        let err_res: Result<(), bsqlite.Error> = try { commit_or_rollback(mut db)?; .Ok(()) } catch { e => .Err(e) }
+        assert err_res is .Err(_)
+        cr_assert_clean_conn(mut db)?
+        assert cr_count(mut db, "SELECT COUNT(*) FROM cr_items")? == 0i64
+
+        // Subsequent clean transaction commits normally.
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("INSERT INTO cr_items (id) VALUES ('clean_row')")?
+        commit_or_rollback(mut db)?
+        cr_assert_clean_conn(mut db)?
+        assert cr_count(mut db, "SELECT COUNT(*) FROM cr_items")? == 1i64
+    }
+}
+
+test "cl-8934: crm_growth record_revenue_event rolls back on COMMIT failure without leaking LTV" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_769_500_000i64
+        cr_setup_trap(mut crm)?
+
+        let ct = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Rev User", email: "rev@example.com" }, t0)?
+        cr_arm_trap(mut crm, "AFTER INSERT", "fw_revenue_events")?
+        let rev_fail: Option<CrmRevenueEvent> = try record_revenue_event(mut crm, "eddy", ct.id.clone(), "stripe", "evt_trap_1", 2500i64, "USD", "paid", t0)
+        assert rev_fail is .None
+        cr_assert_clean_conn(mut crm)?
+        assert cr_count(mut crm, "SELECT COUNT(*) FROM fw_revenue_events")? == 0i64
+        assert get_contact(mut crm, "eddy", ct.id.clone())?.ltv_cents == 0i64
+
+        cr_disarm_trap(mut crm)?
+        let rev_ok = record_revenue_event(mut crm, "eddy", ct.id.clone(), "stripe", "evt_clean_1", 2500i64, "USD", "paid", t0 + 1i64)?
+        assert !rev_ok.idempotent_replay
+        assert rev_ok.contact_ltv_cents == 2500i64
+        assert cr_count(mut crm, "SELECT COUNT(*) FROM fw_revenue_events")? == 1i64
+    }
+}
+
+test "cl-8934: crm_support_api scan_sla rolls back on COMMIT failure without partial breach flags" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_769_500_000i64
+        cr_setup_trap(mut crm)?
+
+        let ct = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Sla User", email: "sla@example.com" }, t0)?
+        let tp: Vec<bsqlite.OwnedVal> = [
+            sql_text("tkt_sla_trap"), sql_text("eddy"), sql_text(ct.id.clone()),
+            sql_text("Overdue ticket"), sql_int(t0 - 7200i64), sql_int(t0 - 3600i64),
+        ]
+        let _ = crm.exec_params(
+            "INSERT INTO fw_tickets (id, project_id, contact_id, subject, status, first_response_due_s, resolution_due_s, created_s, updated_s) VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?5, ?5)",
+            tp.view_of(),
+        )?
+
+        cr_arm_trap(mut crm, "AFTER UPDATE", "fw_tickets")?
+        let sla_fail: Option<CrmSlaScanResult> = try scan_sla(mut crm, "eddy", t0, 3600i64, 50i64)
+        assert sla_fail is .None
+        cr_assert_clean_conn(mut crm)?
+        assert cr_count(mut crm, "SELECT COUNT(*) FROM fw_tickets WHERE sla_fr_breached = 1 OR sla_res_breached = 1")? == 0i64
+
+        cr_disarm_trap(mut crm)?
+        let sla_ok = scan_sla(mut crm, "eddy", t0, 3600i64, 50i64)?
+        assert sla_ok.newly_breached == 2i64
+        assert cr_count(mut crm, "SELECT COUNT(*) FROM fw_tickets WHERE sla_fr_breached = 1 AND sla_res_breached = 1")? == 1i64
+    }
+}
+
+test "cl-8934: decisions decide_decision_calibrated rolls back on COMMIT failure for Decided and VoidedTermsChanged" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts: i64 = 1_769_500_000_000i64
+        cr_setup_trap(mut db)?
+
+        // Path A: .Decided COMMIT failure rolls back status + taste rule
+        let opts = sample_two_opts()
+        let prop = propose_decision(
+            mut db, "decidy", "decidy", "CHOICE", "FEATURES",
+            "Decide trap", "Context", "bot", "tpl_dec", "opt_a", 0.8, opts.view_of(), "", ts,
+        )?
+        cr_arm_trap(mut db, "AFTER INSERT", "fw_taste_rules")?
+        match try decide_decision(mut db, prop.decision.id.clone(), "opt_a", "Ship", "", "founder", false, false, ts + 10i64) {
+            .Err(e) => assert e.violation == "db_error"
+            .Ok(_) => assert false
+        }
+        cr_assert_clean_conn(mut db)?
+        assert fetch_decision(mut db, prop.decision.id.clone())?.status == "open"
+        assert cr_count(mut db, "SELECT COUNT(*) FROM fw_taste_rules")? == 0i64
+
+        cr_disarm_trap(mut db)?
+        let dec_ok = decide_decision(mut db, prop.decision.id.clone(), "opt_a", "Ship", "", "founder", false, false, ts + 20i64)?
+        assert dec_ok.ok && dec_ok.decision.status == "decided"
+
+        // Path B: .VoidedTermsChanged COMMIT failure rolls back void + reissue
+        let empty_opts: Vec<DecisionOptionInput> = []
+        let fs = propose_decision_with_terms(
+            mut db, "decidy", "decidy", "APPROVAL", "APPROVALS",
+            "Wire $50", "Vendor bill", "bot", "tpl_fs", "A", 1.0,
+            empty_opts.view_of(), "", 5000i64, "Acme", "", ts + 30i64,
+        )?
+        let before_count = cr_count(mut db, "SELECT COUNT(*) FROM fw_decisions")?
+        cr_arm_trap(mut db, "AFTER INSERT", "fw_decisions")?
+        match try decide_decision_with_terms(
+            mut db, fs.decision.id.clone(), "A", "Approve", "",
+            DeciderInput { provided: true, actor: "founder" },
+            .Some(9000i64), .None, false, false, false, ts + 40i64,
+        ) {
+            .Err(e) => assert e.violation == "db_error"
+            .Ok(_) => assert false
+        }
+        cr_assert_clean_conn(mut db)?
+        assert fetch_decision(mut db, fs.decision.id.clone())?.status == "open"
+        assert cr_count(mut db, "SELECT COUNT(*) FROM fw_decisions")? == before_count
+
+        cr_disarm_trap(mut db)?
+        match try decide_decision_with_terms(
+            mut db, fs.decision.id.clone(), "A", "Approve", "",
+            DeciderInput { provided: true, actor: "founder" },
+            .Some(9000i64), .None, false, false, false, ts + 50i64,
+        ) {
+            .Err(e) => assert e.violation == "approval_voided_terms_changed"
+            .Ok(_) => assert false
+        }
+        assert fetch_decision(mut db, fs.decision.id.clone())?.status == "voided"
+        assert cr_count(mut db, "SELECT COUNT(*) FROM fw_decisions")? == before_count + 1i64
+    }
+}
+
+test "cl-8934: decisions_guard update_decision_terms rolls back on COMMIT failure" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts: i64 = 1_769_500_000_000i64
+        cr_setup_trap(mut db)?
+
+        // Normal update COMMIT failure
+        let opts = sample_two_opts()
+        let prop = propose_decision(
+            mut db, "decidy", "decidy", "CHOICE", "FEATURES",
+            "Original title", "Context", "bot", "tpl_upd", "opt_a", 0.7, opts.view_of(), "", ts,
+        )?
+        cr_arm_trap(mut db, "AFTER UPDATE", "fw_decisions")?
+        match try update_decision_terms(mut db, prop.decision.id.clone(), .Some("Mutated title"), .None, .None, .None, ts + 10i64) {
+            .Err(e) => assert e.violation == "db_error"
+            .Ok(_) => assert false
+        }
+        cr_assert_clean_conn(mut db)?
+        assert fetch_decision(mut db, prop.decision.id.clone())?.title == "Original title"
+
+        cr_disarm_trap(mut db)?
+        let upd_ok = update_decision_terms(mut db, prop.decision.id.clone(), .Some("Clean title"), .None, .None, .None, ts + 20i64)?
+        assert upd_ok.title == "Clean title"
+
+        // Four-Stops void+reissue update COMMIT failure
+        let empty_opts: Vec<DecisionOptionInput> = []
+        let fs = propose_decision_with_terms(
+            mut db, "decidy", "decidy", "APPROVAL", "APPROVALS",
+            "Wire $80", "Vendor bill", "bot", "tpl_fs2", "A", 1.0,
+            empty_opts.view_of(), "", 8000i64, "Beta", "", ts + 30i64,
+        )?
+        let before_count = cr_count(mut db, "SELECT COUNT(*) FROM fw_decisions")?
+        cr_arm_trap(mut db, "AFTER INSERT", "fw_decisions")?
+        match try update_decision_terms(mut db, fs.decision.id.clone(), .None, .None, .Some(9500i64), .None, ts + 40i64) {
+            .Err(e) => assert e.violation == "db_error"
+            .Ok(_) => assert false
+        }
+        cr_assert_clean_conn(mut db)?
+        assert fetch_decision(mut db, fs.decision.id.clone())?.status == "open"
+        assert cr_count(mut db, "SELECT COUNT(*) FROM fw_decisions")? == before_count
+
+        cr_disarm_trap(mut db)?
+        match try update_decision_terms(mut db, fs.decision.id.clone(), .None, .None, .Some(9500i64), .None, ts + 50i64) {
+            .Err(e) => assert e.violation == "approval_voided_terms_changed"
+            .Ok(_) => assert false
+        }
+        assert fetch_decision(mut db, fs.decision.id.clone())?.status == "voided"
+        assert cr_count(mut db, "SELECT COUNT(*) FROM fw_decisions")? == before_count + 1i64
+    }
+}
+
+test "cl-8934: otel ingest_otel_jsonl rolls back on COMMIT failure without leaking spans" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts: i64 = 1_769_500_000_000i64
+        cr_setup_trap(mut db)?
+
+        let payload = "{\"type\":\"span\",\"service\":\"api\",\"name\":\"GET /a\",\"duration_ms\":3.1,\"status\":\"ok\"}\n{\"type\":\"span\",\"service\":\"api\",\"name\":\"GET /b\",\"duration_ms\":5.2,\"status\":\"ok\"}\n"
+        cr_arm_trap(mut db, "AFTER INSERT", "fw_otel_spans")?
+        let ing_fail: Option<OtelIngestResult> = try ingest_otel_jsonl(mut db, payload, "eddy", ts)
+        assert ing_fail is .None
+        cr_assert_clean_conn(mut db)?
+        assert cr_count(mut db, "SELECT COUNT(*) FROM fw_otel_spans")? == 0i64
+
+        cr_disarm_trap(mut db)?
+        let ing_ok = ingest_otel_jsonl(mut db, payload, "eddy", ts + 10i64)?
+        assert ing_ok.spans == 2i64
+        assert cr_count(mut db, "SELECT COUNT(*) FROM fw_otel_spans")? == 2i64
+    }
+}
+
+test "commit_rollback perf: 7-run median across small writes, otel ingest, decide, revenue, sla" {
+    provide { std.sys.Host } {
+        let now_ms: i64 = 1_769_500_000_000i64
+        let now_s: i64 = 1_769_500_000i64
+        let raw_runs: Vec<f64> = []
+        let guard_runs: Vec<f64> = []
+        let otel_runs: Vec<f64> = []
+        let dec_runs: Vec<f64> = []
+        let rev_runs: Vec<f64> = []
+        let sla_runs: Vec<f64> = []
+
+        for r in 0i64..7i64 {
+            // 1a. 1,000 small transactions (raw COMMIT)
+            let wdb = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move wdb)
+            let _ = wdb.exec("CREATE TABLE bench_kv (k INTEGER PRIMARY KEY, v TEXT)")?
+            let t0 = std.sys.Clock.wall().ns
+            for i in 0i64..1000i64 {
+                let _ = wdb.exec("BEGIN IMMEDIATE")?
+                let p: Vec<bsqlite.OwnedVal> = [sql_int(i), sql_text("v")]
+                let _ = wdb.exec_params("INSERT INTO bench_kv (k, v) VALUES (?1, ?2)", p.view_of())?
+                let _ = wdb.exec("COMMIT")?
+            }
+            raw_runs.push((std.sys.Clock.wall().ns - t0).to_f64() / 1000.0)
+
+            // 1b. 1,000 small transactions (commit_or_rollback)
+            let gdb = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move gdb)
+            let _ = gdb.exec("CREATE TABLE bench_kv (k INTEGER PRIMARY KEY, v TEXT)")?
+            let t0g = std.sys.Clock.wall().ns
+            for i in 0i64..1000i64 {
+                let _ = gdb.exec("BEGIN IMMEDIATE")?
+                let p: Vec<bsqlite.OwnedVal> = [sql_int(i), sql_text("v")]
+                let _ = gdb.exec_params("INSERT INTO bench_kv (k, v) VALUES (?1, ?2)", p.view_of())?
+                commit_or_rollback(mut gdb)?
+            }
+            guard_runs.push((std.sys.Clock.wall().ns - t0g).to_f64() / 1000.0)
+
+            // 2. 200 OTel JSONL ingest transactions
+            let odb = open_store(":memory:")?
+            defer bsqlite.Database.close(move odb)
+            let line = "{\"type\":\"span\",\"service\":\"api\",\"name\":\"GET /ok\",\"duration_ms\":4.2,\"status\":\"ok\"}\n"
+            let t1 = std.sys.Clock.wall().ns
+            for i in 0i64..200i64 {
+                let res = ingest_otel_jsonl(mut odb, line, "eddy", now_ms + i)?
+                assert res.spans == 1i64
+            }
+            otel_runs.push((std.sys.Clock.wall().ns - t1).to_f64() / 1000.0)
+
+            // 3. 100 decide_decision commits
+            let opts = sample_two_opts()
+            let dec_ids: Vec<str> = []
+            for i in 0i64..100i64 {
+                let p = propose_decision(
+                    mut odb, "eddy", "eddy", "CHOICE", "FEATURES",
+                    "Bench decision ${r}_${i}", "Benchmark context",
+                    "bench-bot", "tpl_bench", "opt_a", 0.5, opts.view_of(), "", now_ms + i,
+                )?
+                dec_ids.push(p.decision.id)
+            }
+            let t2 = std.sys.Clock.wall().ns
+            for i in 0u64..dec_ids.len() {
+                let d = decide_decision(mut odb, dec_ids[i].clone(), "opt_a", "Ship it", "", "founder", false, false, now_ms + 5000i64 + i.to_i64())?
+                assert d.ok
+            }
+            dec_runs.push((std.sys.Clock.wall().ns - t2).to_f64() / 1000.0)
+
+            // 4. 200 CRM revenue commits + 200 overdue ticket SLA sweep
+            let crm = open_crm_store(":memory:")?
+            defer bsqlite.Database.close(move crm)
+            let ct = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Bench User", email: "bench${r}@example.com" }, now_s)?
+            let t3 = std.sys.Clock.wall().ns
+            for i in 0i64..200i64 {
+                let ev = record_revenue_event(mut crm, "eddy", ct.id.clone(), "stripe", "evt_${r}_${i}", 100i64, "USD", "paid", now_s + i)?
+                assert !ev.idempotent_replay
+            }
+            rev_runs.push((std.sys.Clock.wall().ns - t3).to_f64() / 1000.0)
+
+            let _ = crm.exec("BEGIN IMMEDIATE")?
+            for i in 0i64..200i64 {
+                let tp: Vec<bsqlite.OwnedVal> = [
+                    sql_text("tkt_b_${r}_${i}"), sql_text("eddy"), sql_text(ct.id.clone()),
+                    sql_text("Overdue ${i}"), sql_int(now_s - 7200i64), sql_int(now_s - 3600i64),
+                ]
+                let _ = crm.exec_params(
+                    "INSERT INTO fw_tickets (id, project_id, contact_id, subject, status, first_response_due_s, resolution_due_s, created_s, updated_s) VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?5, ?5)",
+                    tp.view_of(),
+                )?
+            }
+            let _ = crm.exec("COMMIT")?
+            let t4 = std.sys.Clock.wall().ns
+            let sla = scan_sla(mut crm, "eddy", now_s, 3600i64, 50i64)?
+            sla_runs.push((std.sys.Clock.wall().ns - t4).to_f64() / 1000.0)
+            assert sla.newly_breached == 400i64
+        }
+
+        std.sys.Stdio.eprintln(
+            "COMMIT_BENCH raw1000_us=${round4(bench_median(mut raw_runs))} guard1000_us=${round4(bench_median(mut guard_runs))} otel200_us=${round4(bench_median(mut otel_runs))} decide100_us=${round4(bench_median(mut dec_runs))} rev200_us=${round4(bench_median(mut rev_runs))} sla200_us=${round4(bench_median(mut sla_runs))}"
+        )
+    }
+}

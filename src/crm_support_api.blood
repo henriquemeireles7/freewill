@@ -358,53 +358,46 @@ priv fn cmp_sla_ticket(a: CrmTicket, b: CrmTicket) -> std.Ordering {
     if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
 }
 
-priv fn sla_breach_ids_for_statuses(
-    mut db: bsqlite.Database, proj: str, statuses: [str], sql: str, now_s: i64,
-) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let ids: Vec<str> = []
+priv fn sla_overdue_statuses(mut db: bsqlite.Database, proj: str, statuses: [str], probe_sql: str, now_s: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hit: Vec<str> = []
     for st in statuses {
-        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(st), sql_int(now_s)]
-        let res = db.query_params(sql, p.view_of())?
-        for r in res.rows { ids.push(row_str(r, 0u64)) }
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(st.clone()), sql_int(now_s)]
+        if !db.query_params(probe_sql, p.view_of())?.rows.is_empty() { hit.push(st.clone()) }
     }
-    ids
+    hit
+}
+
+priv fn mark_sla_status_batch(mut db: bsqlite.Database, proj: str, statuses: [str], sel_sql: str, upd_sql: str, now_s: i64, mut marked: Vec<str>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = 0i64
+    for st in statuses {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(st.clone()), sql_int(now_s)]
+        let rs = db.query_params(sel_sql, p.view_of())?
+        if rs.rows.is_empty() { continue }
+        for r in rs.rows { marked.push(row_str(r, 0u64)) }
+        let up: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(st.clone()), sql_int(now_s)]
+        n += db.exec_params(upd_sql, up.view_of())?
+    }
+    n
 }
 
 priv fn mark_sla_breaches(mut db: bsqlite.Database, proj: str, now_s: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let active: Vec<str> = ["new", "open", "pending", "on_hold"]
     let res_st: Vec<str> = ["new", "open"]
-    let fr_ids = sla_breach_ids_for_statuses(
-        mut db, proj.clone(), active.view_of(),
-        "SELECT id FROM fw_tickets WHERE project_id = ?1 AND status = ?2 AND sla_fr_breached = 0 AND first_responded_s = 0 AND first_response_due_s < ?3",
-        now_s,
-    )?
-    let res_ids = sla_breach_ids_for_statuses(
-        mut db, proj.clone(), res_st.view_of(),
-        "SELECT id FROM fw_tickets WHERE project_id = ?1 AND status = ?2 AND sla_res_breached = 0 AND resolution_due_s < ?3",
-        now_s,
-    )?
-    if fr_ids.is_empty() && res_ids.is_empty() { return 0i64 }
+    let fr_where = "WHERE project_id = ?1 AND status = ?2 AND sla_fr_breached = 0 AND first_responded_s = 0 AND first_response_due_s < ?3"
+    let res_where = "WHERE project_id = ?1 AND status = ?2 AND sla_res_breached = 0 AND resolution_due_s < ?3"
+    let fr_hit = sla_overdue_statuses(mut db, proj.clone(), active.view_of(), "SELECT 1 FROM fw_tickets ${fr_where} LIMIT 1", now_s)?
+    let res_hit = sla_overdue_statuses(mut db, proj.clone(), res_st.view_of(), "SELECT 1 FROM fw_tickets ${res_where} LIMIT 1", now_s)?
+    if fr_hit.is_empty() && res_hit.is_empty() { return 0i64 }
     let fr_marked: Vec<str> = []
     let res_marked: Vec<str> = []
     let _ = db.exec("BEGIN IMMEDIATE")?
     let marked: Result<i64, bsqlite.Error> = try {
-        let n = 0i64
-        for id in fr_ids {
-            let p: Vec<bsqlite.OwnedVal> = [sql_text(id.clone()), sql_int(now_s)]
-            let c = db.exec_params("UPDATE fw_tickets SET sla_fr_breached = 1 WHERE id = ?1 AND status IN ('new','open','pending','on_hold') AND first_responded_s = 0 AND sla_fr_breached = 0 AND first_response_due_s < ?2", p.view_of())?
-            if c > 0i64 { fr_marked.push(id.clone()) }
-            n += c
-        }
-        for id in res_ids {
-            let p: Vec<bsqlite.OwnedVal> = [sql_text(id.clone()), sql_int(now_s)]
-            let c = db.exec_params("UPDATE fw_tickets SET sla_res_breached = 1 WHERE id = ?1 AND status IN ('new','open') AND sla_res_breached = 0 AND resolution_due_s < ?2", p.view_of())?
-            if c > 0i64 { res_marked.push(id.clone()) }
-            n += c
-        }
+        let n = mark_sla_status_batch(mut db, proj.clone(), fr_hit.view_of(), "SELECT id FROM fw_tickets ${fr_where}", "UPDATE fw_tickets SET sla_fr_breached = 1 ${fr_where}", now_s, mut fr_marked)?
+        n += mark_sla_status_batch(mut db, proj.clone(), res_hit.view_of(), "SELECT id FROM fw_tickets ${res_where}", "UPDATE fw_tickets SET sla_res_breached = 1 ${res_where}", now_s, mut res_marked)?
         .Ok(n)
     } catch { e => .Err(e) }
     let total = match marked {
-        .Ok(n) => { let _ = db.exec("COMMIT")?; n }
+        .Ok(n) => { commit_or_rollback(mut db)?; n }
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
     crm_webhook_emit_sla_breaches(mut db, proj, fr_marked.view_of(), res_marked.view_of(), now_s)?

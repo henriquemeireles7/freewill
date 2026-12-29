@@ -591,7 +591,7 @@ pub fn ingest_otel_jsonl(
     let res = try ingest_otel_jsonl_body(mut db, jsonl_body, default_project_id, now)
     match res {
         .Ok(out) => {
-            let _ = db.exec("COMMIT")?
+            commit_or_rollback(mut db)?
             out
         }
         .Err(e) => {

@@ -190,13 +190,11 @@ priv fn forget_contact_rows(mut db: bsqlite.Database, c: CrmContact) -> Vec<CrmG
     out
 }
 
-// A COMMIT that fails (a deferred constraint, a busy or full disk) leaves the
-// transaction open on the shared connection; roll it back so the half-done
-// erase is neither kept open nor committed later by an unrelated write.
+// Delegates to the shared `commit_or_rollback` helper in `util.blood` so a
+// failed COMMIT always rolls back instead of leaving the shared connection open.
+@inline
 pub fn gdpr_commit_or_rollback(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let res: Result<bool, bsqlite.Error> = try { let _ = db.exec("COMMIT")?; .Ok(true) } catch { e => .Err(e) }
-    if res is .Err(_) { let _ = try db.exec("ROLLBACK") }
-    let _ = res?
+    commit_or_rollback(mut db)?
 }
 
 pub fn forget_contact(

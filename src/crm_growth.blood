@@ -264,7 +264,7 @@ pub fn record_revenue_event(
         .Ok(())
     } catch { e => .Err(e) }
     match res {
-        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Ok(()) => commit_or_rollback(mut db)?
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
     CrmRevenueEvent {

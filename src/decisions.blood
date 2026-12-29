@@ -727,8 +727,8 @@ pub fn decide_decision_calibrated(
     let _ = try { db.exec("BEGIN IMMEDIATE")? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry decide transaction") }
     let res = try decide_decision_core(mut db, decision_id, chosen_option_id, founder_why, approval_token, decider, override_amount_cents, override_payee, confidence_pct, review_at, spawn_task, auto_decide, require_server_secret, now)
     match res {
-        .Ok(.Decided(out)) => { let _ = try { db.exec("COMMIT")? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry decide commit") }; out }
-        .Ok(.VoidedTermsChanged(ve)) => { let _ = try { db.exec("COMMIT")? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry void/reissue commit") }; fail ve }
+        .Ok(.Decided(out)) => { let _ = try { commit_or_rollback(mut db)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry decide commit") }; out }
+        .Ok(.VoidedTermsChanged(ve)) => { let _ = try { commit_or_rollback(mut db)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry void/reissue commit") }; fail ve }
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
 }
