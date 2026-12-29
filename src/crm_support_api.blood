@@ -242,19 +242,32 @@ pub fn csat_summary(
     until_s: i64,
 ) -> CrmCsatSummary needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
     validate_crm_project(project_id)?
+    let proj = project_id.trim()
     let assignee = crm_clean_text(assignee_id, 128u64)
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_int(since_s), sql_int(until_s), sql_text(assignee.clone())]
-    let rs = db.query_params(
-        "SELECT COUNT(*), COALESCE(SUM(csat_score),0), COALESCE(SUM(csat_score >= 4),0), COALESCE(SUM(csat_score = 1),0), COALESCE(SUM(csat_score = 2),0), COALESCE(SUM(csat_score = 3),0), COALESCE(SUM(csat_score = 4),0), COALESCE(SUM(csat_score = 5),0) FROM fw_tickets WHERE project_id = ?1 AND csat_score > 0 AND csat_s >= ?2 AND csat_s <= ?3 AND (?4 = '' OR assignee_id = ?4)",
-        p.view_of(),
-    )?
-    let r = rs.rows[0u64]
-    let count = row_i64(r, 0u64)
-    let dist: Vec<i64> = [row_i64(r, 3u64), row_i64(r, 4u64), row_i64(r, 5u64), row_i64(r, 6u64), row_i64(r, 7u64)]
-    let avg: Option<f64> = if count == 0i64 { .None } else { .Some(round4(row_i64(r, 1u64).to_f64() / count.to_f64())) }
-    let sat: Option<f64> = if count == 0i64 { .None } else { .Some(round4(row_i64(r, 2u64).to_f64() * 100.0 / count.to_f64())) }
+    let has_asgn = !assignee.is_empty()
+    let sql = if has_asgn {
+        "SELECT COUNT(*) FROM fw_tickets WHERE project_id = ?1 AND csat_score = ?2 AND csat_s >= ?3 AND csat_s <= ?4 AND assignee_id = ?5"
+    } else {
+        "SELECT COUNT(*) FROM fw_tickets WHERE project_id = ?1 AND csat_score = ?2 AND csat_s >= ?3 AND csat_s <= ?4"
+    }
+    let dist: Vec<i64> = []
+    let count = 0i64
+    let sum = 0i64
+    let sat_n = 0i64
+    for sc in 1i64..6i64 {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(sc), sql_int(since_s), sql_int(until_s)]
+        if has_asgn { p.push(sql_text(assignee.clone())) }
+        let rs = db.query_params(sql, p.view_of())?
+        let c = if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+        dist.push(c)
+        count += c
+        sum += c * sc
+        if sc >= 4i64 { sat_n += c }
+    }
+    let avg: Option<f64> = if count == 0i64 { .None } else { .Some(round4(sum.to_f64() / count.to_f64())) }
+    let sat: Option<f64> = if count == 0i64 { .None } else { .Some(round4(sat_n.to_f64() * 100.0 / count.to_f64())) }
     CrmCsatSummary {
-        ok: true, project_id: project_id.trim(), assignee_id: assignee, since_s: since_s, until_s: until_s,
+        ok: true, project_id: proj, assignee_id: assignee, since_s: since_s, until_s: until_s,
         count: count, avg_score: avg, satisfied_pct: sat, dist: dist,
     }
 }
@@ -331,17 +344,45 @@ pub fn record_ticket_reply(
 // SLA Scan: Idempotent Breach Marking + Due-Soon Queue
 // ---------------------------------------------------------------------------
 
-priv fn sla_breach_candidates(mut db: bsqlite.Database, sql: str, mp: [bsqlite.OwnedVal]) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let res = db.query_params(sql, mp)?
-    let ids: Vec<str> = Vec.with_capacity(res.rows.len())
-    for r in res.rows { ids.push(row_str(r, 0u64)) }
+priv fn sla_prio_rank(p: str) -> i64 {
+    if p == "urgent" { 3i64 } else if p == "high" { 2i64 } else if p == "normal" { 1i64 } else { 0i64 }
+}
+
+priv fn cmp_sla_ticket(a: CrmTicket, b: CrmTicket) -> std.Ordering {
+    let ra = sla_prio_rank(a.priority)
+    let rb = sla_prio_rank(b.priority)
+    if ra > rb { return .Less }
+    if ra < rb { return .Greater }
+    if a.resolution_due_s < b.resolution_due_s { return .Less }
+    if a.resolution_due_s > b.resolution_due_s { return .Greater }
+    if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+}
+
+priv fn sla_breach_ids_for_statuses(
+    mut db: bsqlite.Database, proj: str, statuses: [str], sql: str, now_s: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids: Vec<str> = []
+    for st in statuses {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(st), sql_int(now_s)]
+        let res = db.query_params(sql, p.view_of())?
+        for r in res.rows { ids.push(row_str(r, 0u64)) }
+    }
     ids
 }
 
 priv fn mark_sla_breaches(mut db: bsqlite.Database, proj: str, now_s: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let mp: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(now_s)]
-    let fr_ids = sla_breach_candidates(mut db, "SELECT id FROM fw_tickets WHERE project_id = ?1 AND status IN ('new','open','pending','on_hold') AND first_responded_s = 0 AND sla_fr_breached = 0 AND first_response_due_s < ?2", mp.view_of())?
-    let res_ids = sla_breach_candidates(mut db, "SELECT id FROM fw_tickets WHERE project_id = ?1 AND status IN ('new','open') AND sla_res_breached = 0 AND resolution_due_s < ?2", mp.view_of())?
+    let active: Vec<str> = ["new", "open", "pending", "on_hold"]
+    let res_st: Vec<str> = ["new", "open"]
+    let fr_ids = sla_breach_ids_for_statuses(
+        mut db, proj.clone(), active.view_of(),
+        "SELECT id FROM fw_tickets WHERE project_id = ?1 AND status = ?2 AND sla_fr_breached = 0 AND first_responded_s = 0 AND first_response_due_s < ?3",
+        now_s,
+    )?
+    let res_ids = sla_breach_ids_for_statuses(
+        mut db, proj, res_st.view_of(),
+        "SELECT id FROM fw_tickets WHERE project_id = ?1 AND status = ?2 AND sla_res_breached = 0 AND resolution_due_s < ?3",
+        now_s,
+    )?
     if fr_ids.is_empty() && res_ids.is_empty() { return 0i64 }
     let _ = db.exec("BEGIN IMMEDIATE")?
     let marked: Result<i64, bsqlite.Error> = try {
@@ -362,6 +403,51 @@ priv fn mark_sla_breaches(mut db: bsqlite.Database, proj: str, now_s: i64) -> i6
     }
 }
 
+priv fn append_unique_tickets(mut out: Vec<CrmTicket>, mut seen: Set<str>, rows: [bsqlite.OutRow]) {
+    for r in rows {
+        let tid = row_str(r, 0u64)
+        if seen.insert(tid) { out.push(ticket_from_row(r)) }
+    }
+}
+
+priv fn scan_sla_breached(mut db: bsqlite.Database, proj: str, lim: u64) -> Vec<CrmTicket> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let active: Vec<str> = ["new", "open", "pending", "on_hold"]
+    let cols = ticket_cols()
+    let fr_sql = "SELECT ${cols} FROM fw_tickets WHERE project_id = ?1 AND status = ?2 AND sla_fr_breached = 1"
+    let res_sql = "SELECT ${cols} FROM fw_tickets WHERE project_id = ?1 AND status = ?2 AND sla_res_breached = 1"
+    let out: Vec<CrmTicket> = []
+    let seen = Set.new<str>()
+    for st in active {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(st)]
+        append_unique_tickets(mut out, mut seen, db.query_params(fr_sql, p.view_of())?.rows.view_of())
+        append_unique_tickets(mut out, mut seen, db.query_params(res_sql, p.view_of())?.rows.view_of())
+    }
+    out.sort_by(cmp_sla_ticket)
+    if out.len() <= lim { out } else { out.slice(0u64, lim) }
+}
+
+priv fn scan_sla_due_soon(
+    mut db: bsqlite.Database, proj: str, now_s: i64, until_s: i64, lim: u64,
+) -> Vec<CrmTicket> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let active: Vec<str> = ["new", "open", "pending", "on_hold"]
+    let res_st: Vec<str> = ["new", "open"]
+    let cols = ticket_cols()
+    let fr_sql = "SELECT ${cols} FROM fw_tickets WHERE project_id = ?1 AND status = ?2 AND sla_fr_breached = 0 AND first_responded_s = 0 AND first_response_due_s >= ?3 AND first_response_due_s <= ?4 AND sla_res_breached = 0"
+    let res_sql = "SELECT ${cols} FROM fw_tickets WHERE project_id = ?1 AND status = ?2 AND sla_res_breached = 0 AND resolution_due_s >= ?3 AND resolution_due_s <= ?4 AND sla_fr_breached = 0"
+    let out: Vec<CrmTicket> = []
+    let seen = Set.new<str>()
+    for st in active {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(st), sql_int(now_s), sql_int(until_s)]
+        append_unique_tickets(mut out, mut seen, db.query_params(fr_sql, p.view_of())?.rows.view_of())
+    }
+    for st in res_st {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(st), sql_int(now_s), sql_int(until_s)]
+        append_unique_tickets(mut out, mut seen, db.query_params(res_sql, p.view_of())?.rows.view_of())
+    }
+    out.sort_by(cmp_sla_ticket)
+    if out.len() <= lim { out } else { out.slice(0u64, lim) }
+}
+
 pub fn scan_sla(
     mut db: bsqlite.Database,
     project_id: str,
@@ -373,11 +459,13 @@ pub fn scan_sla(
     let proj = project_id.trim()
     let win = if window_s <= 0i64 { 3600i64 } else if window_s > 604_800i64 { 604_800i64 } else { window_s }
     let lim = if limit <= 0i64 { 100i64 } else if limit > 500i64 { 500i64 } else { limit }
+    let any_p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone())]
+    if db.query_params("SELECT 1 FROM fw_tickets WHERE project_id = ?1 LIMIT 1", any_p.view_of())?.rows.is_empty() {
+        return CrmSlaScanResult { ok: true, project_id: proj, now_s: now_s, window_s: win, newly_breached: 0i64, breached: [], due_soon: [] }
+    }
     let newly = mark_sla_breaches(mut db, proj.clone(), now_s)?
-    let bp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(lim)]
-    let breached = tickets_query(mut db, "SELECT ${ticket_cols()} FROM fw_tickets WHERE project_id = ?1 AND status IN ('new','open','pending','on_hold') AND (sla_fr_breached = 1 OR sla_res_breached = 1) ORDER BY priority_rank DESC, resolution_due_s ASC LIMIT ?2", bp.view_of())?
-    let sp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_int(now_s), sql_int(now_s + win), sql_int(lim)]
-    let due_soon = tickets_query(mut db, "SELECT ${ticket_cols()} FROM fw_tickets WHERE project_id = ?1 AND status IN ('new','open','pending','on_hold') AND sla_fr_breached = 0 AND sla_res_breached = 0 AND ((first_responded_s = 0 AND first_response_due_s BETWEEN ?2 AND ?3) OR (status IN ('new','open') AND resolution_due_s BETWEEN ?2 AND ?3)) ORDER BY priority_rank DESC, resolution_due_s ASC LIMIT ?4", sp.view_of())?
+    let breached = scan_sla_breached(mut db, proj.clone(), lim.to_u64())?
+    let due_soon = scan_sla_due_soon(mut db, proj.clone(), now_s, now_s + win, lim.to_u64())?
     CrmSlaScanResult { ok: true, project_id: proj.clone(), now_s: now_s, window_s: win, newly_breached: newly, breached: breached, due_soon: due_soon }
 }
 
@@ -400,7 +488,13 @@ pub fn scrub_contact_tickets(
     contact_id: str,
 ) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
-    db.exec_params("UPDATE fw_tickets SET subject = '', csat_comment = '', external_ref = '' WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let rs = db.query_params("SELECT id FROM fw_tickets WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let n = 0i64
+    for r in rs.rows {
+        let up: Vec<bsqlite.OwnedVal> = [sql_text(row_str(r, 0u64))]
+        n += db.exec_params("UPDATE fw_tickets SET subject = '', csat_comment = '', external_ref = '' WHERE id = ?1", up.view_of())?
+    }
+    n
 }
 
 // ---------------------------------------------------------------------------

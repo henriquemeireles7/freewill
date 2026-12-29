@@ -154,8 +154,8 @@ pub struct CrmRecordOwner {
 }
 
 pub fn init_crm_accounts_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_accounts','fw_contact_accounts','fw_record_owners','fw_custom_field_defs','fw_custom_field_values','idx_crm_accounts_domain','idx_crm_contact_accounts_primary')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 7i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_accounts','fw_contact_accounts','fw_record_owners','fw_custom_field_defs','fw_custom_field_values','idx_crm_accounts_domain','idx_crm_contact_accounts_primary','idx_crm_accounts_proj_domain','idx_crm_record_owners_owner_kind')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 9i64 {
         return
     }
     let ddl = """
@@ -223,6 +223,8 @@ pub fn init_crm_accounts_schema(mut db: bsqlite.Database) needs { std.sys.Fs } f
             PRIMARY KEY (project_id, record_kind, record_id, key)
         );
         CREATE INDEX IF NOT EXISTS idx_crm_field_values_key ON fw_custom_field_values(project_id, record_kind, key);
+        CREATE INDEX IF NOT EXISTS idx_crm_accounts_proj_domain ON fw_accounts(project_id, domain_norm);
+        CREATE INDEX IF NOT EXISTS idx_crm_record_owners_owner_kind ON fw_record_owners(project_id, owner_id, record_kind, assigned_s DESC, record_id ASC);
         COMMIT;
     """
     let _ = db.exec(ddl)?
@@ -419,7 +421,7 @@ priv fn persist_account(
     let sql = if is_new {
         "INSERT INTO fw_accounts (${CRM_ACCOUNT_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
     } else {
-        "UPDATE fw_accounts SET name=?3, domain_norm=?4, industry=?5, size_band=?6, lifecycle=?7, tags_csv=?8, owner_id=?9, created_s=?10, updated_s=?11 WHERE project_id=?2 AND id=?1"
+        "UPDATE fw_accounts SET name=?3, domain_norm=?4, industry=?5, size_band=?6, lifecycle=?7, tags_csv=?8, owner_id=?9, created_s=?10, updated_s=?11 WHERE id=?1"
     }
     let _ = db.exec_params(sql, p.view_of())?
     if owner_changed && !a.owner_id.is_empty() {
@@ -437,14 +439,20 @@ pub fn upsert_account(
     } else {
         find_account_by_domain(mut db, cl.project_id.clone(), cl.domain.clone())?
     }
+    let prev_domain = match cur {
+        .Some(c) => c.domain_norm.clone()
+        .None => ""
+    }
     let is_new = cur.is_none()
     let acc = match cur {
         .Some(c) => merge_account(c, cl.clone(), now_s)?
         .None => new_account(cl.clone(), now_s)?
     }
     let owner_changed = is_new || !cl.owner_id.is_empty()
-    if find_account_by_domain(mut db, acc.project_id.clone(), acc.domain_norm.clone())? is .Some(other) {
-        if other.id != acc.id { fail crm_err_code(409u16, "domain already belongs to another account") }
+    if !cl.id.is_empty() && !acc.domain_norm.is_empty() && acc.domain_norm != prev_domain {
+        if find_account_by_domain(mut db, acc.project_id.clone(), acc.domain_norm.clone())? is .Some(other) {
+            if other.id != acc.id { fail crm_err_code(409u16, "domain already belongs to another account") }
+        }
     }
     let _ = db.exec("BEGIN IMMEDIATE")?
     let res: Result<(), bsqlite.Error> = try {
@@ -764,11 +772,13 @@ pub fn list_owned_records(
     if owner.is_empty() { fail crm_err("owner_id is required") }
     let lim = if limit <= 0i64 { 100i64 } else if limit > 500i64 { 500i64 } else { limit }
     let kind = if kind_raw.trim().is_empty() { "" } else { record_kind_str(parse_record_kind(kind_raw)?) }
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(owner), sql_text(kind), sql_int(lim)]
-    let rs = db.query_params(
-        "SELECT project_id, record_kind, record_id, owner_id, assigned_s FROM fw_record_owners WHERE project_id = ?1 AND owner_id = ?2 AND (?3 = '' OR record_kind = ?3) ORDER BY assigned_s DESC, record_id ASC LIMIT ?4",
-        p.view_of(),
-    )?
+    let rs = if kind.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(owner), sql_int(lim)]
+        db.query_params("SELECT project_id, record_kind, record_id, owner_id, assigned_s FROM fw_record_owners WHERE project_id = ?1 AND owner_id = ?2 ORDER BY assigned_s DESC, record_id ASC LIMIT ?3", p.view_of())?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(owner), sql_text(kind), sql_int(lim)]
+        db.query_params("SELECT project_id, record_kind, record_id, owner_id, assigned_s FROM fw_record_owners WHERE project_id = ?1 AND owner_id = ?2 AND record_kind = ?3 ORDER BY assigned_s DESC, record_id ASC LIMIT ?4", p.view_of())?
+    }
     let out: Vec<CrmRecordOwner> = []
     for r in rs.rows { out.push(owner_from_row(r)) }
     out

@@ -529,13 +529,12 @@ pub fn is_address_suppressed(
     addr: str,
 ) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if addr.is_empty() { return false }
+    let sql = "SELECT 1 FROM fw_suppressions WHERE project_id = ?1 AND channel = ?2 AND address_norm = ?3 LIMIT 1"
+    let p1: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(channel.clone()), sql_text(addr.clone())]
+    if !db.query_params(sql, p1.view_of())?.rows.is_empty() { return true }
     let hashed = "sha256:${sha256_hex(addr)}"
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(channel), sql_text(addr), sql_text(hashed)]
-    let rs = db.query_params(
-        "SELECT 1 FROM fw_suppressions WHERE project_id = ?1 AND channel = ?2 AND (address_norm = ?3 OR address_norm = ?4) LIMIT 1",
-        p.view_of(),
-    )?
-    !rs.rows.is_empty()
+    let p2: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(channel), sql_text(hashed)]
+    !db.query_params(sql, p2.view_of())?.rows.is_empty()
 }
 
 pub fn is_contactable(

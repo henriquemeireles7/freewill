@@ -101,60 +101,170 @@ priv fn gdpr_enc_all<T: std.Json>(xs: Vec<T>) -> Vec<str> {
     out
 }
 
-priv fn gdpr_core_items(mut db: bsqlite.Database, c: CrmContact, section: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn gdpr_section_count_rows(
+    mut db: bsqlite.Database, table: str, proj: str, cid: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
+    let rs = db.query_params("SELECT COUNT(*) FROM ${table} WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let n = if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+    if n > 0i64 { n.to_u64() } else { 0u64 }
+}
+
+priv fn gdpr_page_messages(
+    mut db: bsqlite.Database, proj: str, cid: str, lim: i64, off: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_int(lim), sql_int(off)]
+    let rs = db.query_params(
+        "SELECT id, project_id, thread_id, contact_id, channel, direction, body_text, external_id, status, created_s FROM fw_messages WHERE project_id=?1 AND contact_id=?2 ORDER BY created_s ASC LIMIT ?3 OFFSET ?4",
+        p.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(std.json.encode(CrmMessage {
+            id: row_str(r, 0u64), project_id: row_str(r, 1u64), thread_id: row_str(r, 2u64),
+            contact_id: row_str(r, 3u64), channel: row_str(r, 4u64), direction: row_str(r, 5u64),
+            body_text: row_str(r, 6u64), external_id: row_str(r, 7u64), status: row_str(r, 8u64), created_s: row_i64(r, 9u64),
+        }))
+    }
+    out
+}
+
+priv fn gdpr_page_timeline(
+    mut db: bsqlite.Database, proj: str, cid: str, lim: i64, off: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_int(lim), sql_int(off)]
+    let rs = db.query_params(
+        "SELECT id, project_id, contact_id, kind, summary, meta_json, created_s FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2 ORDER BY created_s DESC, rowid DESC LIMIT ?3 OFFSET ?4",
+        p.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(std.json.encode(CrmTimelineEvent {
+            id: row_str(r, 0u64), project_id: row_str(r, 1u64), contact_id: row_str(r, 2u64),
+            kind: row_str(r, 3u64), summary: row_str(r, 4u64), meta_json: row_str(r, 5u64), created_s: row_i64(r, 6u64),
+        }))
+    }
+    out
+}
+
+priv fn gdpr_page_revenue(
+    mut db: bsqlite.Database, proj: str, cid: str, lim: i64, off: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_int(lim), sql_int(off)]
+    let rs = db.query_params(
+        "SELECT id, project_id, contact_id, provider, external_event_id, amount_cents, currency, status, created_s FROM fw_revenue_events WHERE project_id=?1 AND contact_id=?2 ORDER BY created_s ASC LIMIT ?3 OFFSET ?4",
+        p.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(std.json.encode(CrmRevenueEvent {
+            id: row_str(r, 0u64), project_id: row_str(r, 1u64), contact_id: row_str(r, 2u64),
+            provider: row_str(r, 3u64), external_event_id: row_str(r, 4u64), amount_cents: row_i64(r, 5u64),
+            currency: row_str(r, 6u64), status: row_str(r, 7u64), created_s: row_i64(r, 8u64),
+        }))
+    }
+    out
+}
+
+priv fn gdpr_page_feedback(
+    mut db: bsqlite.Database, proj: str, cid: str, lim: i64, off: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_int(lim), sql_int(off)]
+    let rs = db.query_params(
+        "SELECT id, project_id, contact_id, title, body, status, created_s FROM fw_feedback WHERE project_id=?1 AND contact_id=?2 ORDER BY created_s ASC LIMIT ?3 OFFSET ?4",
+        p.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(std.json.encode(CrmFeedback {
+            id: row_str(r, 0u64), project_id: row_str(r, 1u64), contact_id: row_str(r, 2u64),
+            title: row_str(r, 3u64), body: row_str(r, 4u64), status: row_str(r, 5u64), created_s: row_i64(r, 6u64),
+        }))
+    }
+    out
+}
+
+priv fn gdpr_page_tickets(
+    mut db: bsqlite.Database, proj: str, cid: str, lim: i64, off: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_int(lim), sql_int(off)]
+    gdpr_enc_all(tickets_query(mut db, "SELECT ${ticket_cols()} FROM fw_tickets WHERE project_id = ?1 AND contact_id = ?2 ORDER BY created_s ASC, id ASC LIMIT ?3 OFFSET ?4", p.view_of())?)
+}
+
+priv fn gdpr_sql_paged_table(section: str) -> str {
+    match section {
+        "messages" => "fw_messages"
+        "timeline" => "fw_timeline"
+        "revenue_events" => "fw_revenue_events"
+        "feedback" => "fw_feedback"
+        "tickets" => "fw_tickets"
+        "deals" => "fw_deals"
+        _ => ""
+    }
+}
+
+priv fn gdpr_sql_paged_slice(
+    mut db: bsqlite.Database, proj: str, cid: str, section: str, lim: i64, off: i64,
+) -> Option<(u64, Vec<str>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tbl = gdpr_sql_paged_table(section.clone())
+    if tbl.is_empty() { return .None }
+    let total = gdpr_section_count_rows(mut db, tbl, proj.clone(), cid.clone())?
+    let off_u = if off > 0i64 { off.to_u64() } else { 0u64 }
+    if off_u >= total { return .Some((total, [])) }
+    let rows = match section {
+        "messages" => gdpr_page_messages(mut db, proj, cid, lim, off)?
+        "timeline" => gdpr_page_timeline(mut db, proj, cid, lim, off)?
+        "revenue_events" => gdpr_page_revenue(mut db, proj, cid, lim, off)?
+        "feedback" => gdpr_page_feedback(mut db, proj, cid, lim, off)?
+        "tickets" => gdpr_page_tickets(mut db, proj, cid, lim, off)?
+        _ => gdpr_enc_all(export_contact_deals_page(mut db, proj, cid, lim, off)?)
+    }
+    .Some((total, rows))
+}
+
+priv fn gdpr_small_items(mut db: bsqlite.Database, c: CrmContact, section: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
     let proj = c.project_id.clone()
     let cid = c.id.clone()
     match section {
         "contact" => .Some([std.json.encode(c)])
         "consents" => .Some(gdpr_enc_all(load_contact_consents(mut db, proj, cid)?))
-        "messages" => .Some(gdpr_enc_all(load_contact_messages(mut db, proj, cid)?))
-        "timeline" => .Some(gdpr_enc_all(load_contact_timeline_all(mut db, proj, cid)?))
         "attributions" => .Some(gdpr_enc_all(load_contact_attrs_rev_fb(mut db, proj, cid)?.0))
-        "revenue_events" => .Some(gdpr_enc_all(load_contact_attrs_rev_fb(mut db, proj, cid)?.1))
-        "feedback" => .Some(gdpr_enc_all(load_contact_attrs_rev_fb(mut db, proj, cid)?.2))
-        _ => .None
-    }
-}
-
-priv fn gdpr_pillar_items(mut db: bsqlite.Database, c: CrmContact, section: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let proj = c.project_id.clone()
-    let cid = c.id.clone()
-    match section {
         "account_links" => .Some(gdpr_enc_all(export_contact_accounts(mut db, proj, cid)?.account_links))
         "record_owners" => .Some(gdpr_enc_all(export_contact_accounts(mut db, proj, cid)?.record_owners))
         "custom_fields" => .Some(gdpr_enc_all(load_field_values(mut db, proj, "contact", cid)?))
         "deal_ticket_custom_fields" => .Some(gdpr_enc_all(export_contact_record_fields(mut db, proj, cid)?))
-        "deals" => .Some(gdpr_enc_all(export_contact_deals(mut db, proj, cid)?))
-        "tickets" => .Some(gdpr_enc_all(export_contact_tickets(mut db, proj, cid)?))
         _ => .None
     }
 }
 
-// Packs items[offset..] into one JSON page: rows are added while the page
-// stays within head.max_bytes and limit, and the first row always goes in.
-pub fn gdpr_pack_page(move head: CrmGdprPageHead, items: Vec<str>, limit: u64) -> str {
-    let total = items.len()
+// Packs items (representing global indices [slice_start..slice_start+items.len()])
+// into one JSON page: rows are added while the page stays within head.max_bytes
+// and limit, and the first row always goes in.
+priv fn gdpr_pack_slice(move head: CrmGdprPageHead, total: u64, items: Vec<str>, slice_start: u64, limit: u64) -> str {
     let start = if head.offset < total { head.offset } else { total }
     let reserve = std.json.encode(head).len() + GDPR_PAGE_HEAD_SLACK
     let budget = if head.max_bytes > reserve { head.max_bytes - reserve } else { 0u64 }
-    let end = start
+    let local_start = if start >= slice_start { start - slice_start } else { 0u64 }
+    let local_end = local_start
     let used = 0u64
-    while end < total && end - start < limit {
-        let add = if end > start { items[end].len() + 1u64 } else { items[end].len() }
-        if end > start && used + add > budget { break }
+    while local_end < items.len() && local_end - local_start < limit {
+        let add = if local_end > local_start { items[local_end].len() + 1u64 } else { items[local_end].len() }
+        if local_end > local_start && used + add > budget { break }
         used += add
-        end += 1u64
+        local_end += 1u64
     }
+    let taken = local_end - local_start
+    let end = start + taken
     head.total = total
     head.offset = start
-    head.count = end - start
+    head.count = taken
     head.complete = end >= total
     head.next_offset = if end >= total { -1i64 } else { end.to_i64() }
     let hj = std.json.encode(head)
     let out = hj[0u64..hj.len() - 1u64].clone()
     out.push(",\"items\":[")
-    for i in start..end {
-        if i > start { out.push(",") }
+    for i in local_start..local_end {
+        if i > local_start { out.push(",") }
         out.push(items[i])
     }
     out.push("]}")
@@ -167,21 +277,27 @@ pub fn export_contact_section_page(
     let c = get_contact(mut db, project_id, contact_id)?
     let sec = ascii_lower(section.trim())
     let lim = if limit <= 0i64 { GDPR_PAGE_LIMIT_DEFAULT } else if limit > GDPR_PAGE_LIMIT_MAX { GDPR_PAGE_LIMIT_MAX } else { limit }
+    let off = if offset > 0i64 { offset } else { 0i64 }
+    let head = CrmGdprPageHead {
+        project_id: c.project_id.clone(), contact_id: c.id.clone(), section: sec.clone(),
+        offset: off.to_u64(), max_bytes: max_bytes,
+    }
     // One snapshot per page; BEGIN (deferred) takes no write lock for a read.
     let _ = db.exec("BEGIN")?
-    let got: Result<Option<Vec<str>>, bsqlite.Error> = try {
-        let core = gdpr_core_items(mut db, c.clone(), sec.clone())?
-        .Ok(if core is .Some(_) { core } else { gdpr_pillar_items(mut db, c.clone(), sec.clone())? })
+    let got: Result<Option<(u64, Vec<str>, u64)>, bsqlite.Error> = try {
+        match gdpr_sql_paged_slice(mut db, c.project_id.clone(), c.id.clone(), sec.clone(), lim, off)? {
+            .Some((total, slice)) => .Ok(.Some((total, slice, off.to_u64())))
+            .None => match gdpr_small_items(mut db, c.clone(), sec.clone())? {
+                .Some(all) => .Ok(.Some((all.len(), all, 0u64)))
+                .None => .Ok(.None)
+            }
+        }
     } catch { e => .Err(e) }
     let _ = try db.exec("COMMIT")
-    let .Some(items) = got? else {
+    let .Some((total, items, slice_start)) = got? else {
         fail crm_err("section must be one of: ${std.text.join(gdpr_page_sections(), ", ")}")
     }
-    let head = CrmGdprPageHead {
-        project_id: c.project_id.clone(), contact_id: c.id.clone(), section: sec,
-        offset: if offset > 0i64 { offset.to_u64() } else { 0u64 }, max_bytes: max_bytes,
-    }
-    gdpr_pack_page(move head, items, lim.to_u64())
+    gdpr_pack_slice(move head, total, items, slice_start, lim.to_u64())
 }
 
 // Body field first, then query string, so GET and POST read the same names.

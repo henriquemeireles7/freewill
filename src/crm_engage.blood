@@ -336,17 +336,17 @@ priv fn load_channel_suppressions(
     mut db: bsqlite.Database,
     proj: str,
     ch: str,
-) -> (Set<str>, Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> (Set<str>, Set<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(ch)]
     let rs = db.query_params(
         "SELECT address_norm FROM fw_suppressions WHERE project_id = ?1 AND channel = ?2",
         p.view_of(),
     )?
     let raw_sups = Set.new<str>()
-    let hashed_sups: Vec<str> = []
+    let hashed_sups = Set.new<str>()
     for r in rs.rows {
         let a = row_str(r, 0u64)
-        if a.starts_with("sha256:") { hashed_sups.push(a) } else { let _ = raw_sups.insert(a) }
+        if a.starts_with("sha256:") { let _ = hashed_sups.insert(a) } else { let _ = raw_sups.insert(a) }
     }
     (raw_sups, hashed_sups)
 }
@@ -377,18 +377,6 @@ priv fn row_channel_address(row: bsqlite.OutRow, ch: str) -> str {
     row_str(row, 0u64)
 }
 
-priv fn is_suppressed_in_mem(raw_sups: Set<str>, hashed_sups: [str], addr: str) -> bool {
-    if addr.is_empty() { return true }
-    if !raw_sups.is_empty() && raw_sups.contains(addr.clone()) { return true }
-    if !hashed_sups.is_empty() {
-        let needle = "sha256:${sha256_hex(addr)}"
-        for h in hashed_sups {
-            if h == needle { return true }
-        }
-    }
-    false
-}
-
 priv fn segment_contacts_sql(has_stage: bool) -> str {
     let cols = "SELECT id, project_id, canonical_person_id, full_name, email_norm, phone_e164, whatsapp_id, ig_handle, stripe_customer_id, lastlink_customer_id, lifecycle_stage, ltv_cents, currency, enrichment_json, tags_csv, created_s, updated_s FROM fw_contacts"
     if has_stage {
@@ -415,13 +403,18 @@ pub fn evaluate_segment_filters(
     let rs = db.query_params(segment_contacts_sql(!st.is_empty()), p.view_of())?
     let has_ch = !ch.is_empty()
     let opted_in = if has_ch { load_opted_in_contacts(mut db, proj.clone(), ch.clone())? } else { Set.new<str>() }
-    let (raw_sups, hashed_sups): (Set<str>, Vec<str>) = if has_ch { load_channel_suppressions(mut db, proj, ch.clone())? } else { (Set.new<str>(), Vec.new<str>()) }
+    let (raw_sups, hashed_sups): (Set<str>, Set<str>) = if has_ch { load_channel_suppressions(mut db, proj, ch.clone())? } else { (Set.new<str>(), Set.new<str>()) }
+    let has_raw = !raw_sups.is_empty()
+    let has_hashed = !hashed_sups.is_empty()
     let out: Vec<CrmContact> = Vec.with_capacity(rs.rows.len())
     for row in rs.rows {
         if has_ch && !opted_in.contains(row_str(row, 0u64)) { continue }
         if !tag.is_empty() && !csv_has_tag(row_str(row, 14u64), tag) { continue }
-        if has_ch && is_suppressed_in_mem(raw_sups, hashed_sups.view_of(), row_channel_address(row, ch.clone())) {
-            continue
+        if has_ch {
+            let addr = row_channel_address(row, ch.clone())
+            if addr.is_empty() { continue }
+            if has_raw && raw_sups.contains(addr.clone()) { continue }
+            if has_hashed && hashed_sups.contains("sha256:${sha256_hex(addr)}") { continue }
         }
         out.push(contact_from_row(row))
     }

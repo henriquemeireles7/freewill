@@ -11,11 +11,17 @@ priv fn scrub_contact_suppressions(mut db: bsqlite.Database, c: CrmContact) -> i
     let n = 0i64
     for addr in addrs {
         if addr.is_empty() { continue }
+        let qp: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(addr.clone())]
+        let rs = db.query_params("SELECT channel FROM fw_suppressions WHERE project_id = ?1 AND address_norm = ?2", qp.view_of())?
+        if rs.rows.is_empty() { continue }
         let hashed = "sha256:${sha256_hex(addr)}"
-        let up: Vec<bsqlite.OwnedVal> = [sql_text(hashed), sql_text(c.project_id.clone()), sql_text(addr)]
-        n += db.exec_params("UPDATE OR IGNORE fw_suppressions SET address_norm = ?1 WHERE project_id = ?2 AND address_norm = ?3", up.view_of())?
-        let dp: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(addr)]
-        n += db.exec_params("DELETE FROM fw_suppressions WHERE project_id = ?1 AND address_norm = ?2", dp.view_of())?
+        for r in rs.rows {
+            let ch = row_str(r, 0u64)
+            let up: Vec<bsqlite.OwnedVal> = [sql_text(hashed.clone()), sql_text(c.project_id.clone()), sql_text(ch.clone()), sql_text(addr.clone())]
+            n += db.exec_params("UPDATE OR IGNORE fw_suppressions SET address_norm = ?1 WHERE project_id = ?2 AND channel = ?3 AND address_norm = ?4", up.view_of())?
+            let dp: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(ch), sql_text(addr.clone())]
+            n += db.exec_params("DELETE FROM fw_suppressions WHERE project_id = ?1 AND channel = ?2 AND address_norm = ?3", dp.view_of())?
+        }
     }
     n
 }
@@ -102,6 +108,17 @@ priv fn forget_contact_referrals(mut db: bsqlite.Database, proj: str, cid: str) 
     n
 }
 
+priv fn forget_contact_attributions(mut db: bsqlite.Database, proj: str, cid: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid.clone())]
+    let rs = db.query_params("SELECT touch_kind FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let n = 0i64
+    for r in rs.rows {
+        let kp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid.clone()), sql_text(row_str(r, 0u64))]
+        n += db.exec_params("DELETE FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2 AND touch_kind = ?3", kp.view_of())?
+    }
+    n
+}
+
 // fw_feedback_votes has no project_id, so cast votes are checked against
 // fw_feedback by PK before deleting by (feedback_id, contact_id). Votes on
 // the contact's own items are deleted before the items themselves so every
@@ -146,11 +163,11 @@ priv fn forget_contact_rows(mut db: bsqlite.Database, c: CrmContact) -> Vec<CrmG
     let p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(c.id.clone())]
     let out: Vec<CrmGdprSectionCount> = [
         gdpr_section_count("identities", forget_contact_identities(mut db, c.project_id.clone(), c.id.clone())?),
-        gdpr_section_count("consents", db.exec_params("DELETE FROM fw_consents WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?),
+        gdpr_section_count("consents", gdpr_del_by_id(mut db, "SELECT id FROM fw_consents WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_consents WHERE id = ?1", p.view_of())?),
         gdpr_section_count("messages", gdpr_del_by_id(mut db, "SELECT id FROM fw_messages WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_messages WHERE id = ?1", p.view_of())?),
         gdpr_section_count("threads", gdpr_del_by_id(mut db, "SELECT id FROM fw_threads WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_threads WHERE id = ?1", p.view_of())?),
         gdpr_section_count("timeline", gdpr_del_by_id(mut db, "SELECT id FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_timeline WHERE id = ?1", p.view_of())?),
-        gdpr_section_count("attributions", db.exec_params("DELETE FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?),
+        gdpr_section_count("attributions", forget_contact_attributions(mut db, c.project_id.clone(), c.id.clone())?),
     ]
     let (rev_del, rev_anon) = forget_contact_revenue_events(mut db, c.project_id.clone(), c.id.clone())?
     out.push(gdpr_section_count("revenue_events", rev_del))
@@ -167,7 +184,8 @@ priv fn forget_contact_rows(mut db: bsqlite.Database, c: CrmContact) -> Vec<CrmG
     for sc in forget_contact_accounts(mut db, c.project_id.clone(), c.id.clone())? { out.push(sc.clone()) }
     out.push(gdpr_section_count("tickets", scrub_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?))
     out.push(gdpr_section_count("deals", forget_contact_deals(mut db, c.project_id.clone(), c.id.clone())?))
-    out.push(gdpr_section_count("contact", db.exec_params("DELETE FROM fw_contacts WHERE project_id = ?1 AND id = ?2", p.view_of())?))
+    let idp: Vec<bsqlite.OwnedVal> = [sql_text(c.id.clone())]
+    out.push(gdpr_section_count("contact", db.exec_params("DELETE FROM fw_contacts WHERE id = ?1", idp.view_of())?))
     out
 }
 

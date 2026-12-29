@@ -373,6 +373,14 @@ pub fn get_decisions_feed(
     }
 }
 
+priv fn cmp_decided_log(a: DecisionRecord, b: DecisionRecord) -> std.Ordering {
+    if a.decided_at > b.decided_at { return .Less }
+    if a.decided_at < b.decided_at { return .Greater }
+    if a.created_at > b.created_at { return .Less }
+    if a.created_at < b.created_at { return .Greater }
+    .Equal
+}
+
 pub fn list_decisions_log(
     mut db: bsqlite.Database, status_filter: str, app_filter: str, limit: i64,
 ) -> DecisionLogResult needs { std.sys.Fs, std.sys.Clock } fails { DecisionError } {
@@ -392,9 +400,16 @@ pub fn list_decisions_log(
     }
     let where_part = if clauses.is_empty() { "" } else { " WHERE ${std.text.join(clauses, " AND ")}" }
     params.push(sql_int(lim))
-    let sql = "SELECT ${DECISION_COLS} FROM fw_decisions${where_part} ORDER BY CASE WHEN decided_at > 0 THEN decided_at ELSE updated_at END DESC, created_at DESC LIMIT ?${params.len()}"
+    let use_decided_idx = app.is_empty() && (st == "decided" || st == "auto_decided")
+    let order_part = if use_decided_idx {
+        "ORDER BY decided_at DESC"
+    } else {
+        "ORDER BY CASE WHEN decided_at > 0 THEN decided_at ELSE updated_at END DESC, created_at DESC"
+    }
+    let sql = "SELECT ${DECISION_COLS} FROM fw_decisions${where_part} ${order_part} LIMIT ?${params.len()}"
     let rs = dec_db_query(mut db, sql, params.view_of())?
     let out: Vec<DecisionRecord> = Vec.with_capacity(rs.rows.len())
     for row in rs.rows { out.push(row_to_decision(row)) }
+    if use_decided_idx { out.sort_by(cmp_decided_log) }
     DecisionLogResult { ok: true, decisions: out, total: rs.rows.len().to_i64(), query_ms: timer.elapsed_ms().to_i64() }
 }

@@ -124,8 +124,8 @@ pub struct CrmStaleDeal {
 // ---------------------------------------------------------------------------
 
 pub fn init_crm_sales_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_pipelines','fw_pipeline_stages','fw_deals','fw_deal_stage_history')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 4i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_pipelines','fw_pipeline_stages','fw_deals','fw_deal_stage_history','idx_crm_deals_contact_upd','idx_crm_deals_owner_status_upd','idx_crm_deals_status_upd','idx_crm_deals_revenue')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 8i64 {
         return
     }
     let ddl = """
@@ -186,6 +186,10 @@ pub fn init_crm_sales_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fail
             at_s INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_crm_deal_hist ON fw_deal_stage_history(project_id, deal_id, at_s);
+        CREATE INDEX IF NOT EXISTS idx_crm_deals_contact_upd ON fw_deals(project_id, contact_id, updated_s DESC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_crm_deals_owner_status_upd ON fw_deals(project_id, owner_id, status, updated_s DESC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_crm_deals_status_upd ON fw_deals(project_id, status, updated_s DESC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_crm_deals_revenue ON fw_deals(project_id, revenue_event_id);
         COMMIT;
     """
     let _ = db.exec(ddl)?
@@ -460,14 +464,17 @@ priv fn clamp_limit(limit: i64) -> i64 {
 pub fn list_deals(mut db: bsqlite.Database, project_id: str, f: CrmDealFilter) -> Vec<CrmDeal> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
     validate_crm_project(project_id)?
     let st = if f.status.trim().is_empty() { "" } else { deal_status_str(parse_deal_status(f.status)?) }
-    let p: Vec<bsqlite.OwnedVal> = [
-        sql_text(project_id.trim()), sql_text(st), sql_text(crm_norm_id(f.owner_id)),
-        sql_text(crm_norm_id(f.pipeline_id)), sql_text(crm_norm_id(f.contact_id)), sql_int(clamp_limit(f.limit)),
-    ]
-    let rs = db.query_params(
-        "SELECT ${DEAL_COLS} FROM fw_deals WHERE project_id = ?1 AND (?2 = '' OR status = ?2) AND (?3 = '' OR owner_id = ?3) AND (?4 = '' OR pipeline_id = ?4) AND (?5 = '' OR contact_id = ?5) ORDER BY updated_s DESC, id ASC LIMIT ?6",
-        p.view_of(),
-    )?
+    let owner = crm_norm_id(f.owner_id)
+    let pipe = crm_norm_id(f.pipeline_id)
+    let cid = crm_norm_id(f.contact_id)
+    let sql = "SELECT ${DEAL_COLS} FROM fw_deals WHERE project_id = ?1"
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim())]
+    if !cid.is_empty() { p.push(sql_text(cid)); sql = "${sql} AND contact_id = ?${p.len()}" }
+    if !owner.is_empty() { p.push(sql_text(owner)); sql = "${sql} AND owner_id = ?${p.len()}" }
+    if !st.is_empty() { p.push(sql_text(st)); sql = "${sql} AND status = ?${p.len()}" }
+    if !pipe.is_empty() { p.push(sql_text(pipe)); sql = "${sql} AND pipeline_id = ?${p.len()}" }
+    p.push(sql_int(clamp_limit(f.limit)))
+    let rs = db.query_params("${sql} ORDER BY updated_s DESC, id ASC LIMIT ?${p.len()}", p.view_of())?
     let out: Vec<CrmDeal> = []
     for r in rs.rows { out.push(deal_from_row(r)) }
     out
@@ -618,15 +625,15 @@ pub fn assign_deal_owner(
 }
 
 priv fn write_revenue_link(mut db: bsqlite.Database, d: CrmDeal) -> (u16, str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(d.project_id.clone()), sql_text(d.revenue_event_id.clone()), sql_text(d.id.clone())]
-    let rs = db.query_params(
-        "SELECT r.contact_id, upper(r.currency), (SELECT COUNT(*) FROM fw_deals x WHERE x.project_id = ?1 AND x.revenue_event_id = ?2 AND x.id != ?3) FROM fw_revenue_events r WHERE r.project_id = ?1 AND r.id = ?2 LIMIT 1",
-        p.view_of(),
-    )?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(d.project_id.clone()), sql_text(d.revenue_event_id.clone())]
+    let rs = db.query_params("SELECT contact_id, upper(currency) FROM fw_revenue_events WHERE project_id = ?1 AND id = ?2 LIMIT 1", p.view_of())?
     if rs.rows.is_empty() { return (404u16, "revenue event not found for project") }
     if row_str(rs.rows[0u64], 0u64) != d.contact_id { return (409u16, "revenue event belongs to a different contact") }
     if row_str(rs.rows[0u64], 1u64) != d.currency { return (409u16, "revenue event currency differs from the deal currency") }
-    if row_i64(rs.rows[0u64], 2u64) > 0i64 { return (409u16, "revenue event already linked to another deal") }
+    let dup = db.query_params("SELECT id FROM fw_deals WHERE project_id = ?1 AND revenue_event_id = ?2 LIMIT 2", p.view_of())?
+    for r in dup.rows {
+        if row_str(r, 0u64) != d.id { return (409u16, "revenue event already linked to another deal") }
+    }
     let up: Vec<bsqlite.OwnedVal> = [sql_text(d.revenue_event_id.clone()), sql_int(d.updated_s), sql_text(d.project_id.clone()), sql_text(d.id.clone())]
     let _ = db.exec_params("UPDATE fw_deals SET revenue_event_id = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4", up.view_of())?
     (0u16, "")
@@ -716,38 +723,52 @@ pub struct CrmDealExport {
     pub history: Vec<CrmDealStageChange> = []
 }
 
-// Two queries, not one per deal. Both come back sorted by deal id, so a single
-// forward pass hands each deal its own history rows. The IN shape walks
-// idx_crm_deal_hist in (deal_id, at_s) order with no temp sort, so cost
-// follows this contact's deals rather than every history row in the project.
-// The GDPR export runs this inside one transaction, so both reads see the same
-// deal set; the merge matches on deal id and never mixes up two deals.
-pub fn export_contact_deals(mut db: bsqlite.Database, project_id: str, contact_id: str) -> Vec<CrmDealExport> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
-    let rs = db.query_params("SELECT ${DEAL_COLS} FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2 ORDER BY id ASC", p.view_of())?
-    let hs = db.query_params(
-        "SELECT h.deal_id, h.from_stage, h.to_stage, h.at_s FROM fw_deal_stage_history h WHERE h.project_id = ?1 AND h.deal_id IN (SELECT id FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2) ORDER BY h.deal_id ASC, h.at_s ASC, h.id ASC",
-        p.view_of(),
-    )?
-    let out: Vec<CrmDealExport> = Vec.with_capacity(rs.rows.len())
-    let i: u64 = 0u64
-    for r in rs.rows {
+priv fn load_deal_history_rows(mut db: bsqlite.Database, proj: str, deal_id: str) -> Vec<CrmDealStageChange> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hp: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(deal_id.clone())]
+    let hs = db.query_params("SELECT from_stage, to_stage, at_s FROM fw_deal_stage_history WHERE project_id = ?1 AND deal_id = ?2 ORDER BY at_s ASC, id ASC", hp.view_of())?
+    let hist: Vec<CrmDealStageChange> = Vec.with_capacity(hs.rows.len())
+    for h in hs.rows {
+        hist.push(CrmDealStageChange { deal_id: deal_id.clone(), from_stage: row_str(h, 0u64), to_stage: row_str(h, 1u64), at_s: row_i64(h, 2u64) })
+    }
+    hist
+}
+
+priv fn hydrate_deal_exports(mut db: bsqlite.Database, proj: str, rows: [bsqlite.OutRow]) -> Vec<CrmDealExport> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<CrmDealExport> = Vec.with_capacity(rows.len())
+    for r in rows {
         let d = deal_from_row(r)
-        let hist: Vec<CrmDealStageChange> = []
-        while i < hs.rows.len() && row_str(hs.rows[i], 0u64) == d.id {
-            let h = hs.rows[i]
-            hist.push(CrmDealStageChange { deal_id: d.id.clone(), from_stage: row_str(h, 1u64), to_stage: row_str(h, 2u64), at_s: row_i64(h, 3u64) })
-            i += 1u64
-        }
+        let hist = load_deal_history_rows(mut db, proj.clone(), d.id.clone())?
         out.push(CrmDealExport { deal: d, history: hist })
     }
     out
 }
 
+pub fn export_contact_deals(mut db: bsqlite.Database, project_id: str, contact_id: str) -> Vec<CrmDealExport> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(contact_id)]
+    let rs = db.query_params("SELECT ${DEAL_COLS} FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2 ORDER BY id ASC", p.view_of())?
+    if rs.rows.is_empty() { return [] }
+    hydrate_deal_exports(mut db, project_id, rs.rows.view_of())?
+}
+
+pub fn export_contact_deals_page(
+    mut db: bsqlite.Database, project_id: str, contact_id: str, limit: i64, offset: i64,
+) -> Vec<CrmDealExport> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(contact_id), sql_int(limit), sql_int(offset)]
+    let rs = db.query_params("SELECT ${DEAL_COLS} FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2 ORDER BY id ASC LIMIT ?3 OFFSET ?4", p.view_of())?
+    if rs.rows.is_empty() { return [] }
+    hydrate_deal_exports(mut db, project_id, rs.rows.view_of())?
+}
+
 pub fn forget_contact_deals(mut db: bsqlite.Database, project_id: str, contact_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id), sql_text(FORGOTTEN_TEXT)]
-    db.exec_params(
-        "UPDATE fw_deals SET title = ?3, next_step = '', lost_reason = CASE WHEN lost_reason = '' THEN '' ELSE ?3 END, contact_id = '' WHERE project_id = ?1 AND contact_id = ?2",
-        p.view_of(),
-    )?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
+    let rs = db.query_params("SELECT id FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let n = 0i64
+    for r in rs.rows {
+        let up: Vec<bsqlite.OwnedVal> = [sql_text(row_str(r, 0u64)), sql_text(FORGOTTEN_TEXT)]
+        n += db.exec_params(
+            "UPDATE fw_deals SET title = ?2, next_step = '', lost_reason = CASE WHEN lost_reason = '' THEN '' ELSE ?2 END, contact_id = '' WHERE id = ?1",
+            up.view_of(),
+        )?
+    }
+    n
 }

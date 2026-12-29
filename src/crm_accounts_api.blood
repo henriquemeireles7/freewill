@@ -372,28 +372,71 @@ pub struct CrmContactRecordsExport {
     pub deal_ticket_custom_fields: Vec<CrmRecordFieldValue> = []
 }
 
-// Values whose record is one of this contact's deals or tickets, in this
-// project (?1 = project_id, ?2 = contact_id). Export ORs the two filters in
-// one read; forget runs them as two deletes. Both use these same strings, so
-// forget erases exactly the rows the export listed. Measured on bsqlite:
-// the OR read is 0.84 ms vs 1.13 ms split, the split delete 3.4 ms vs 3.9 ms.
-const DEAL_FIELDS_OF_CONTACT: str = "record_kind = 'deal' AND record_id IN (SELECT d.id FROM fw_deals d WHERE d.project_id = ?1 AND d.contact_id = ?2)"
-const TICKET_FIELDS_OF_CONTACT: str = "record_kind = 'ticket' AND record_id IN (SELECT t.id FROM fw_tickets t WHERE t.project_id = ?1 AND t.contact_id = ?2)"
+// Fetches a contact's deal or ticket ids via secondary indexes so GDPR export
+// and forget never run IN (SELECT ...) full-table scans on fw_custom_field_values.
+priv fn contact_linked_record_ids(
+    mut db: bsqlite.Database, sql: str, project_id: str, contact_id: str,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
+    let rs = db.query_params(sql, p.view_of())?
+    let ids: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { ids.push(row_str(r, 0u64)) }
+    ids
+}
+
+priv fn append_record_fields_by_ids(
+    mut db: bsqlite.Database, project_id: str, kind: str, ids: [str], mut out: Vec<CrmRecordFieldValue>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for rid in ids {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(kind.clone()), sql_text(rid)]
+        let rs = db.query_params(
+            "SELECT record_kind, record_id, key, value_text, field_type, updated_s FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = ?2 AND record_id = ?3 ORDER BY key ASC",
+            p.view_of(),
+        )?
+        for r in rs.rows {
+            out.push(CrmRecordFieldValue {
+                record_kind: row_str(r, 0u64), record_id: row_str(r, 1u64), key: row_str(r, 2u64),
+                value_text: row_str(r, 3u64), field_type: row_str(r, 4u64), updated_s: row_i64(r, 5u64),
+            })
+        }
+    }
+}
+
+priv fn delete_record_fields_by_pk(
+    mut db: bsqlite.Database, project_id: str, kind: str, rid: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(kind.clone()), sql_text(rid.clone())]
+    let rs = db.query_params(
+        "SELECT key FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = ?2 AND record_id = ?3",
+        p.view_of(),
+    )?
+    let n = 0i64
+    for r in rs.rows {
+        let dp: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(kind.clone()), sql_text(rid.clone()), sql_text(row_str(r, 0u64))]
+        n += db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = ?2 AND record_id = ?3 AND key = ?4", dp.view_of())?
+    }
+    n
+}
+
+priv fn delete_records_fields_by_ids(
+    mut db: bsqlite.Database, project_id: str, kind: str, ids: [str],
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = 0i64
+    for rid in ids { n += delete_record_fields_by_pk(mut db, project_id.clone(), kind.clone(), rid)? }
+    n
+}
 
 pub fn export_contact_record_fields(
     mut db: bsqlite.Database, project_id: str, contact_id: str,
 ) -> Vec<CrmRecordFieldValue> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
-    let rs = db.query_params(
-        "SELECT record_kind, record_id, key, value_text, field_type, updated_s FROM fw_custom_field_values WHERE project_id = ?1 AND ((${DEAL_FIELDS_OF_CONTACT}) OR (${TICKET_FIELDS_OF_CONTACT})) ORDER BY record_kind ASC, record_id ASC, key ASC",
-        p.view_of(),
-    )?
-    let out: Vec<CrmRecordFieldValue> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
-        out.push(CrmRecordFieldValue {
-            record_kind: row_str(r, 0u64), record_id: row_str(r, 1u64), key: row_str(r, 2u64),
-            value_text: row_str(r, 3u64), field_type: row_str(r, 4u64), updated_s: row_i64(r, 5u64),
-        })
+    let deal_ids = contact_linked_record_ids(mut db, "SELECT id FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2 ORDER BY id ASC", project_id.clone(), contact_id.clone())?
+    let ticket_ids = contact_linked_record_ids(mut db, "SELECT id FROM fw_tickets WHERE project_id = ?1 AND contact_id = ?2 ORDER BY id ASC", project_id.clone(), contact_id)?
+    let out: Vec<CrmRecordFieldValue> = []
+    if !deal_ids.is_empty() {
+        append_record_fields_by_ids(mut db, project_id.clone(), "deal", deal_ids.view_of(), mut out)?
+    }
+    if !ticket_ids.is_empty() {
+        append_record_fields_by_ids(mut db, project_id, "ticket", ticket_ids.view_of(), mut out)?
     }
     out
 }
@@ -426,12 +469,19 @@ pub fn export_contact_accounts(
 pub fn forget_contact_accounts(
     mut db: bsqlite.Database, project_id: str, contact_id: str,
 ) -> Vec<CrmGdprSectionCount> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
-    let dcf = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND ${DEAL_FIELDS_OF_CONTACT}", p.view_of())?
-    let tcf = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND ${TICKET_FIELDS_OF_CONTACT}", p.view_of())?
-    let links = db.exec_params("DELETE FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let deal_ids = contact_linked_record_ids(mut db, "SELECT id FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2", project_id.clone(), contact_id.clone())?
+    let ticket_ids = contact_linked_record_ids(mut db, "SELECT id FROM fw_tickets WHERE project_id = ?1 AND contact_id = ?2", project_id.clone(), contact_id.clone())?
+    let dcf = if deal_ids.is_empty() { 0i64 } else { delete_records_fields_by_ids(mut db, project_id.clone(), "deal", deal_ids.view_of())? }
+    let tcf = if ticket_ids.is_empty() { 0i64 } else { delete_records_fields_by_ids(mut db, project_id.clone(), "ticket", ticket_ids.view_of())? }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(contact_id.clone())]
+    let rl = db.query_params("SELECT account_id FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let links = 0i64
+    for r in rl.rows {
+        let lp: Vec<bsqlite.OwnedVal> = [sql_text(project_id.clone()), sql_text(contact_id.clone()), sql_text(row_str(r, 0u64))]
+        links += db.exec_params("DELETE FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2 AND account_id = ?3", lp.view_of())?
+    }
     let owners = db.exec_params("DELETE FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
-    let fields = db.exec_params("DELETE FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
+    let fields = delete_record_fields_by_pk(mut db, project_id, "contact", contact_id)?
     [
         gdpr_section_count("deal_ticket_custom_fields", dcf + tcf), gdpr_section_count("account_links", links),
         gdpr_section_count("record_owners", owners), gdpr_section_count("custom_fields", fields),

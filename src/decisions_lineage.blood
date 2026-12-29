@@ -286,33 +286,42 @@ priv fn lineage_experiments_and_rev(
     (exps, rev_delta)
 }
 
+priv fn cmp_receipt_desc(a: CommitReceiptRecord, b: CommitReceiptRecord) -> std.Ordering {
+    if a.created_at > b.created_at { return .Less }
+    if a.created_at < b.created_at { return .Greater }
+    if a.sha < b.sha { .Less } else if a.sha > b.sha { .Greater } else { .Equal }
+}
+
 priv fn fetch_lineage_receipts(
     mut db: bsqlite.Database, dec_id: str, tasks: [BoardTask],
 ) -> (Vec<CommitReceiptRecord>, i64) needs { std.sys.Fs } fails { DecisionError } {
     let cols = "sha, project_id, task_id, decision_id, agent, verified_json, latency_ms, revenue_delta_cents, created_at"
-    let rp: Vec<bsqlite.OwnedVal> = Vec.with_capacity(1u64 + tasks.len())
-    rp.push(sql_text(dec_id.clone()))
-    let sql = if tasks.is_empty() {
-        "SELECT ${cols} FROM fw_commit_receipts WHERE decision_id = ?1 ORDER BY created_at DESC"
-    } else if tasks.len() == 1u64 {
-        rp.push(sql_text(tasks[0u64].id.clone()))
-        "SELECT ${cols} FROM fw_commit_receipts WHERE decision_id = ?1 OR task_id = ?2 ORDER BY created_at DESC"
-    } else {
-        let phs: Vec<str> = Vec.with_capacity(tasks.len())
-        for i in 0u64..tasks.len() {
-            rp.push(sql_text(tasks[i].id.clone()))
-            phs.push("?${i + 2u64}")
-        }
-        "SELECT ${cols} FROM fw_commit_receipts WHERE decision_id = ?1 OR task_id IN (${std.text.join(phs, ",")}) ORDER BY created_at DESC"
-    }
-    let rc_rs = dec_db_query(mut db, sql, rp.view_of())?
+    let dp: Vec<bsqlite.OwnedVal> = [sql_text(dec_id)]
+    let rc_rs = dec_db_query(mut db, "SELECT ${cols} FROM fw_commit_receipts WHERE decision_id = ?1 ORDER BY created_at DESC", dp.view_of())?
     let receipts: Vec<CommitReceiptRecord> = Vec.with_capacity(rc_rs.rows.len())
+    let seen = Set.new<str>()
     let rev_cents: i64 = 0i64
     for row in rc_rs.rows {
         let r = row_to_receipt(row)
-        rev_cents += r.revenue_delta_cents
-        receipts.push(r)
+        if seen.insert(r.sha.clone()) {
+            rev_cents += r.revenue_delta_cents
+            receipts.push(r)
+        }
     }
+    let added_from_tasks = false
+    for t in tasks {
+        let tp: Vec<bsqlite.OwnedVal> = [sql_text(t.id.clone())]
+        let trs = dec_db_query(mut db, "SELECT ${cols} FROM fw_commit_receipts WHERE task_id = ?1", tp.view_of())?
+        for row in trs.rows {
+            let r = row_to_receipt(row)
+            if seen.insert(r.sha.clone()) {
+                rev_cents += r.revenue_delta_cents
+                receipts.push(r)
+                added_from_tasks = true
+            }
+        }
+    }
+    if added_from_tasks { receipts.sort_by(cmp_receipt_desc) }
     (receipts, rev_cents)
 }
 
