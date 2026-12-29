@@ -528,7 +528,7 @@ priv fn account_link_json(
 
 priv fn owner_assign_json(
     mut crm_db: bsqlite.Database, proj: str, c: Option<std.json.Cursor>, unassign: bool, now_s: i64,
-) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let kind = d_str(c, "record_kind", "")
     let rid = d_str(c, "record_id", "")
     if unassign || d_bool(c, "unassign", false) {
@@ -604,7 +604,7 @@ priv fn accounts_http(
 
 priv fn owners_fields_http(
     mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let q = req.query
     let get = req.method == "GET"
     let post = req.method == "POST"

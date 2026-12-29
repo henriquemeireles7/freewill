@@ -380,7 +380,7 @@ priv fn mark_sla_status_batch(mut db: bsqlite.Database, proj: str, statuses: [st
     n
 }
 
-priv fn mark_sla_breaches(mut db: bsqlite.Database, proj: str, now_s: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mark_sla_breaches(mut db: bsqlite.Database, proj: str, now_s: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let active: Vec<str> = ["new", "open", "pending", "on_hold"]
     let res_st: Vec<str> = ["new", "open"]
     let fr_where = "WHERE project_id = ?1 AND status = ?2 AND sla_fr_breached = 0 AND first_responded_s = 0 AND first_response_due_s < ?3"
@@ -390,16 +390,13 @@ priv fn mark_sla_breaches(mut db: bsqlite.Database, proj: str, now_s: i64) -> i6
     if fr_hit.is_empty() && res_hit.is_empty() { return 0i64 }
     let fr_marked: Vec<str> = []
     let res_marked: Vec<str> = []
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let marked: Result<i64, bsqlite.Error> = try {
-        let n = mark_sla_status_batch(mut db, proj.clone(), fr_hit.view_of(), "SELECT id FROM fw_tickets ${fr_where}", "UPDATE fw_tickets SET sla_fr_breached = 1 ${fr_where}", now_s, mut fr_marked)?
-        n += mark_sla_status_batch(mut db, proj.clone(), res_hit.view_of(), "SELECT id FROM fw_tickets ${res_where}", "UPDATE fw_tickets SET sla_res_breached = 1 ${res_where}", now_s, mut res_marked)?
-        .Ok(n)
-    } catch { e => .Err(e) }
-    let total = match marked {
-        .Ok(n) => { commit_or_rollback(mut db)?; n }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+    let tx = bloodkit.sqlite.tx_begin_scoped(mut db)?
+    let committed = false
+    defer { if !committed { bloodkit.sqlite.tx_end_scoped_quiet(mut db, tx, false) } }
+    let total = mark_sla_status_batch(mut db, proj.clone(), fr_hit.view_of(), "SELECT id FROM fw_tickets ${fr_where}", "UPDATE fw_tickets SET sla_fr_breached = 1 ${fr_where}", now_s, mut fr_marked)?
+    total += mark_sla_status_batch(mut db, proj.clone(), res_hit.view_of(), "SELECT id FROM fw_tickets ${res_where}", "UPDATE fw_tickets SET sla_res_breached = 1 ${res_where}", now_s, mut res_marked)?
+    bloodkit.sqlite.tx_end_scoped(mut db, tx, true)?
+    committed = true
     crm_webhook_emit_sla_breaches(mut db, proj, fr_marked.view_of(), res_marked.view_of(), now_s)?
     total
 }
@@ -455,7 +452,7 @@ pub fn scan_sla(
     now_s: i64,
     window_s: i64,
     limit: i64,
-) -> CrmSlaScanResult needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> CrmSlaScanResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     validate_crm_project(project_id)?
     let proj = project_id.trim()
     let win = if window_s <= 0i64 { 3600i64 } else if window_s > 604_800i64 { 604_800i64 } else { window_s }
@@ -634,7 +631,7 @@ priv fn route_macros(
     .None
 }
 
-priv fn route_sla(mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64) -> Option<HttpResponse> needs { std.sys.Fs } {
+priv fn route_sla(mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } {
     let is_get = req.method == "GET"
     let is_post = req.method == "POST"
     if req.path == "/api/crm/sla/policies" && (is_get || is_post) {

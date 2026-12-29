@@ -27,7 +27,7 @@ priv fn cft_legacy_top(mut crm: bsqlite.Database, proj: str, lim: i64) -> Vec<st
     out
 }
 
-priv fn cft_new_top(mut crm: bsqlite.Database, proj: str, lim: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+priv fn cft_new_top(mut crm: bsqlite.Database, proj: str, lim: i64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let out: Vec<str> = []
     for f in top_feedback_by_ltv(mut crm, proj, lim)? {
         out.push("${f.id}|${f.project_id}|${f.contact_id}|${f.title}|${f.body}|${f.status}|${f.vote_count}|${f.total_ltv_cents}|${f.created_s}")
@@ -48,7 +48,7 @@ priv fn cft_rows3(mut crm: bsqlite.Database, sql: str) -> Vec<str> needs { std.s
 }
 
 // 0 when tallies match the votes and both rankings agree at every limit.
-priv fn cft_mismatches(mut crm: bsqlite.Database, projects: [str]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+priv fn cft_mismatches(mut crm: bsqlite.Database, projects: [str]) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let bad = if cft_rows3(mut crm, CFT_STORED_SQL)? == cft_rows3(mut crm, CFT_RECOUNT_SQL)? { 0i64 } else { 1000i64 }
     for proj in projects {
         for lim in [1i64, 7i64, 200i64] {
@@ -533,7 +533,7 @@ priv fn cft_global_sums_equal(mut crm: bsqlite.Database) -> bool needs { std.sys
     row_i64(r, 0u64) == row_i64(r, 1u64) && row_i64(r, 2u64) == row_i64(r, 3u64)
 }
 
-priv fn cft_assert_auth_parity(mut crm: bsqlite.Database, projects: [str]) needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+priv fn cft_assert_auth_parity(mut crm: bsqlite.Database, projects: [str]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     assert cft_mismatches(mut crm, projects)? == 0i64
     for proj in projects {
         let got = cft_new_top(mut crm, proj.clone(), 50i64)?

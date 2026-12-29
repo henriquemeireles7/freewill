@@ -32,27 +32,55 @@ priv fn cr_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs }
     if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
 }
 
-test "cl-8934: commit_or_rollback helper commits cleanly and rolls back on deferred COMMIT failure" {
+test "cl-8934/cl-d034: bloodkit.sqlite tx helpers commit cleanly and roll back on body or deferred COMMIT failure" {
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("CREATE TABLE cr_items (id TEXT PRIMARY KEY)")?
         cr_setup_trap(mut db)?
 
-        // Failed COMMIT via deferred FK constraint must rollback and restore autocommit.
-        let _ = db.exec("BEGIN IMMEDIATE")?
+        // 1. tx_begin_scoped / tx_end_scoped: failed COMMIT via deferred FK must rollback and restore autocommit.
+        let tx = bloodkit.sqlite.tx_begin_scoped(mut db)?
         let _ = db.exec("INSERT INTO cr_items (id) VALUES ('half_done')")?
         let _ = db.exec("INSERT INTO zz_cr_child (pid) VALUES ('missing_parent')")?
         assert db.is_in_transaction()
-        let err_res: Result<(), bsqlite.Error> = try { commit_or_rollback(mut db)?; .Ok(()) } catch { e => .Err(e) }
+        let err_res: Result<(), bsqlite.Error> = try { bloodkit.sqlite.tx_end_scoped(mut db, tx, true)?; .Ok(()) } catch { e => .Err(e) }
         assert err_res is .Err(_)
         cr_assert_clean_conn(mut db)?
         assert cr_count(mut db, "SELECT COUNT(*) FROM cr_items")? == 0i64
 
-        // Subsequent clean transaction commits normally.
-        let _ = db.exec("BEGIN IMMEDIATE")?
-        let _ = db.exec("INSERT INTO cr_items (id) VALUES ('clean_row')")?
-        commit_or_rollback(mut db)?
+        // 2. with_immediate_tx: failed COMMIT via deferred FK must rollback cleanly and record rollback telemetry.
+        let stats = bloodkit.sqlite.BusyStats {}
+        let defer_res: Result<(), bsqlite.Error> = try {
+            bloodkit.sqlite.with_immediate_tx(mut db, mut stats) { mut d =>
+                let _ = d.exec("INSERT INTO cr_items (id) VALUES ('half_done_withtx')")?
+                let _ = d.exec("INSERT INTO zz_cr_child (pid) VALUES ('missing_parent')")?
+            }?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert defer_res is .Err(_)
+        assert stats.rollbacks == 1u64 && stats.transactions == 0u64
+        cr_assert_clean_conn(mut db)?
+        assert cr_count(mut db, "SELECT COUNT(*) FROM cr_items")? == 0i64
+
+        // 3. with_immediate_tx: body error rolls back cleanly.
+        let body_err: Result<(), bsqlite.Error> = try {
+            bloodkit.sqlite.with_immediate_tx(mut db, mut stats) { mut d =>
+                let _ = d.exec("INSERT INTO cr_items (id) VALUES ('body_fail')")?
+                let _ = d.exec("INSERT INTO cr_items (id) VALUES ('body_fail')")?
+            }?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert body_err is .Err(_)
+        assert stats.rollbacks == 2u64 && stats.transactions == 0u64
+        cr_assert_clean_conn(mut db)?
+        assert cr_count(mut db, "SELECT COUNT(*) FROM cr_items")? == 0i64
+
+        // 4. Subsequent clean with_immediate_tx commits normally.
+        bloodkit.sqlite.with_immediate_tx(mut db, mut stats) { mut d =>
+            let _ = d.exec("INSERT INTO cr_items (id) VALUES ('clean_row')")?
+        }?
+        assert stats.transactions == 1u64 && stats.rollbacks == 2u64
         cr_assert_clean_conn(mut db)?
         assert cr_count(mut db, "SELECT COUNT(*) FROM cr_items")? == 1i64
     }
@@ -245,6 +273,43 @@ test "cl-8934: otel ingest_otel_jsonl rolls back on COMMIT failure without leaki
     }
 }
 
+test "cl-d034: crm_routing and crm_accounts roll back cleanly on domain error and deferred COMMIT failure" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_769_500_000i64
+        cr_setup_trap(mut crm)?
+
+        let ct = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Route User", email: "route@example.com" }, t0)?
+        let acc = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "RouteCo", domain: "route.example" }, t0)?
+
+        // Domain error inside with_immediate_tx (missing contact in round-robin) rolls back cleanly.
+        let owners: Vec<str> = ["rep_a", "rep_b"]
+        let rr_code: u16 = try {
+            let _ = crm_lead_assign_round_robin(mut crm, "eddy", "ct_missing", "default", owners.view_of(), t0)?
+            200u16
+        } catch {
+            CrmError { code, .. } => code
+            _ => 500u16
+        }
+        assert rr_code == 404u16
+        cr_assert_clean_conn(mut crm)?
+
+        // Deferred COMMIT failure on assign_record_owner rolls back both owner row and account owner_id.
+        cr_arm_trap(mut crm, "AFTER INSERT", "fw_record_owners")?
+        let own_fail: Option<CrmRecordOwner> = try assign_record_owner(mut crm, "eddy", "account", acc.id.clone(), "rep_a", t0)
+        assert own_fail is .None
+        cr_assert_clean_conn(mut crm)?
+        assert cr_count(mut crm, "SELECT COUNT(*) FROM fw_record_owners")? == 0i64
+        assert get_account(mut crm, "eddy", acc.id.clone())?.owner_id.is_empty()
+
+        cr_disarm_trap(mut crm)?
+        let own_ok = assign_record_owner(mut crm, "eddy", "account", acc.id.clone(), "rep_a", t0 + 1i64)?
+        assert own_ok.owner_id == "rep_a"
+        assert get_account(mut crm, "eddy", acc.id.clone())?.owner_id == "rep_a"
+    }
+}
+
 test "commit_rollback perf: 7-run median across small writes, otel ingest, decide, revenue, sla" {
     provide { std.sys.Host } {
         let now_ms: i64 = 1_769_500_000_000i64
@@ -270,16 +335,17 @@ test "commit_rollback perf: 7-run median across small writes, otel ingest, decid
             }
             raw_runs.push((std.sys.Clock.wall().ns - t0).to_f64() / 1000.0)
 
-            // 1b. 1,000 small transactions (commit_or_rollback)
+            // 1b. 1,000 small transactions (bloodkit.sqlite.with_immediate_tx)
             let gdb = bsqlite.Database.open_memory_rw()?
             defer bsqlite.Database.close(move gdb)
             let _ = gdb.exec("CREATE TABLE bench_kv (k INTEGER PRIMARY KEY, v TEXT)")?
+            let gstats = bloodkit.sqlite.BusyStats {}
             let t0g = std.sys.Clock.wall().ns
             for i in 0i64..1000i64 {
-                let _ = gdb.exec("BEGIN IMMEDIATE")?
-                let p: Vec<bsqlite.OwnedVal> = [sql_int(i), sql_text("v")]
-                let _ = gdb.exec_params("INSERT INTO bench_kv (k, v) VALUES (?1, ?2)", p.view_of())?
-                commit_or_rollback(mut gdb)?
+                bloodkit.sqlite.with_immediate_tx(mut gdb, mut gstats) { mut d =>
+                    let p: Vec<bsqlite.OwnedVal> = [sql_int(i), sql_text("v")]
+                    let _ = d.exec_params("INSERT INTO bench_kv (k, v) VALUES (?1, ?2)", p.view_of())?
+                }?
             }
             guard_runs.push((std.sys.Clock.wall().ns - t0g).to_f64() / 1000.0)
 

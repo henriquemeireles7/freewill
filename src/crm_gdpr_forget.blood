@@ -190,13 +190,6 @@ priv fn forget_contact_rows(mut db: bsqlite.Database, c: CrmContact) -> Vec<CrmG
     out
 }
 
-// Delegates to the shared `commit_or_rollback` helper in `util.blood` so a
-// failed COMMIT always rolls back instead of leaving the shared connection open.
-@inline
-pub fn gdpr_commit_or_rollback(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    commit_or_rollback(mut db)?
-}
-
 pub fn forget_contact(
     mut db: bsqlite.Database,
     project_id: str,
@@ -204,15 +197,11 @@ pub fn forget_contact(
     now_s: i64,
 ) -> CrmGdprReceipt needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
     let c = get_contact(mut db, project_id, contact_id)?
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<CrmGdprReceipt, bsqlite.Error> = try {
-        let counts = forget_contact_rows(mut db, c.clone())?
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        let counts = forget_contact_rows(mut d, c.clone())?
         let rec = gdpr_new_receipt(c.project_id.clone(), c.id.clone(), "forget", counts, now_s)
-        gdpr_insert_receipt(mut db, rec.clone())?
-        .Ok(rec)
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(rec) => { gdpr_commit_or_rollback(mut db)?; rec }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+        gdpr_insert_receipt(mut d, rec.clone())?
+        rec
+    }?
 }

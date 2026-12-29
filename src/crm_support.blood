@@ -582,16 +582,11 @@ pub fn open_ticket(
         resolution_due_s: now_s + pol.resolution_mins * 60i64,
         created_s: now_s, updated_s: now_s,
     }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
-        insert_ticket_row(mut db, t.clone(), ticket_priority_rank(prio))?
-        let _ = crm_append_timeline(mut db, proj.clone(), cid.clone(), "ticket_opened", "${t.id} ${t.priority} ${t.category}", "{\"ticket_id\":\"${t.id}\",\"thread_id\":\"${t.thread_id}\"}", now_s)?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        insert_ticket_row(mut d, t.clone(), ticket_priority_rank(prio))?
+        let _ = crm_append_timeline(mut d, proj.clone(), cid.clone(), "ticket_opened", "${t.id} ${t.priority} ${t.category}", "{\"ticket_id\":\"${t.id}\",\"thread_id\":\"${t.thread_id}\"}", now_s)?
+    }?
     let mg_s = if t.money_gated { "true" } else { "false" }
     let wh_meta = "{\"ticket_id\":\"${t.id}\",\"contact_id\":\"${t.contact_id}\",\"status\":\"${t.status}\",\"priority\":\"${t.priority}\",\"category\":\"${t.category}\",\"money_gated\":${mg_s}}"
     let _ = crm_webhook_enqueue_event(mut db, proj, "ticket.opened", t.id.clone(), "ticket.opened:${t.id}", wh_meta, now_s)?
@@ -615,22 +610,17 @@ pub fn persist_ticket_state(
         sql_int(if t.sla_first_response_breached { 1i64 } else { 0i64 }), sql_int(if t.sla_resolution_breached { 1i64 } else { 0i64 }),
         sql_int(t.updated_s), sql_text(t.project_id.clone()), sql_text(t.id.clone()),
     ]
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
-        let _ = db.exec_params(
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        let _ = d.exec_params(
             "UPDATE fw_tickets SET status=?1, priority=?2, priority_rank=?3, assignee_id=?4, tags_csv=?5, approval_id=?6, first_response_due_s=?7, resolution_due_s=?8, first_responded_s=?9, solved_s=?10, closed_s=?11, paused_s=?12, paused_since_s=?13, sla_fr_breached=?14, sla_res_breached=?15, updated_s=?16 WHERE project_id=?17 AND id=?18",
             p.view_of(),
         )?
         for ev in events {
             let (kind, summary) = ev
-            let _ = crm_append_timeline(mut db, t.project_id.clone(), t.contact_id.clone(), kind, "${t.id} ${summary}", "{\"ticket_id\":\"${t.id}\"}", t.updated_s)?
+            let _ = crm_append_timeline(mut d, t.project_id.clone(), t.contact_id.clone(), kind, "${t.id} ${summary}", "{\"ticket_id\":\"${t.id}\"}", t.updated_s)?
         }
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+    }?
 }
 
 priv fn ops_approval_status(

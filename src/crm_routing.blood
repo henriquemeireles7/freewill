@@ -118,29 +118,21 @@ priv fn write_round_robin_assignment(
 
 pub fn crm_lead_assign_round_robin(
     mut db: bsqlite.Database, project_id: str, contact_id: str, pool_key_raw: str, explicit_owners: [str], now_s: i64,
-) -> CrmLeadAssignResult needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> CrmLeadAssignResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let proj = project_id.trim()
     validate_crm_project(proj)?
     let cid = contact_id.trim()
     if cid.is_empty() { fail crm_err("contact_id is required") }
     let pool_key = crm_validate_pool_key(pool_key_raw)?
     let owners = resolve_active_owners(mut db, proj.clone(), pool_key.clone(), explicit_owners)?
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(bool, str, i64), bsqlite.Error> = try {
-        .Ok(write_round_robin_assignment(mut db, proj.clone(), cid.clone(), pool_key.clone(), owners.view_of(), now_s)?)
-    } catch { e => .Err(e) }
-    match res {
-        .Ok((found, chosen, cnt)) => {
-            if !found {
-                let _ = try db.exec("ROLLBACK")
-                fail crm_err_code(404u16, "contact not found for project")
-            }
-            gdpr_commit_or_rollback(mut db)?
-            CrmLeadAssignResult {
-                ok: true, project_id: proj, contact_id: cid, owner_id: chosen,
-                pool_key: pool_key, assigned_count: cnt, assigned_at: now_s,
-            }
-        }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    let (chosen, cnt) = bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        let (found, owner, next_cnt) = write_round_robin_assignment(mut d, proj.clone(), cid.clone(), pool_key.clone(), owners.view_of(), now_s)?
+        if !found { fail crm_err_code(404u16, "contact not found for project") }
+        (owner, next_cnt)
+    }?
+    CrmLeadAssignResult {
+        ok: true, project_id: proj, contact_id: cid, owner_id: chosen,
+        pool_key: pool_key, assigned_count: cnt, assigned_at: now_s,
     }
 }

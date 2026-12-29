@@ -10,17 +10,13 @@ pub fn export_contact(
     mut db: bsqlite.Database, project_id: str, contact_id: str, now_s: i64,
 ) -> CrmGdprExport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
     let c = get_contact(mut db, project_id, contact_id)?
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<CrmGdprExport, bsqlite.Error> = try {
-        let exp = gdpr_read_export_bundle(mut db, c.clone())?
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        let exp = gdpr_read_export_bundle(mut d, c.clone())?
         exp.receipt = gdpr_new_receipt(c.project_id.clone(), c.id.clone(), "export", gdpr_export_section_counts(exp), now_s)
-        gdpr_insert_receipt(mut db, exp.receipt)?
-        .Ok(exp)
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(exp) => { gdpr_commit_or_rollback(mut db)?; exp }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+        gdpr_insert_receipt(mut d, exp.receipt)?
+        exp
+    }?
 }
 
 // One contact with n account links (first is primary), n deals (created then

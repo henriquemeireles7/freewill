@@ -223,19 +223,14 @@ priv fn insert_pipeline_rows(mut db: bsqlite.Database, pl: CrmPipeline) needs { 
     }
 }
 
-priv fn persist_pipeline(mut db: bsqlite.Database, pl: CrmPipeline) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
-        insert_pipeline_rows(mut db, pl)?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+priv fn persist_pipeline(mut db: bsqlite.Database, pl: CrmPipeline) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        insert_pipeline_rows(mut d, pl)?
+    }?
 }
 
-pub fn ensure_default_pipeline(mut db: bsqlite.Database, project_id: str, now_s: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+pub fn ensure_default_pipeline(mut db: bsqlite.Database, project_id: str, now_s: i64) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let proj = project_id.trim()
     validate_crm_project(proj)?
     let pid = "pipe_default_${proj}"
@@ -328,7 +323,7 @@ pub fn pipeline_stages_for(
     out
 }
 
-pub fn list_pipelines(mut db: bsqlite.Database, project_id: str, now_s: i64) -> Vec<CrmPipeline> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+pub fn list_pipelines(mut db: bsqlite.Database, project_id: str, now_s: i64) -> Vec<CrmPipeline> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let proj = project_id.trim()
     let _ = ensure_default_pipeline(mut db, proj.clone(), now_s)?
     let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone())]
@@ -438,15 +433,10 @@ pub fn create_deal(mut db: bsqlite.Database, inp: CrmDealInput, now_s: i64) -> C
         next_step_due_s: inp.next_step_due_s, source: crm_clean_text(inp.source, 64u64),
         created_s: now_s, updated_s: now_s, win_probability_pct: eff_prob,
     }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
-        write_new_deal(mut db, deal.clone())?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        write_new_deal(mut d, deal.clone())?
+    }?
     deal
 }
 
@@ -553,18 +543,12 @@ priv fn apply_deal_move(
     next.lost_s = if to_st == .Lost { now_s } else { 0i64 }
     next.lost_reason = if to_st == .Lost { reason } else { "" }
     let promote_from = if to_st == .Won { win_promotion_from(mut db, cur.project_id.clone(), cur.contact_id.clone())? } else { "" }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<bool, bsqlite.Error> = try { .Ok(write_deal_move(mut db, cur, next.clone(), promote_from, now_s)?) } catch { e => .Err(e) }
-    match res {
-        .Ok(applied) => {
-            if !applied {
-                let _ = try db.exec("ROLLBACK")
-                fail crm_err_code(409u16, "deal stage changed concurrently; reload and retry")
-            }
-            gdpr_commit_or_rollback(mut db)?
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        if !write_deal_move(mut d, cur, next.clone(), promote_from, now_s)? {
+            fail crm_err_code(409u16, "deal stage changed concurrently; reload and retry")
         }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+    }?
     if to_st == .Won {
         let meta = "{\"deal_id\":\"${next.id}\",\"contact_id\":\"${next.contact_id}\",\"stage\":\"${next.stage_key}\",\"status\":\"won\",\"amount_cents\":${next.amount_cents},\"currency\":\"${next.currency}\"}"
         let _ = crm_webhook_enqueue_event(mut db, next.project_id.clone(), "deal.won", next.id.clone(), "deal.won:${next.id}:${next.won_s}", meta, now_s)?
@@ -660,24 +644,19 @@ priv fn write_revenue_link(mut db: bsqlite.Database, d: CrmDeal) -> (u16, str) n
 
 pub fn link_deal_revenue(
     mut db: bsqlite.Database, project_id: str, deal_id: str, revenue_event_id: str, now_s: i64,
-) -> CrmDeal needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> CrmDeal needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let out = get_deal(mut db, project_id, deal_id)?
     out.revenue_event_id = crm_norm_id(revenue_event_id)
     out.updated_s = now_s
     if out.revenue_event_id.is_empty() { fail crm_err("revenue_event_id is required") }
     if out.contact_id.is_empty() { fail crm_err_code(409u16, "deal has no contact to match revenue against") }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(u16, str), bsqlite.Error> = try { .Ok(write_revenue_link(mut db, out.clone())?) } catch { e => .Err(e) }
-    match res {
-        .Ok((code, refusal)) => {
-            if code != 0u16 {
-                let _ = try db.exec("ROLLBACK")
-                fail crm_err_code(code, refusal)
-            }
-            gdpr_commit_or_rollback(mut db)?
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        let (code, refusal) = write_revenue_link(mut d, out.clone())?
+        if code != 0u16 {
+            fail crm_err_code(code, refusal)
         }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+    }?
     out
 }
 

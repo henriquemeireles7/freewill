@@ -584,21 +584,13 @@ pub fn ingest_otel_jsonl(
     default_project_id: str,
     now: i64,
 ) -> OtelIngestResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
-    if db.is_in_transaction() {
-        return ingest_otel_jsonl_body(mut db, jsonl_body, default_project_id, now)?
-    }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res = try ingest_otel_jsonl_body(mut db, jsonl_body, default_project_id, now)
-    match res {
-        .Ok(out) => {
-            commit_or_rollback(mut db)?
-            out
-        }
-        .Err(e) => {
-            let _ = try db.exec("ROLLBACK")
-            fail e
-        }
-    }
+    let tx = bloodkit.sqlite.tx_begin_scoped(mut db)?
+    let committed = false
+    defer { if !committed { bloodkit.sqlite.tx_end_scoped_quiet(mut db, tx, false) } }
+    let out = ingest_otel_jsonl_body(mut db, jsonl_body, default_project_id, now)?
+    bloodkit.sqlite.tx_end_scoped(mut db, tx, true)?
+    committed = true
+    out
 }
 
 priv fn percentile_sorted_vals(xs: [f64], p: f64) -> f64 {

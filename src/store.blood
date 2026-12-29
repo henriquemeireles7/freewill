@@ -185,30 +185,16 @@ priv fn ensure_decisions_calibration_columns(mut db: bsqlite.Database) needs { s
 
 // v8: gates four-stops + calibration columns/indexes/tally behind user_version = 8
 // so already-migrated DBs execute 0 write-lock DDLs on open_store().
-priv fn upgrade_decisions_v8(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
-        ensure_decisions_four_stops_columns(mut db)?
-        ensure_decisions_calibration_columns(mut db)?
-        let _ = db.exec("PRAGMA user_version = 8")?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => {
-            let c_res = try db.exec("COMMIT")
-            if c_res is .Err(e) {
-                let _ = try db.exec("ROLLBACK")
-                fail e
-            }
-        }
-        .Err(e) => {
-            let _ = try db.exec("ROLLBACK")
-            fail e
-        }
-    }
+priv fn upgrade_decisions_v8(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        ensure_decisions_four_stops_columns(mut d)?
+        ensure_decisions_calibration_columns(mut d)?
+        let _ = d.exec("PRAGMA user_version = 8")?
+    }?
 }
 
-pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let uv = db.query("PRAGMA user_version")?
     let ver = if !uv.rows.is_empty() { row_i64(uv.rows[0u64], 0u64) } else { 0i64 }
     if ver >= 8i64 {

@@ -79,7 +79,7 @@ priv fn owner_ids_from_cursor(c: Option<std.json.Cursor>) -> Vec<str> {
 
 priv fn lead_score_json(
     mut db: bsqlite.Database, proj: str, c: Option<std.json.Cursor>, now_s: i64,
-) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let cid = d_str2(c, "contact_id", "id", "").trim()
     if !cid.is_empty() {
         let ls = crm_lead_score_compute(mut db, proj, cid, now_s)?

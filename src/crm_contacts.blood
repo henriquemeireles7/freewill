@@ -386,13 +386,10 @@ pub fn upsert_contact(
             (fresh, true)
         }
     }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res = try persist_contact_upsert(mut db, contact.clone(), is_new)
-    if res is .Err(e) {
-        let _ = try db.exec("ROLLBACK")
-        fail e
-    }
-    gdpr_commit_or_rollback(mut db)?
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        persist_contact_upsert(mut d, contact.clone(), is_new)?
+    }?
     contact
 }
 

@@ -454,18 +454,14 @@ pub fn upsert_account(
             if other.id != acc.id { fail crm_err_code(409u16, "domain already belongs to another account") }
         }
     }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
-        persist_account(mut db, acc.clone(), is_new, owner_changed)?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => {
-            let _ = try db.exec("ROLLBACK")
-            if e is .Constraint { fail crm_err_code(409u16, "domain already belongs to another account") }
-            fail e
-        }
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    try {
+        bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+            persist_account(mut d, acc.clone(), is_new, owner_changed)?
+        }?
+    } catch {
+        bsqlite.Error.Constraint => fail crm_err_code(409u16, "domain already belongs to another account")
+        e => fail e
     }
     acc
 }
@@ -626,18 +622,14 @@ pub fn link_contact_account(
         project_id: acc.project_id.clone(), contact_id: cid, account_id: acc.id.clone(), account_name: acc.name.clone(),
         role: crm_clean_text(role, 64u64), is_primary: is_primary, created_s: created,
     }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
-        write_link(mut db, link.clone(), is_new, now_s)?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => {
-            let _ = try db.exec("ROLLBACK")
-            if e is .Constraint { fail crm_err_code(409u16, "contact already has a primary account") }
-            fail e
-        }
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    try {
+        bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+            write_link(mut d, link.clone(), is_new, now_s)?
+        }?
+    } catch {
+        bsqlite.Error.Constraint => fail crm_err_code(409u16, "contact already has a primary account")
+        e => fail e
     }
     link
 }
@@ -649,23 +641,17 @@ pub fn unlink_contact_account(
     let acc = get_account(mut db, project_id, account_id)?
     let cid = contact_id.trim()
     let p: Vec<bsqlite.OwnedVal> = [sql_text(acc.project_id.clone()), sql_text(cid.clone()), sql_text(acc.id.clone())]
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<i64, bsqlite.Error> = try {
-        let n = db.exec_params("DELETE FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2 AND account_id = ?3", p.view_of())?
-        if n > 0i64 {
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    let n = bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        let deleted = d.exec_params("DELETE FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2 AND account_id = ?3", p.view_of())?
+        if deleted > 0i64 {
             let meta = std.json.encode(CrmAccountLink { project_id: "", contact_id: "", account_id: acc.id.clone() })
-            let _ = crm_append_timeline(mut db, acc.project_id.clone(), cid.clone(), "account_unlinked", "Unlinked from account ${acc.name}", meta, now_s)?
+            let _ = crm_append_timeline(mut d, acc.project_id.clone(), cid.clone(), "account_unlinked", "Unlinked from account ${acc.name}", meta, now_s)?
         }
-        .Ok(n)
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(n) => {
-            gdpr_commit_or_rollback(mut db)?
-            if n == 0i64 { fail crm_err_code(404u16, "contact is not linked to account") }
-            true
-        }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+        deleted
+    }?
+    if n == 0i64 { fail crm_err_code(404u16, "contact is not linked to account") }
+    true
 }
 
 pub fn auto_link_contact_by_domain(
@@ -708,7 +694,7 @@ pub fn crm_require_record(
 
 pub fn assign_record_owner(
     mut db: bsqlite.Database, project_id: str, kind_raw: str, record_id: str, owner_raw: str, now_s: i64,
-) -> CrmRecordOwner needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> CrmRecordOwner needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     validate_crm_project(project_id)?
     let proj = project_id.trim()
     let kind = parse_record_kind(kind_raw)?
@@ -717,44 +703,36 @@ pub fn assign_record_owner(
     let rid = record_id.trim()
     crm_require_record(mut db, proj.clone(), kind, rid.clone())?
     let k = record_kind_str(kind)
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
-        upsert_owner_row(mut db, proj.clone(), k.clone(), rid.clone(), owner.clone(), now_s)?
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        upsert_owner_row(mut d, proj.clone(), k.clone(), rid.clone(), owner.clone(), now_s)?
         if kind == .Account {
             let up: Vec<bsqlite.OwnedVal> = [sql_text(owner.clone()), sql_int(now_s), sql_text(proj.clone()), sql_text(rid.clone())]
-            let _ = db.exec_params("UPDATE fw_accounts SET owner_id = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4", up.view_of())?
+            let _ = d.exec_params("UPDATE fw_accounts SET owner_id = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4", up.view_of())?
         }
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+    }?
     CrmRecordOwner { project_id: proj, record_kind: k, record_id: rid, owner_id: owner, assigned_s: now_s }
 }
 
 pub fn unassign_record_owner(
     mut db: bsqlite.Database, project_id: str, kind_raw: str, record_id: str, now_s: i64,
-) -> bool needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     validate_crm_project(project_id)?
     let proj = project_id.trim()
     let kind = parse_record_kind(kind_raw)?
     let rid = record_id.trim()
     crm_require_record(mut db, proj.clone(), kind, rid.clone())?
     let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(record_kind_str(kind)), sql_text(rid.clone())]
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<i64, bsqlite.Error> = try {
-        let n = db.exec_params("DELETE FROM fw_record_owners WHERE project_id = ?1 AND record_kind = ?2 AND record_id = ?3", p.view_of())?
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    let n = bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        let deleted = d.exec_params("DELETE FROM fw_record_owners WHERE project_id = ?1 AND record_kind = ?2 AND record_id = ?3", p.view_of())?
         if kind == .Account {
             let up: Vec<bsqlite.OwnedVal> = [sql_int(now_s), sql_text(proj.clone()), sql_text(rid.clone())]
-            let _ = db.exec_params("UPDATE fw_accounts SET owner_id = '', updated_s = ?1 WHERE project_id = ?2 AND id = ?3", up.view_of())?
+            let _ = d.exec_params("UPDATE fw_accounts SET owner_id = '', updated_s = ?1 WHERE project_id = ?2 AND id = ?3", up.view_of())?
         }
-        .Ok(n)
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(n) => { gdpr_commit_or_rollback(mut db)?; n > 0i64 }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+        deleted
+    }?
+    n > 0i64
 }
 
 pub fn owner_from_row(r: bsqlite.OutRow) -> CrmRecordOwner {

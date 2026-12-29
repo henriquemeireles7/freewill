@@ -188,22 +188,22 @@ pub fn ingest_channel_message(
     let is_in = dir == "inbound"
     let msg_id = make_id("msg")
     let msg_status = if is_in { "received" } else { "sent" }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let out_res: Result<CrmMessageIngestResult, bsqlite.Error> = try {
-        let thr = find_or_create_thread(mut db, proj.clone(), cid.clone(), ch.clone(), ext_tid, is_in, now_s)?
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        let thr = find_or_create_thread(mut d, proj.clone(), cid.clone(), ch.clone(), ext_tid, is_in, now_s)?
         let mp: Vec<bsqlite.OwnedVal> = [
             sql_text(msg_id.clone()), sql_text(proj.clone()), sql_text(thr.id.clone()),
             sql_text(cid.clone()), sql_text(ch.clone()), sql_text(dir.clone()),
             sql_text(clean_body.clone()), sql_text(ext_id.clone()), sql_text(msg_status.clone()), sql_int(now_s),
         ]
-        let _ = db.exec_params(
+        let _ = d.exec_params(
             "INSERT INTO fw_messages (id, project_id, thread_id, contact_id, channel, direction, body_text, external_id, status, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             mp.view_of(),
         )?
         let kind = if is_in { "message_inbound" } else { "message_outbound" }
         let preview = if clean_body.len() <= 120u64 { clean_body.clone() } else { clean_body[0u64..clean_body.floor_char_boundary(120u64)].clone() }
-        let _ = crm_append_timeline(mut db, proj.clone(), cid.clone(), kind, "[${ch}] ${preview}", "{\"thread_id\":\"${thr.id}\"}", now_s)?
-        .Ok(CrmMessageIngestResult {
+        let _ = crm_append_timeline(mut d, proj.clone(), cid.clone(), kind, "[${ch}] ${preview}", "{\"thread_id\":\"${thr.id}\"}", now_s)?
+        CrmMessageIngestResult {
             ok: true,
             thread: thr.clone(),
             message: CrmMessage {
@@ -211,12 +211,8 @@ pub fn ingest_channel_message(
                 channel: ch, direction: dir, body_text: clean_body, external_id: ext_id,
                 status: msg_status, created_s: now_s,
             },
-        })
-    } catch { e => .Err(e) }
-    match out_res {
-        .Ok(val) => { gdpr_commit_or_rollback(mut db)?; val }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+        }
+    }?
 }
 
 pub fn list_contact_timeline(
@@ -612,9 +608,9 @@ pub fn queue_campaign_send(
     if !can_transition_campaign(cur_st, .Sending) {
         fail crm_err_code(409u16, "invalid campaign transition: ${camp.status} -> sending")
     }
-    let queued: i64 = 0i64
-    let _ = crm_db.exec("BEGIN IMMEDIATE")?
-    let q_res: Result<i64, bsqlite.Error> = try {
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    let (queued, final_sent) = bloodkit.sqlite.with_immediate_tx(mut crm_db, mut tx_stats) { mut d =>
+        let q_cnt: i64 = 0i64
         for c in recipients {
             let did = make_id("dlv")
             let idem = "${camp.id}:${c.id}"
@@ -622,21 +618,17 @@ pub fn queue_campaign_send(
                 sql_text(did), sql_text(camp.project_id.clone()), sql_text(camp.id.clone()),
                 sql_text(c.id.clone()), sql_text(idem), sql_text("queued"), sql_int(now_s),
             ]
-            let changed = crm_db.exec_params(
+            let changed = d.exec_params(
                 "INSERT OR IGNORE INTO fw_deliveries (id, project_id, campaign_id, contact_id, idempotency_key, status, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 dp.view_of(),
             )?
-            if changed > 0i64 { queued += 1i64 }
+            if changed > 0i64 { q_cnt += 1i64 }
         }
-        let next_sent = camp.sent_count + queued
+        let next_sent = camp.sent_count + q_cnt
         let cp: Vec<bsqlite.OwnedVal> = [sql_text("sending"), sql_int(next_sent), sql_text(camp.project_id.clone()), sql_text(camp.id.clone())]
-        let _ = crm_db.exec_params("UPDATE fw_campaigns SET status = ?1, sent_count = ?2 WHERE project_id = ?3 AND id = ?4", cp.view_of())?
-        .Ok(next_sent)
-    } catch { e => .Err(e) }
-    let final_sent = match q_res {
-        .Ok(n) => { gdpr_commit_or_rollback(mut crm_db)?; n }
-        .Err(e) => { let _ = try crm_db.exec("ROLLBACK"); fail e }
-    }
+        let _ = d.exec_params("UPDATE fw_campaigns SET status = ?1, sent_count = ?2 WHERE project_id = ?3 AND id = ?4", cp.view_of())?
+        (q_cnt, next_sent)
+    }?
     let updated = camp.clone()
     updated.status = "sending"
     updated.sent_count = final_sent
@@ -691,7 +683,7 @@ pub fn record_delivery_feedback(
     kind_raw: str,
     reason: str,
     now_s: i64,
-) -> CrmDeliveryFeedbackResult needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> CrmDeliveryFeedbackResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let kind = ascii_lower(kind_raw.trim())
     if kind != "bounce" && kind != "complaint" {
         fail crm_err("feedback kind must be bounce or complaint")
@@ -707,26 +699,21 @@ pub fn record_delivery_feedback(
         || (camp.sent_count < 10i64 && next_complaint >= 2i64)
     )
     let next_status = if trip_spam { campaign_status_str(.PausedSpam) } else { camp.status.clone() }
-    let _ = crm_db.exec("BEGIN IMMEDIATE")?
-    let f_res: Result<(), bsqlite.Error> = try {
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut crm_db, mut tx_stats) { mut d =>
         if !addr.is_empty() {
             let clean_r = crm_clean_text(sup_reason, 160u64)
             let sp: Vec<bsqlite.OwnedVal> = [sql_text(camp.project_id.clone()), sql_text(camp.channel.clone()), sql_text(addr), sql_text(clean_r), sql_int(now_s)]
-            let _ = crm_db.exec_params("INSERT OR REPLACE INTO fw_suppressions (project_id, channel, address_norm, reason, created_s) VALUES (?1, ?2, ?3, ?4, ?5)", sp.view_of())?
+            let _ = d.exec_params("INSERT OR REPLACE INTO fw_suppressions (project_id, channel, address_norm, reason, created_s) VALUES (?1, ?2, ?3, ?4, ?5)", sp.view_of())?
         }
         let dp: Vec<bsqlite.OwnedVal> = [sql_text(kind.clone()), sql_text(camp.project_id.clone()), sql_text(camp.id.clone()), sql_text(c.id.clone())]
-        let _ = crm_db.exec_params("UPDATE fw_deliveries SET status = ?1 WHERE project_id = ?2 AND campaign_id = ?3 AND contact_id = ?4", dp.view_of())?
+        let _ = d.exec_params("UPDATE fw_deliveries SET status = ?1 WHERE project_id = ?2 AND campaign_id = ?3 AND contact_id = ?4", dp.view_of())?
         let up: Vec<bsqlite.OwnedVal> = [
             sql_int(next_bounce), sql_int(next_complaint), sql_text(next_status.clone()),
             sql_text(camp.project_id.clone()), sql_text(camp.id.clone()),
         ]
-        let _ = crm_db.exec_params("UPDATE fw_campaigns SET bounce_count = ?1, complaint_count = ?2, status = ?3 WHERE project_id = ?4 AND id = ?5", up.view_of())?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match f_res {
-        .Ok(()) => gdpr_commit_or_rollback(mut crm_db)?
-        .Err(e) => { let _ = try crm_db.exec("ROLLBACK"); fail e }
-    }
+        let _ = d.exec_params("UPDATE fw_campaigns SET bounce_count = ?1, complaint_count = ?2, status = ?3 WHERE project_id = ?4 AND id = ?5", up.view_of())?
+    }?
     CrmDeliveryFeedbackResult {
         ok: true, campaign_id: camp.id, contact_id: c.id, kind: kind,
         suppressed: true, paused_spam: trip_spam || next_status == "paused_spam",

@@ -718,18 +718,20 @@ pub fn decide_decision_calibrated(
     override_payee: Option<str>, confidence_pct: Option<i64>, review_at: str,
     spawn_task: bool, auto_decide: bool, require_server_secret: bool, now: i64,
 ) -> DecideResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { DecisionError } {
-    if db.is_in_transaction() {
-        match decide_decision_core(mut db, decision_id, chosen_option_id, founder_why, approval_token, decider, override_amount_cents, override_payee, confidence_pct, review_at, spawn_task, auto_decide, require_server_secret, now)? {
-            .Decided(out) => return out
-            .VoidedTermsChanged(ve) => fail ve
+    let tx = try { bloodkit.sqlite.tx_begin_scoped(mut db)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry decide transaction") }
+    let committed = false
+    defer { if !committed { bloodkit.sqlite.tx_end_scoped_quiet(mut db, tx, false) } }
+    match decide_decision_core(mut db, decision_id, chosen_option_id, founder_why, approval_token, decider, override_amount_cents, override_payee, confidence_pct, review_at, spawn_task, auto_decide, require_server_secret, now)? {
+        .Decided(out) => {
+            try { bloodkit.sqlite.tx_end_scoped(mut db, tx, true)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry decide commit") }
+            committed = true
+            out
         }
-    }
-    let _ = try { db.exec("BEGIN IMMEDIATE")? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry decide transaction") }
-    let res = try decide_decision_core(mut db, decision_id, chosen_option_id, founder_why, approval_token, decider, override_amount_cents, override_payee, confidence_pct, review_at, spawn_task, auto_decide, require_server_secret, now)
-    match res {
-        .Ok(.Decided(out)) => { let _ = try { commit_or_rollback(mut db)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry decide commit") }; out }
-        .Ok(.VoidedTermsChanged(ve)) => { let _ = try { commit_or_rollback(mut db)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry void/reissue commit") }; fail ve }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+        .VoidedTermsChanged(ve) => {
+            try { bloodkit.sqlite.tx_end_scoped(mut db, tx, true)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry void/reissue commit") }
+            committed = true
+            fail ve
+        }
     }
 }
 

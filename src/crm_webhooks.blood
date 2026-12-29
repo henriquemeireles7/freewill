@@ -318,7 +318,7 @@ priv fn enqueue_sla_breach_batch(
 
 pub fn crm_webhook_emit_sla_breaches(
     mut db: bsqlite.Database, proj: str, fr_ids: [str], res_ids: [str], now_s: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if fr_ids.is_empty() && res_ids.is_empty() { return }
     let qp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone())]
     let rs = db.query_params("SELECT id, event_types_json, secret_hmac, include_pii FROM fw_webhook_endpoints WHERE project_id = ?1 AND enabled = 1", qp.view_of())?
@@ -329,16 +329,11 @@ pub fn crm_webhook_emit_sla_breaches(
         }
     }
     if eps.is_empty() { return }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
-        enqueue_sla_breach_batch(mut db, proj.clone(), eps.view_of(), fr_ids, "first_response", now_s)?
-        enqueue_sla_breach_batch(mut db, proj, eps.view_of(), res_ids, "resolution", now_s)?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        enqueue_sla_breach_batch(mut d, proj.clone(), eps.view_of(), fr_ids, "first_response", now_s)?
+        enqueue_sla_breach_batch(mut d, proj, eps.view_of(), res_ids, "resolution", now_s)?
+    }?
 }
 
 // ---------------------------------------------------------------------------
@@ -534,30 +529,27 @@ priv fn record_due_deliveries_tx(
     sent: [(i64, str)],
     now_s: i64,
     mut res: CrmWebhookDeliverResult,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let tx_res: Result<(), bsqlite.Error> = try {
-        for i in 0u64..due.len() {
-            let (d, _, secret) = due[i]
-            let (code, err) = sent[i]
-            let sig_ok = crm_webhook_verify_signature(secret, d.signature, d.payload_json)
-            let (st, att) = record_delivery_attempt(mut db, d.clone(), code, err.clone(), now_s)?
-            res.processed += 1i64
-            if st == "delivered" { res.delivered += 1i64 }
-            else if st == "dead_letter" { res.dead_lettered += 1i64 }
-            else { res.retry_wait += 1i64 }
-            res.outcomes.push(CrmWebhookDeliveryOutcome {
-                delivery_id: d.id.clone(), endpoint_id: d.endpoint_id.clone(), event_type: d.event_type.clone(),
-                idempotency_key: d.idempotency_key.clone(), status: st, attempts: att,
-                status_code: code, signature_valid: sig_ok, error: err.clone(),
-            })
-        }
-        .Ok(())
-    } catch { e => .Err(e) }
-    match tx_res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let tx = bloodkit.sqlite.tx_begin_scoped(mut db)?
+    let committed = false
+    defer { if !committed { bloodkit.sqlite.tx_end_scoped_quiet(mut db, tx, false) } }
+    for i in 0u64..due.len() {
+        let (d, _, secret) = due[i]
+        let (code, err) = sent[i]
+        let sig_ok = crm_webhook_verify_signature(secret, d.signature, d.payload_json)
+        let (st, att) = record_delivery_attempt(mut db, d.clone(), code, err.clone(), now_s)?
+        res.processed += 1i64
+        if st == "delivered" { res.delivered += 1i64 }
+        else if st == "dead_letter" { res.dead_lettered += 1i64 }
+        else { res.retry_wait += 1i64 }
+        res.outcomes.push(CrmWebhookDeliveryOutcome {
+            delivery_id: d.id.clone(), endpoint_id: d.endpoint_id.clone(), event_type: d.event_type.clone(),
+            idempotency_key: d.idempotency_key.clone(), status: st, attempts: att,
+            status_code: code, signature_valid: sig_ok, error: err.clone(),
+        })
     }
+    bloodkit.sqlite.tx_end_scoped(mut db, tx, true)?
+    committed = true
 }
 
 pub fn crm_webhook_deliver_due_with(

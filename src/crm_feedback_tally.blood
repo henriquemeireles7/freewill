@@ -119,21 +119,16 @@ priv fn crm_feedback_drop_legacy_tally(mut db: bsqlite.Database) needs { std.sys
     if wide { let _ = db.exec("UPDATE fw_feedback SET vote_count = 0, total_ltv_cents = 0 WHERE vote_count <> 0 OR total_ltv_cents <> 0")? }
 }
 
-priv fn crm_write_txn(mut db: bsqlite.Database, upgrade: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
+priv fn crm_write_txn(mut db: bsqlite.Database, upgrade: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx_tries(mut db, mut tx_stats, 1i64) { mut d =>
         if upgrade {
-            crm_feedback_drop_legacy_tally(mut db)?
-            let _ = db.exec(CRM_FEEDBACK_TALLY_DDL)?
+            crm_feedback_drop_legacy_tally(mut d)?
+            let _ = d.exec(CRM_FEEDBACK_TALLY_DDL)?
         }
-        crm_feedback_apply_ltv_batch(mut db)?
-        let _ = db.exec(CRM_FEEDBACK_TALLY_REBUILD)?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+        crm_feedback_apply_ltv_batch(mut d)?
+        let _ = d.exec(CRM_FEEDBACK_TALLY_REBUILD)?
+    }?
 }
 
 priv fn crm_val_i64(v: bsqlite.OwnedVal) -> i64 {
@@ -249,7 +244,7 @@ priv fn crm_feedback_apply_pending(mut db: bsqlite.Database) needs { std.sys.Fs 
 // into fw_feedback_tally_base in one IMMEDIATE transaction. A lock-free probe
 // makes the common clean case a single short-circuit index check. Returns true
 // if it applied any pending LTV or dirty-tally work.
-pub fn crm_feedback_flush_ltv(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn crm_feedback_flush_ltv(mut db: bsqlite.Database) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let p1 = db.query("SELECT 1 FROM fw_feedback_ltv_pending LIMIT 1")?
     let has_work = !p1.rows.is_empty()
     if !has_work {
@@ -257,11 +252,10 @@ pub fn crm_feedback_flush_ltv(mut db: bsqlite.Database) -> bool needs { std.sys.
         has_work = !p2.rows.is_empty()
     }
     if !has_work { return false }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    match try crm_feedback_apply_pending(mut db) {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx_tries(mut db, mut tx_stats, 1i64) { mut d =>
+        crm_feedback_apply_pending(mut d)?
+    }?
     true
 }
 
@@ -354,7 +348,7 @@ pub fn crm_feedback_tally_drifted(mut db: bsqlite.Database) -> bool needs { std.
 
 // Self-heal: rebuilds fw_feedback_tally_base only when the per-item check
 // fails. Returns true if it rebuilt. Runs on every open; safe any time.
-pub fn crm_feedback_tally_reconcile(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn crm_feedback_tally_reconcile(mut db: bsqlite.Database) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if !crm_feedback_tally_drifted(mut db)? { return false }
     crm_write_txn(mut db, false)?
     true
@@ -363,7 +357,7 @@ pub fn crm_feedback_tally_reconcile(mut db: bsqlite.Database) -> bool needs { st
 // Idempotent: a read-only probe skips the write lock once the base+dirty+view
 // tally is in place and older layouts are gone. Drop, DDL and rebuild land in
 // one IMMEDIATE transaction, so no vote is written between rebuild and triggers.
-pub fn upgrade_crm_feedback_tally(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn upgrade_crm_feedback_tally(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let probe = db.query(CRM_FEEDBACK_TALLY_PROBE_SQL)?
     let ready = !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) == CRM_FEEDBACK_TALLY_OBJECTS && row_i64(probe.rows[0u64], 1u64) == 0i64
     if !ready {

@@ -123,29 +123,25 @@ pub fn export_contact_json_capped(
     mut db: bsqlite.Database, project_id: str, contact_id: str, now_s: i64, max_bytes: u64,
 ) -> CrmGdprHttpExport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
     let c = get_contact(mut db, project_id, contact_id)?
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<CrmGdprHttpExport, bsqlite.Error> = try {
-        let min_bytes = gdpr_min_bundle_bytes(mut db, c.project_id.clone(), c.id.clone())?
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        let min_bytes = gdpr_min_bundle_bytes(mut d, c.project_id.clone(), c.id.clone())?
         if min_bytes > max_bytes {
-            let counts = gdpr_sql_section_counts(mut db, c.project_id.clone(), c.id.clone())?
-            .Ok(gdpr_too_large(c.project_id.clone(), c.id.clone(), min_bytes, max_bytes, counts))
+            let counts = gdpr_sql_section_counts(mut d, c.project_id.clone(), c.id.clone())?
+            gdpr_too_large(c.project_id.clone(), c.id.clone(), min_bytes, max_bytes, counts)
         } else {
-            let exp = gdpr_read_export_bundle(mut db, c.clone())?
+            let exp = gdpr_read_export_bundle(mut d, c.clone())?
             let counts = gdpr_export_section_counts(exp)
             exp.receipt = gdpr_new_receipt(c.project_id.clone(), c.id.clone(), "export", counts.clone(), now_s)
             let js = std.json.encode(exp)
             if js.len() > max_bytes {
-                .Ok(gdpr_too_large(c.project_id.clone(), c.id.clone(), js.len(), max_bytes, counts))
+                gdpr_too_large(c.project_id.clone(), c.id.clone(), js.len(), max_bytes, counts)
             } else {
-                gdpr_insert_receipt(mut db, exp.receipt)?
-                .Ok(.Full(js))
+                gdpr_insert_receipt(mut d, exp.receipt)?
+                .Full(js)
             }
         }
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(r) => { gdpr_commit_or_rollback(mut db)?; r }
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+    }?
 }
 
 priv fn gdpr_enc_all<T: std.Json>(xs: Vec<T>) -> Vec<str> {

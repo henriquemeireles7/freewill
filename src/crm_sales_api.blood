@@ -293,7 +293,7 @@ priv fn deal_detail(mut db: bsqlite.Database, proj: str, deal_id: str) -> CrmDea
 
 priv fn apply_deal_update(
     mut db: bsqlite.Database, proj: str, c: Option<std.json.Cursor>, now_s: i64,
-) -> CrmDeal needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> CrmDeal needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let did = d_str2(c, "deal_id", "id", "")
     let out = get_deal(mut db, proj.clone(), did.clone())?
     if has_arg(c, "next_step_due_s") && d_i64(c, "next_step_due_s", -1i64) < 0i64 { fail crm_err("next_step_due_s must be >= 0") }
@@ -313,7 +313,7 @@ priv fn apply_deal_update(
 
 priv fn sales_read_body(
     mut db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let p = req.path
     if p == "/api/crm/pipelines" { return .Some(std.json.encode(CrmPipelinesResp { items: list_pipelines(mut db, proj, now_s)? })) }
     if p == "/api/crm/deals" {

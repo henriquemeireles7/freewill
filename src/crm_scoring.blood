@@ -648,21 +648,16 @@ priv fn insert_missing_scores(
     res?
 }
 
-priv fn persist_lead_scores_batch(mut db: bsqlite.Database, items: [CrmLeadScore], jsons: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn persist_lead_scores_batch(mut db: bsqlite.Database, items: [CrmLeadScore], jsons: [str]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if items.is_empty() { return }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
         let existing: Vec<(u64, i64)> = Vec.with_capacity(items.len())
         let missing: Vec<u64> = []
-        find_score_rowids(mut db, items, mut existing, mut missing)?
-        update_scores_by_rowid(mut db, items, jsons, existing.view_of())?
-        insert_missing_scores(mut db, items, jsons, missing.view_of())?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => gdpr_commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
+        find_score_rowids(mut d, items, mut existing, mut missing)?
+        update_scores_by_rowid(mut d, items, jsons, existing.view_of())?
+        insert_missing_scores(mut d, items, jsons, missing.view_of())?
+    }?
 }
 
 pub fn crm_lead_score_compute(
@@ -686,7 +681,7 @@ priv fn cmp_lead_score_desc(a: CrmLeadScore, b: CrmLeadScore) -> std.Ordering {
 
 pub fn crm_lead_score_batch(
     mut db: bsqlite.Database, project_id: str, stage_raw: str, limit: i64, now_s: i64,
-) -> Vec<CrmLeadScore> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> Vec<CrmLeadScore> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     let proj = project_id.trim()
     validate_crm_project(proj)?
     let stage = if stage_raw.trim().is_empty() { "" } else { lifecycle_stage_str(parse_lifecycle_stage(stage_raw)?) }

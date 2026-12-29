@@ -147,7 +147,7 @@ priv fn crm_vec_has(items: [str], needle: str) -> bool {
 // Schema Initialization & Store Openers
 // ---------------------------------------------------------------------------
 
-pub fn init_crm_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn init_crm_schema(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     init_crm_core_schema(mut db)?
     upgrade_crm_feedback_tally(mut db)?
     init_crm_accounts_schema(mut db)?

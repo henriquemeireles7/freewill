@@ -195,6 +195,28 @@ pub fn record_attribution(
     attribution_from_row(rs.rows[0u64])
 }
 
+priv fn lookup_revenue_replay(
+    mut db: bsqlite.Database,
+    proj: str,
+    prov: str,
+    ext_id: str,
+    cur_ltv: i64,
+) -> Option<CrmRevenueEvent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chk_p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(prov.clone()), sql_text(ext_id.clone())]
+    let chk = db.query_params(
+        "SELECT id, contact_id, amount_cents, currency, status, created_s FROM fw_revenue_events WHERE project_id = ?1 AND provider = ?2 AND external_event_id = ?3 LIMIT 1",
+        chk_p.view_of(),
+    )?
+    if chk.rows.is_empty() { return .None }
+    let r = chk.rows[0u64]
+    .Some(CrmRevenueEvent {
+        id: row_str(r, 0u64), project_id: proj.clone(), contact_id: row_str(r, 1u64),
+        provider: prov.clone(), external_event_id: ext_id.clone(), amount_cents: row_i64(r, 2u64),
+        currency: row_str(r, 3u64), status: row_str(r, 4u64), created_s: row_i64(r, 5u64),
+        idempotent_replay: true, contact_ltv_cents: cur_ltv,
+    })
+}
+
 pub fn record_revenue_event(
     mut db: bsqlite.Database,
     project_id: str,
@@ -206,7 +228,10 @@ pub fn record_revenue_event(
     status_raw: str,
     now_s: i64,
 ) -> CrmRevenueEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
-    let c = get_contact(mut db, project_id, contact_id)?
+    validate_crm_project(project_id)?
+    let proj = project_id.trim()
+    let cid = contact_id.trim()
+    if cid.is_empty() { fail crm_err("contact_id is required") }
     let prov = ascii_lower(provider_raw.trim())
     if prov != "stripe" && prov != "lastlink" {
         fail crm_err("provider must be stripe or lastlink")
@@ -220,58 +245,50 @@ pub fn record_revenue_event(
     let status = if st.is_empty() { "paid" } else { st }
     let cur = crm_clean_text(currency, 8u64)
     let cur_final = if cur.is_empty() { "USD" } else { cur }
-
-    let chk_p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(prov.clone()), sql_text(ext_id.clone())]
-    let chk = db.query_params(
-        "SELECT id, contact_id, amount_cents, currency, status, created_s FROM fw_revenue_events WHERE project_id = ?1 AND provider = ?2 AND external_event_id = ?3 LIMIT 1",
-        chk_p.view_of(),
-    )?
-    if !chk.rows.is_empty() {
-        let r = chk.rows[0u64]
-        return CrmRevenueEvent {
-            id: row_str(r, 0u64), project_id: c.project_id, contact_id: row_str(r, 1u64),
-            provider: prov, external_event_id: ext_id, amount_cents: row_i64(r, 2u64),
-            currency: row_str(r, 3u64), status: row_str(r, 4u64), created_s: row_i64(r, 5u64),
-            idempotent_replay: true, contact_ltv_cents: c.ltv_cents,
-        }
-    }
-
     let rev_id = make_id("rev")
     let delta = if status == "refunded" { 0i64 - amount_cents } else if status == "paid" || status == "succeeded" { amount_cents } else { 0i64 }
-    let next_ltv = c.ltv_cents + delta
-    let next_stage = if delta > 0i64 && (c.lifecycle_stage == "lead" || c.lifecycle_stage == "trial") { "paid" } else { c.lifecycle_stage.clone() }
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let res: Result<(), bsqlite.Error> = try {
+
+    let tx_stats = bloodkit.sqlite.BusyStats {}
+    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
+        let cp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid.clone())]
+        let crs = d.query_params("SELECT ltv_cents, lifecycle_stage FROM fw_contacts WHERE project_id = ?1 AND id = ?2 LIMIT 1", cp.view_of())?
+        if crs.rows.is_empty() { fail crm_err_code(404u16, "contact not found for project") }
+        let cur_ltv = row_i64(crs.rows[0u64], 0u64)
+        let cur_stage = row_str(crs.rows[0u64], 1u64)
         let ip: Vec<bsqlite.OwnedVal> = [
-            sql_text(rev_id.clone()), sql_text(c.project_id.clone()), sql_text(c.id.clone()),
+            sql_text(rev_id.clone()), sql_text(proj.clone()), sql_text(cid.clone()),
             sql_text(prov.clone()), sql_text(ext_id.clone()), sql_int(amount_cents),
             sql_text(cur_final.clone()), sql_text(status.clone()), sql_int(now_s),
         ]
-        let _ = db.exec_params(
-            "INSERT INTO fw_revenue_events (id, project_id, contact_id, provider, external_event_id, amount_cents, currency, status, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        let inserted = d.exec_params(
+            "INSERT OR IGNORE INTO fw_revenue_events (id, project_id, contact_id, provider, external_event_id, amount_cents, currency, status, created_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             ip.view_of(),
         )?
-        let up: Vec<bsqlite.OwnedVal> = [
-            sql_int(next_ltv), sql_text(next_stage), sql_int(now_s),
-            sql_text(c.project_id.clone()), sql_text(c.id.clone()),
-        ]
-        let _ = db.exec_params(
-            "UPDATE fw_contacts SET ltv_cents = ?1, lifecycle_stage = ?2, updated_s = ?3 WHERE project_id = ?4 AND id = ?5",
-            up.view_of(),
-        )?
-        // Vote weights follow via trg_crm_fb_ltv_queue + crm_feedback_flush_ltv.
-        let _ = crm_append_timeline(mut db, c.project_id.clone(), c.id.clone(), "revenue", "${prov} ${status} ${amount_cents} ${cur_final}", "{\"external_event_id\":\"${ext_id}\"}", now_s)?
-        .Ok(())
-    } catch { e => .Err(e) }
-    match res {
-        .Ok(()) => commit_or_rollback(mut db)?
-        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
-    }
-    CrmRevenueEvent {
-        id: rev_id, project_id: c.project_id, contact_id: c.id, provider: prov,
-        external_event_id: ext_id, amount_cents: amount_cents, currency: cur_final,
-        status: status, created_s: now_s, idempotent_replay: false, contact_ltv_cents: next_ltv,
-    }
+        if inserted == 0i64 {
+            match lookup_revenue_replay(mut d, proj.clone(), prov.clone(), ext_id.clone(), cur_ltv)? {
+                .Some(replay) => replay
+                .None => fail crm_err("duplicate revenue event could not be reloaded")
+            }
+        } else {
+            let next_ltv = cur_ltv + delta
+            let next_stage = if delta > 0i64 && (cur_stage == "lead" || cur_stage == "trial") { "paid" } else { cur_stage }
+            let up: Vec<bsqlite.OwnedVal> = [
+                sql_int(next_ltv), sql_text(next_stage), sql_int(now_s),
+                sql_text(proj.clone()), sql_text(cid.clone()),
+            ]
+            let _ = d.exec_params(
+                "UPDATE fw_contacts SET ltv_cents = ?1, lifecycle_stage = ?2, updated_s = ?3 WHERE project_id = ?4 AND id = ?5",
+                up.view_of(),
+            )?
+            // Vote weights follow via trg_crm_fb_ltv_queue + crm_feedback_flush_ltv.
+            let _ = crm_append_timeline(mut d, proj.clone(), cid.clone(), "revenue", "${prov} ${status} ${amount_cents} ${cur_final}", "{\"external_event_id\":\"${ext_id}\"}", now_s)?
+            CrmRevenueEvent {
+                id: rev_id, project_id: proj, contact_id: cid, provider: prov,
+                external_event_id: ext_id, amount_cents: amount_cents, currency: cur_final,
+                status: status, created_s: now_s, idempotent_replay: false, contact_ltv_cents: next_ltv,
+            }
+        }
+    }?
 }
 
 pub fn enqueue_capi_outbox(
@@ -518,7 +535,7 @@ pub fn top_feedback_by_ltv(
     mut db: bsqlite.Database,
     project_id: str,
     limit: i64,
-) -> Vec<CrmFeedbackRanked> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+) -> Vec<CrmFeedbackRanked> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CrmError } {
     validate_crm_project(project_id)?
     let lim = if limit <= 0i64 { 20i64 } else if limit > 200i64 { 200i64 } else { limit }
     // A held writer lock only delays the deferred LTV copy; rank what is stored.

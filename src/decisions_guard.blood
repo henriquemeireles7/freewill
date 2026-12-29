@@ -315,24 +315,14 @@ pub fn update_decision_terms(
     payee_opt: Option<str>,
     now: i64,
 ) -> DecisionRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
-    if db.is_in_transaction() {
-        let (rec_opt, void_opt) = update_decision_terms_core(mut db, decision_id, title_opt, ctx_opt, amount_opt, payee_opt, now)?
-        match void_opt { .Some(e) => fail e, .None => () }
-        match rec_opt { .Some(r) => return r, .None => fail dec_err("db_error", "missing updated decision", "Retry update") }
-    }
-    let _ = try { db.exec("BEGIN IMMEDIATE")? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry update transaction") }
-    let res = try update_decision_terms_core(mut db, decision_id, title_opt, ctx_opt, amount_opt, payee_opt, now)
-    match res {
-        .Ok((rec_opt, void_opt)) => {
-            let _ = try { commit_or_rollback(mut db)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry update commit") }
-            match void_opt { .Some(e) => fail e, .None => () }
-            match rec_opt { .Some(r) => r, .None => fail dec_err("db_error", "missing updated decision", "Retry update") }
-        }
-        .Err(e) => {
-            let _ = try db.exec("ROLLBACK")
-            fail e
-        }
-    }
+    let tx = try { bloodkit.sqlite.tx_begin_scoped(mut db)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry update transaction") }
+    let committed = false
+    defer { if !committed { bloodkit.sqlite.tx_end_scoped_quiet(mut db, tx, false) } }
+    let (rec_opt, void_opt) = update_decision_terms_core(mut db, decision_id, title_opt, ctx_opt, amount_opt, payee_opt, now)?
+    try { bloodkit.sqlite.tx_end_scoped(mut db, tx, true)? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry update commit") }
+    committed = true
+    match void_opt { .Some(e) => fail e, .None => () }
+    match rec_opt { .Some(r) => r, .None => fail dec_err("db_error", "missing updated decision", "Retry update") }
 }
 
 pub fn find_open_decision_for_reproposal(
