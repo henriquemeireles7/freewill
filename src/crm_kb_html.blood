@@ -1,0 +1,329 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Public Help Center Static HTML & Safe Markdown Renderer (Zero JS / Zero CDN)
+// ---------------------------------------------------------------------------
+
+const KB_HELP_CSS: str = ":root{--bg:#fafaf9;--surface:#ffffff;--ink:#1c1917;--muted:#57534e;--border:#e7e5e4;--accent:#1d4ed8;--accent-soft:#eff6ff;--code:#f5f5f4}@media (prefers-color-scheme:dark){:root{--bg:#0c0a09;--surface:#1c1917;--ink:#f5f5f4;--muted:#a8a29e;--border:#292524;--accent:#60a5fa;--accent-soft:#172554;--code:#292524}}*{box-sizing:border-box}body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink);line-height:1.6}header{border-bottom:1px solid var(--border);background:var(--surface)}header .wrap{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:1rem 1.25rem}main{max-width:54rem;margin:0 auto;padding:2rem 1.25rem 4rem}.wrap{max-width:54rem;margin:0 auto}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}.brand{font-weight:700;color:var(--ink);font-size:1.05rem}.search{display:flex;gap:.5rem;margin:1.25rem 0 1.5rem}.search input{flex:1;padding:.65rem .9rem;border:1px solid var(--border);border-radius:.5rem;background:var(--surface);color:var(--ink);font-size:1rem}.search button{padding:.65rem 1.15rem;border:0;border-radius:.5rem;background:var(--accent);color:#fff;font-weight:600;cursor:pointer}.pills{display:flex;flex-wrap:wrap;gap:.5rem;margin:0 0 1.5rem}.pill{padding:.3rem .75rem;border:1px solid var(--border);border-radius:999px;font-size:.875rem;color:var(--ink);background:var(--surface)}.pill.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}.card{display:block;padding:1.1rem 1.25rem;margin:0 0 .85rem;border:1px solid var(--border);border-radius:.65rem;background:var(--surface);color:var(--ink)}.card h2{margin:0 0 .35rem;font-size:1.1rem;color:var(--accent)}.card p{margin:0;color:var(--muted);font-size:.95rem}.meta{font-size:.82rem;color:var(--muted);margin:.35rem 0 0}.prose{background:var(--surface);border:1px solid var(--border);border-radius:.75rem;padding:1.75rem}.prose h1,.prose h2,.prose h3{line-height:1.25;margin-top:1.5rem}.prose code{background:var(--code);padding:.12rem .35rem;border-radius:.25rem;font-size:.9em}.prose pre{background:var(--code);padding:1rem;border-radius:.5rem;overflow-x:auto}.prose pre code{background:transparent;padding:0}.empty{padding:2rem;text-align:center;color:var(--muted);border:1px dashed var(--border);border-radius:.65rem}.crumb{font-size:.88rem;color:var(--muted);margin-bottom:1rem}"
+
+@inline
+priv fn kb_is_html_special(b: u8) -> bool {
+    b == '&' || b == '<' || b == '>' || b == '"' || b == '\''
+}
+
+pub fn kb_html_escape_into(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if kb_is_html_special(b) {
+            if i > start { out.push_str(s[start..i].clone()) }
+            kb_push_escaped_byte(mut out, b)
+            start = i + 1u64
+        }
+    }
+    if start == 0u64 { out.push_str(s) }
+    else if start < n { out.push_str(s[start..n].clone()) }
+}
+
+pub fn kb_html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    kb_html_escape_into(mut out, s)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn kb_url_is_safe(raw: str) -> bool {
+    let u = ascii_lower(raw.trim())
+    if u.is_empty() { return false }
+    u.starts_with("https://") || u.starts_with("http://") || u.starts_with("/") || u.starts_with("#")
+}
+
+priv fn kb_find_byte(s: str, from: u64, needle: u8) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn kb_try_inline_link(mut out: std.bytes.Bytes, line: str, i: u64) -> Option<u64> {
+    let .Some(rb) = kb_find_byte(line, i + 1u64, ']') else { return .None }
+    if rb + 1u64 >= line.len() || line.byte(rb + 1u64) != '(' { return .None }
+    let .Some(rp) = kb_find_byte(line, rb + 2u64, ')') else { return .None }
+    let label = line[i + 1u64..rb].clone()
+    let href = line[rb + 2u64..rp].trim()
+    if !kb_url_is_safe(href) { return .None }
+    out.push_str("<a href=\"")
+    kb_html_escape_into(mut out, href)
+    out.push_str("\" rel=\"noopener noreferrer\">")
+    kb_html_escape_into(mut out, label)
+    out.push_str("</a>")
+    .Some(rp + 1u64)
+}
+
+priv fn kb_try_inline_code(mut out: std.bytes.Bytes, line: str, i: u64) -> Option<u64> {
+    let .Some(end) = kb_find_byte(line, i + 1u64, '`') else { return .None }
+    out.push_str("<code>")
+    kb_html_escape_into(mut out, line[i + 1u64..end].clone())
+    out.push_str("</code>")
+    .Some(end + 1u64)
+}
+
+priv fn kb_push_escaped_byte(mut out: std.bytes.Bytes, b: u8) {
+    if b == '&' { out.push_str("&amp;") }
+    else if b == '<' { out.push_str("&lt;") }
+    else if b == '>' { out.push_str("&gt;") }
+    else if b == '"' { out.push_str("&quot;") }
+    else if b == '\'' { out.push_str("&#39;") }
+    else { out.push_byte(b) }
+}
+
+priv fn kb_render_inline_md(mut out: std.bytes.Bytes, line: str) {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == '`' {
+            if kb_try_inline_code(mut out, line, i) is .Some(next) { i = next; continue }
+        } else if b == '[' {
+            if kb_try_inline_link(mut out, line, i) is .Some(next) { i = next; continue }
+        }
+        kb_push_escaped_byte(mut out, b)
+        i += 1u64
+    }
+}
+
+priv fn kb_close_list(mut out: std.bytes.Bytes, mut list_tag: str) {
+    if !list_tag.is_empty() {
+        out.push_str("</${list_tag}>")
+        list_tag = ""
+    }
+}
+
+priv fn kb_is_ordered_item(trimmed: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < trimmed.len() && trimmed.byte(i) >= '0' && trimmed.byte(i) <= '9' { i += 1u64 }
+    if i > 0u64 && i + 1u64 < trimmed.len() && trimmed.byte(i) == '.' && trimmed.byte(i + 1u64) == ' ' {
+        return .Some(i + 2u64)
+    }
+    .None
+}
+
+priv fn kb_render_md_line(mut out: std.bytes.Bytes, raw_line: str, mut in_code: bool, mut list_tag: str) {
+    let trimmed = raw_line.trim()
+    if trimmed.starts_with("```") {
+        kb_close_list(mut out, mut list_tag)
+        if in_code { out.push_str("</code></pre>") } else { out.push_str("<pre><code>") }
+        in_code = !in_code
+        return
+    }
+    if in_code {
+        kb_html_escape_into(mut out, raw_line)
+        out.push_byte('\n')
+        return
+    }
+    if trimmed.is_empty() { kb_close_list(mut out, mut list_tag); return }
+    if trimmed.starts_with("### ") {
+        kb_close_list(mut out, mut list_tag)
+        out.push_str("<h3>"); kb_render_inline_md(mut out, trimmed[4u64..trimmed.len()].clone()); out.push_str("</h3>")
+        return
+    }
+    if trimmed.starts_with("## ") {
+        kb_close_list(mut out, mut list_tag)
+        out.push_str("<h2>"); kb_render_inline_md(mut out, trimmed[3u64..trimmed.len()].clone()); out.push_str("</h2>")
+        return
+    }
+    if trimmed.starts_with("# ") {
+        kb_close_list(mut out, mut list_tag)
+        out.push_str("<h1>"); kb_render_inline_md(mut out, trimmed[2u64..trimmed.len()].clone()); out.push_str("</h1>")
+        return
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        if list_tag != "ul" { kb_close_list(mut out, mut list_tag); out.push_str("<ul>"); list_tag = "ul" }
+        out.push_str("<li>"); kb_render_inline_md(mut out, trimmed[2u64..trimmed.len()].clone()); out.push_str("</li>")
+        return
+    }
+    if kb_is_ordered_item(trimmed) is .Some(body_off) {
+        if list_tag != "ol" { kb_close_list(mut out, mut list_tag); out.push_str("<ol>"); list_tag = "ol" }
+        out.push_str("<li>"); kb_render_inline_md(mut out, trimmed[body_off..trimmed.len()].clone()); out.push_str("</li>")
+        return
+    }
+    kb_close_list(mut out, mut list_tag)
+    out.push_str("<p>"); kb_render_inline_md(mut out, trimmed); out.push_str("</p>")
+}
+
+pub fn kb_render_markdown(md: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(md.len() + 128u64)
+    let in_code = false
+    let list_tag = ""
+    for line in md.split("\n") {
+        kb_render_md_line(mut out, line, mut in_code, mut list_tag)
+    }
+    if in_code { out.push_str("</code></pre>") }
+    kb_close_list(mut out, mut list_tag)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn kb_wrap_html_page(page_title: str, brand_href: str, brand_label: str, body_html: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(KB_HELP_CSS.len() + body_html.len() + 320u64)
+    out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
+    kb_html_escape_into(mut out, page_title)
+    out.push_str("</title><style>")
+    out.push_str(KB_HELP_CSS)
+    out.push_str("</style></head><body><header><div class=\"wrap\"><a class=\"brand\" href=\"")
+    kb_html_escape_into(mut out, brand_href)
+    out.push_str("\">")
+    kb_html_escape_into(mut out, brand_label)
+    out.push_str("</a><nav aria-label=\"Help navigation\"><a href=\"/help\">All Help Centers</a></nav></div></header><main>")
+    out.push_str(body_html)
+    out.push_str("</main></body></html>")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn kb_render_root_index(mut db: bsqlite.Database) -> (u16, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let projects = kb_list_published_projects(mut db)?
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("<h1>Help Centers</h1>")
+    if projects.is_empty() {
+        out.push_str("<div class=\"empty\">No published Help Center articles yet.</div>")
+    } else {
+        for p in projects {
+            out.push_str("<a class=\"card\" href=\"/help/")
+            kb_html_escape_into(mut out, p.clone())
+            out.push_str("\"><h2>")
+            kb_html_escape_into(mut out, p)
+            out.push_str("</h2><p>Browse published guides and answers.</p></a>")
+        }
+    }
+    (200u16, kb_wrap_html_page("Help Center", "/help", "Freewill Help Center", std.bytes.Bytes.into_str_lossy(move out)))
+}
+
+priv fn kb_push_pills(mut out: std.bytes.Bytes, proj: str, cats: [str], active_cat: str) {
+    if cats.is_empty() { return }
+    out.push_str("<div class=\"pills\" role=\"navigation\" aria-label=\"Categories\"><a class=\"pill")
+    if active_cat.is_empty() { out.push_str(" active") }
+    out.push_str("\" href=\"/help/")
+    kb_html_escape_into(mut out, proj.clone())
+    out.push_str("\">All</a>")
+    for c in cats {
+        out.push_str("<a class=\"pill")
+        if c == active_cat { out.push_str(" active") }
+        out.push_str("\" href=\"/help/")
+        kb_html_escape_into(mut out, proj.clone())
+        out.push_str("?category=")
+        kb_html_escape_into(mut out, c.clone())
+        out.push_str("\">")
+        kb_html_escape_into(mut out, c)
+        out.push_str("</a>")
+    }
+    out.push_str("</div>")
+}
+
+priv fn kb_push_snippet_escaped(mut out: std.bytes.Bytes, body_md: str) {
+    let end = body_md.floor_char_boundary(std.num.min(body_md.len(), 160u64))
+    let slice = body_md[0u64..end].trim()
+    for i in 0u64..slice.len() {
+        let b = slice.byte(i)
+        if b == '\n' || b == '\r' || b == '#' || b == '`' {
+            out.push_byte(' ')
+        } else {
+            kb_push_escaped_byte(mut out, b)
+        }
+    }
+    if end < body_md.len() { out.push_str("...") }
+}
+
+priv fn kb_push_article_card(mut out: std.bytes.Bytes, proj: str, slug: str, title: str, cat: str, snippet: str, raw_snippet: bool, helpful: i64) {
+    out.push_str("<a class=\"card\" href=\"/help/")
+    kb_html_escape_into(mut out, proj)
+    out.push_str("/")
+    kb_html_escape_into(mut out, slug)
+    out.push_str("\"><h2>")
+    kb_html_escape_into(mut out, title)
+    out.push_str("</h2><p>")
+    if raw_snippet { kb_push_snippet_escaped(mut out, snippet) } else { kb_html_escape_into(mut out, snippet) }
+    out.push_str("</p><div class=\"meta\">")
+    kb_html_escape_into(mut out, cat)
+    out.push_str(" &middot; ${helpful} found helpful</div></a>")
+}
+
+priv fn kb_render_project_index(
+    mut db: bsqlite.Database,
+    proj: str,
+    query: str,
+    category: str,
+) -> (u16, str) needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let q = query.trim()
+    let cat = if category.trim().is_empty() { "" } else { kb_normalize_category(category) }
+    let cats = kb_list_categories(mut db, proj.clone())?
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("<h1>")
+    kb_html_escape_into(mut out, proj.clone())
+    out.push_str(" Help Center</h1><form class=\"search\" method=\"GET\" action=\"/help/")
+    kb_html_escape_into(mut out, proj.clone())
+    out.push_str("\"><input type=\"search\" name=\"q\" aria-label=\"Search articles\" placeholder=\"Search help articles...\" value=\"")
+    kb_html_escape_into(mut out, q.clone())
+    out.push_str("\"><button type=\"submit\">Search</button></form>")
+    kb_push_pills(mut out, proj.clone(), cats.view_of(), cat.clone())
+    if !q.is_empty() {
+        let hits = kb_search_articles(mut db, proj.clone(), q.clone(), 25i64)?
+        if hits.is_empty() {
+            out.push_str("<div class=\"empty\">No published articles matched your search.</div>")
+        } else {
+            for h in hits {
+                kb_push_article_card(mut out, proj.clone(), h.slug, h.title, h.category, h.snippet, false, h.helpful_count)
+            }
+        }
+    } else {
+        let cards = kb_list_published_cards(mut db, proj.clone(), cat, 50i64)?
+        if cards.is_empty() {
+            out.push_str("<div class=\"empty\">No published articles in this Help Center yet.</div>")
+        } else {
+            for a in cards {
+                kb_push_article_card(mut out, proj.clone(), a.slug, a.title, a.category, a.snippet_raw, true, a.helpful_count)
+            }
+        }
+    }
+    let html = kb_wrap_html_page("${proj} Help Center", "/help/${proj}", "${proj} Help Center", std.bytes.Bytes.into_str_lossy(move out))
+    (200u16, html)
+}
+
+priv fn kb_render_article_page(
+    mut db: bsqlite.Database,
+    proj: str,
+    slug: str,
+) -> (u16, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(a) = kb_get_published_article(mut db, proj.clone(), slug.clone())? else {
+        let body = "<div class=\"crumb\"><a href=\"/help/${kb_html_escape(proj.clone())}\">&larr; Back to Help Center</a></div><div class=\"empty\">Article not found.</div>"
+        return (404u16, kb_wrap_html_page("Not Found", "/help/${proj}", "${proj} Help Center", body))
+    }
+    let out = std.bytes.Bytes.with_capacity(a.body_md.len() + 512u64)
+    out.push_str("<div class=\"crumb\"><a href=\"/help/")
+    kb_html_escape_into(mut out, proj.clone())
+    out.push_str("\">&larr; Back to ")
+    kb_html_escape_into(mut out, proj.clone())
+    out.push_str(" Help Center</a> &middot; ")
+    kb_html_escape_into(mut out, a.category.clone())
+    out.push_str("</div><article class=\"prose\"><h1>")
+    kb_html_escape_into(mut out, a.title.clone())
+    out.push_str("</h1>")
+    out.push_str(kb_render_markdown(a.body_md))
+    out.push_str("<div class=\"meta\">Helpful: ${a.helpful_count} &middot; Not helpful: ${a.unhelpful_count}</div></article>")
+    (200u16, kb_wrap_html_page("${a.title} - ${proj} Help", "/help/${proj}", "${proj} Help Center", std.bytes.Bytes.into_str_lossy(move out)))
+}
+
+pub fn kb_render_help_html(
+    mut db: bsqlite.Database,
+    project_id: str,
+    slug: str,
+    query: str,
+    category: str,
+) -> (u16, str) needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    if proj.is_empty() { return kb_render_root_index(mut db)? }
+    if !is_valid_project_id(proj) {
+        return (400u16, kb_wrap_html_page("Invalid Help Center", "/help", "Freewill Help Center", "<div class=\"empty\">Invalid project identifier.</div>"))
+    }
+    let sl = slug.trim()
+    if sl.is_empty() { return kb_render_project_index(mut db, proj, query, category)? }
+    kb_render_article_page(mut db, proj, sl)?
+}

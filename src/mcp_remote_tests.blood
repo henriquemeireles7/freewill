@@ -250,9 +250,9 @@ test "sec-27: tools/list shows only the tools the token may call" {
         let (_r, tok_read) = create_mcp_token(mut db, "r", "crm:read", "eddy", 30i64, now / 1000i64)?
         let read_res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_read, mcp_rpc_req(1i64, "tools/list")), now)
         let read_tools = mcp_listed_tools(read_res.body)
-        assert read_tools.len() == 10u64
+        assert read_tools.len() == 11u64
         for name in read_tools { assert mcp_tool_scope(name) == MCP_SCOPE_CRM_READ }
-        let per_scope: Vec<(str, u64, u64)> = [("crm:write", MCP_SCOPE_CRM_WRITE, 24u64), ("ops:read", MCP_SCOPE_OPS_READ, 9u64), ("ops:write", MCP_SCOPE_OPS_WRITE, 5u64)]
+        let per_scope: Vec<(str, u64, u64)> = [("crm:write", MCP_SCOPE_CRM_WRITE, 26u64), ("ops:read", MCP_SCOPE_OPS_READ, 9u64), ("ops:write", MCP_SCOPE_OPS_WRITE, 5u64)]
         for (scope, bit, want) in per_scope {
             let (_s, tok_s) = create_mcp_token(mut db, scope, scope, "eddy", 30i64, now / 1000i64)?
             let listed = mcp_listed_tools(route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_s, mcp_rpc_req(3i64, "tools/list")), now).body)
@@ -275,7 +275,7 @@ test "sec-27: tools/list shows only the tools the token may call" {
             }
         }
         assert all_tools.len() == mapped
-        assert mapped == 48u64
+        assert mapped == 51u64
     }
 }
 

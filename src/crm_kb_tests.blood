@@ -1,0 +1,346 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 7 (Intercom): Knowledge Base, Help Center HTML & Draft Answer Tests
+// ---------------------------------------------------------------------------
+
+priv fn kb_upsert_code(mut crm: bsqlite.Database, inp: CrmKbArticleInput, now_s: i64) -> u16 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = kb_upsert_article(mut crm, inp, now_s)?
+        200u16
+    } catch {
+        CrmError { code, .. } => code
+        _ => 500u16
+    }
+}
+
+priv fn kb_vote_code(mut crm: bsqlite.Database, proj: str, key: str, helpful: bool) -> u16 needs { std.sys.Fs } {
+    try {
+        let _ = kb_vote_article(mut crm, proj, key, helpful)?
+        200u16
+    } catch {
+        CrmError { code, .. } => code
+        _ => 500u16
+    }
+}
+
+test "kb crud, project isolation, search ranking, and helpful/unhelpful votes" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_760_000_000i64
+
+        // Validation failures
+        assert kb_upsert_code(mut crm, CrmKbArticleInput { project_id: "", slug: "ok", title: "Ok" }, t0) == 400u16
+        assert kb_upsert_code(mut crm, CrmKbArticleInput { project_id: "eddy", slug: "!!!", title: "Ok" }, t0) == 400u16
+        assert kb_upsert_code(mut crm, CrmKbArticleInput { project_id: "eddy", slug: "ok", title: "" }, t0) == 400u16
+        assert kb_upsert_code(mut crm, CrmKbArticleInput { project_id: "eddy", slug: "ok", title: "Ok", status: "deleted" }, t0) == 400u16
+
+        // Upsert & update in place on same (project_id, slug)
+        let a1 = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "eddy", slug: "Export Video MP4", title: "How to export video to MP4",
+            body_md: "Use the Export menu and choose MP4 1080p.", category: "Video Editing",
+            tags_json: "export,mp4,render", status: "published",
+        }, t0)?
+        assert a1.slug == "export-video-mp4" && a1.category == "video-editing" && a1.status == "published"
+        let a1_upd = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "eddy", slug: "export-video-mp4", title: "Export video to MP4 and 4K",
+            body_md: "Open Export, pick MP4 1080p or 4K preset, then click Render.", category: "video-editing",
+            tags_json: "[\"export\",\"mp4\",\"4k\"]", status: "published",
+        }, t0 + 10i64)?
+        assert a1_upd.id == a1.id && a1_upd.updated_at == t0 + 10i64
+
+        // Second article (body mention only), draft article, and other-project article
+        let a2 = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "eddy", slug: "project-settings", title: "Workspace settings",
+            body_md: "You can configure default export bitrates here.", category: "settings", status: "published",
+        }, t0 + 20i64)?
+        let draft = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "eddy", slug: "secret-draft", title: "Export roadmap internal draft",
+            body_md: "Unpublished export plans.", status: "draft",
+        }, t0 + 30i64)?
+        let _other = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "stucky", slug: "export-video-mp4", title: "Stucky export guide",
+            body_md: "Stucky export steps.", status: "published",
+        }, t0 + 40i64)?
+
+        // Voting works atomically on published articles, rejected on draft/cross-project
+        let v1 = kb_vote_article(mut crm, "eddy", a1.slug.clone(), true)?
+        assert v1.helpful_count == 1i64 && v1.unhelpful_count == 0i64
+        let v2 = kb_vote_article(mut crm, "eddy", a1.id.clone(), false)?
+        assert v2.helpful_count == 1i64 && v2.unhelpful_count == 1i64
+        assert kb_vote_code(mut crm, "eddy", draft.slug.clone(), true) == 404u16
+        assert kb_vote_code(mut crm, "stucky", a2.id.clone(), true) == 404u16
+
+        // Search ranks title+tags match above body-only match, excludes drafts & other projects
+        let hits = kb_search_articles(mut crm, "eddy", "export mp4", 10i64)?
+        assert hits.len() == 2u64
+        assert hits[0u64].slug == "export-video-mp4"
+        assert hits[1u64].slug == "project-settings"
+        assert hits[0u64].score > hits[1u64].score
+        assert !hits[0u64].snippet.is_empty()
+
+        // List with filters + project isolation
+        assert kb_list_articles(mut crm, "eddy", "", "", 50i64, 0i64)?.len() == 3u64
+        assert kb_list_articles(mut crm, "eddy", "published", "", 50i64, 0i64)?.len() == 2u64
+        assert kb_list_articles(mut crm, "stucky", "published", "", 50i64, 0i64)?.len() == 1u64
+    }
+}
+
+test "help center html: XSS escaping, safe markdown links, dark/light CSS, and draft hiding" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cache = ServerCache {}
+        let t0: i64 = 1_760_000_000i64
+
+        let _pub = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "eddy", slug: "xss-test",
+            title: "Guide <script>alert(1)</script> & Tips",
+            body_md: "# Heading <img src=x onerror=alert(1)>\n\n- Safe [Docs](https://example.com/docs)\n- Bad [Click](javascript:alert(1))\n- Inline `<script>x</script>`\n\n```\n<b>raw</b>\n```",
+            category: "security", status: "published",
+        }, t0)?
+        let _hid = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "eddy", slug: "internal-draft",
+            title: "TOP_SECRET_DRAFT_TITLE", body_md: "TOP_SECRET_DRAFT_BODY",
+            category: "internal", status: "draft",
+        }, t0)?
+
+        // Root /help lists published projects
+        let root = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/help", query: "" }, t0 * 1000i64)
+        assert root.status == 200u16 && root.content_type.contains("text/html")
+        assert root.body.contains("/help/eddy")
+        assert root.body.contains("prefers-color-scheme:dark")
+
+        // Project /help/eddy escapes XSS and hides drafts
+        let idx = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/help/eddy", query: "" }, t0 * 1000i64)
+        assert idx.status == 200u16
+        assert !idx.body.contains("<script>")
+        assert idx.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+        assert !idx.body.contains("TOP_SECRET_DRAFT_TITLE")
+
+        // Article /help/eddy/xss-test escapes raw HTML and blocks javascript: links
+        let art = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/help/eddy/xss-test", query: "" }, t0 * 1000i64)
+        assert art.status == 200u16
+        assert !art.body.contains("<script>")
+        assert !art.body.contains("<img src=x")
+        assert !art.body.contains("href=\"javascript:")
+        assert art.body.contains("href=\"https://example.com/docs\"")
+        assert art.body.contains("<code>&lt;script&gt;x&lt;/script&gt;</code>")
+        assert art.body.contains("<pre><code>&lt;b&gt;raw&lt;/b&gt;")
+
+        // Draft slug returns 404 and leaks nothing
+        let draft_res = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/help/eddy/internal-draft", query: "" }, t0 * 1000i64)
+        assert draft_res.status == 404u16
+        assert !draft_res.body.contains("TOP_SECRET_DRAFT_BODY")
+    }
+}
+
+test "kb ticket answer drafts: grounded citations, Four-Stops money lock, zero PII in ops.db, zero auto-send" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_760_000_000i64
+
+        let _k1 = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "eddy", slug: "refund-policy", title: "Refund and Billing Policy",
+            body_md: "Refund requests within 14 days are reviewed by our billing team.",
+            category: "billing", tags_json: "refund,billing,charge", status: "published",
+        }, t0)?
+        let _k2 = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "eddy", slug: "reset-password", title: "Reset your password",
+            body_md: "Click Forgot Password on the login screen to receive a reset link.",
+            category: "account", tags_json: "login,password", status: "published",
+        }, t0)?
+
+        let cid = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", full_name: "Maria PrivateName", email: "maria.secret@private.example",
+        }, t0)?.id
+
+        // 1. Refund ticket -> money_gated: true, auto_send_allowed: false, ops.db has APPROVAL & zero PII
+        let t_ref = open_ticket(mut crm, CrmTicketInput {
+            project_id: "eddy", contact_id: cid.clone(), channel: "email",
+            subject: "Please refund my duplicate charge for maria.secret@private.example",
+            body_text: "I was billed twice on my credit card, please issue a refund.",
+            category: "billing",
+        }, t0)?
+        let msgs_before = row_i64(crm.query("SELECT COUNT(*) FROM fw_messages WHERE direction = 'outbound'")?.rows[0u64], 0u64)
+        let d_ref = kb_draft_ticket_answer(mut ops, mut crm, "eddy", t_ref.id.clone(), true, t0 + 5i64)?
+        assert d_ref.intent == "refund"
+        assert d_ref.money_gated
+        assert !d_ref.auto_send_allowed
+        assert d_ref.status == "pending_review"
+        assert d_ref.draft_body.contains("/help/eddy/refund-policy")
+        assert d_ref.draft_body.contains("FOUR-STOPS")
+        assert !d_ref.draft_body.contains("maria.secret@private.example")
+        assert !d_ref.draft_body.contains("Maria PrivateName")
+        assert !d_ref.decision_id.is_empty()
+
+        // Verify ops.db approval + decision contain ZERO customer PII (P-01)
+        let dec = fetch_decision(mut ops, d_ref.decision_id.clone())?
+        assert dec.format == "APPROVAL" && dec.bucket == "APPROVALS" && !dec.approval_id.is_empty()
+        assert !dec.title.contains("maria.secret") && !dec.context.contains("maria.secret")
+        assert !dec.title.contains("Maria") && !dec.context.contains("Maria")
+
+        // Verify ZERO outbound messages were sent
+        let msgs_after = row_i64(crm.query("SELECT COUNT(*) FROM fw_messages WHERE direction = 'outbound'")?.rows[0u64], 0u64)
+        assert msgs_after == msgs_before
+
+        // 2. Non-billing login ticket -> money_gated: false, still pending_review & auto_send_allowed: false
+        let cid2 = upsert_contact(mut crm, CrmContactInput {
+            project_id: "eddy", full_name: "Lucas Silva", email: "lucas@example.com",
+        }, t0)?.id
+        let t_acc = open_ticket(mut crm, CrmTicketInput {
+            project_id: "eddy", contact_id: cid2, channel: "email",
+            subject: "Cannot login forgot password", body_text: "How do I reset my password?",
+            category: "account",
+        }, t0)?
+        let d_acc = kb_draft_ticket_answer(mut ops, mut crm, "eddy", t_acc.id.clone(), false, t0 + 10i64)?
+        assert d_acc.intent == "account"
+        assert !d_acc.money_gated && !d_acc.auto_send_allowed
+        assert d_acc.status == "pending_review"
+        assert d_acc.decision_id.is_empty()
+        assert d_acc.draft_body.contains("/help/eddy/reset-password")
+        assert kb_list_drafts(mut crm, "eddy", t_ref.id.clone(), 10i64)?.len() == 1u64
+    }
+}
+
+test "kb http api and remote mcp scopes enforce project_id and crm:read vs crm:write" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let now_s = now / 1000i64
+
+        // Missing project_id -> 400 project_required on all 3 KB write routes (P-02)
+        for path in ["/api/crm/kb/articles", "/api/crm/kb/vote", "/api/crm/kb/draft"] {
+            let r = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+                method: "POST", path: path.clone(), query: "", body: "{\"slug\":\"a\",\"title\":\"A\"}",
+            }, now)
+            assert r.status == 400u16 && json_get_str(r.body, "error_code", "") == "project_required"
+        }
+
+        // HTTP upsert, search, vote
+        let up = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/kb/articles", query: "",
+            body: "{\"project_id\":\"eddy\",\"slug\":\"getting-started\",\"title\":\"Getting Started\",\"body_md\":\"Quick onboarding guide.\",\"status\":\"published\"}",
+        }, now)
+        assert up.status == 200u16 && json_get_str(up.body, "slug", "") == "getting-started"
+
+        let srch = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "GET", path: "/api/crm/kb/search", query: "project_id=eddy&q=onboarding",
+        }, now)
+        assert srch.status == 200u16 && json_get_i64(srch.body, "count", 0i64) == 1i64
+
+        let vt = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/kb/vote", query: "",
+            body: "{\"project_id\":\"eddy\",\"slug\":\"getting-started\",\"helpful\":true}",
+        }, now)
+        assert vt.status == 200u16 && json_get_i64(vt.body, "helpful_count", 0i64) == 1i64
+
+        // Remote MCP scopes: crm:read allows crm_kb_search, denies crm_kb_upsert & crm_kb_draft_answer
+        let (_ir, tok_read) = create_mcp_token(mut ops, "kb-r", "crm:read", "eddy", 30i64, now_s)?
+        let (_iw, tok_write) = create_mcp_token(mut ops, "kb-w", "crm:write", "eddy", 30i64, now_s)?
+
+        let r_ok = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/mcp", query: "", auth_header: "Bearer ${tok_read}", content_type: "application/json",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"freewill.crm_kb_search\",\"arguments\":{\"project_id\":\"eddy\",\"q\":\"onboarding\"}}}",
+        }, now)
+        assert r_ok.status == 200u16 && r_ok.body.contains("getting-started") && !r_ok.body.contains("-32003")
+
+        let r_deny = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/mcp", query: "", auth_header: "Bearer ${tok_read}", content_type: "application/json",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"freewill.crm_kb_upsert\",\"arguments\":{\"project_id\":\"eddy\",\"slug\":\"x\",\"title\":\"X\"}}}",
+        }, now)
+        assert r_deny.status == 200u16 && r_deny.body.contains("-32003")
+
+        let w_ok = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/mcp", query: "", auth_header: "Bearer ${tok_write}", content_type: "application/json",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"freewill.crm_kb_upsert\",\"arguments\":{\"project_id\":\"eddy\",\"slug\":\"via-mcp\",\"title\":\"Via MCP\",\"body_md\":\"Created via remote MCP.\",\"status\":\"published\"}}}",
+        }, now)
+        assert w_ok.status == 200u16 && w_ok.body.contains("via-mcp") && !w_ok.body.contains("-32003")
+    }
+}
+
+priv fn kb_bench_median(mut xs: Vec<f64>) -> f64 {
+    for i in 1u64..xs.len() {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            let tmp = xs[j]
+            xs[j] = xs[j - 1u64]
+            xs[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+    xs[xs.len() / 2u64]
+}
+
+@tag("bench")
+test "kb speed bench: 7-run median search + help html render over 500 articles" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_760_000_000i64
+
+        let _ = crm.exec("BEGIN IMMEDIATE")?
+        for i in 0i64..500i64 {
+            let cat = if (i % 4i64) == 0i64 { "billing" } else if (i % 4i64) == 1i64 { "video" } else if (i % 4i64) == 2i64 { "account" } else { "api" }
+            let extra = if (i % 25i64) == 0i64 { "refund invoice chargeback policy" } else { "general workflow guide troubleshooting" }
+            let body = "# Guide ${i}\n\nFollow these steps for ${cat} ${extra}.\n\n- Step one\n- Step two with `code_${i}` and [docs](https://example.com/${i})\n\nDetailed documentation paragraph repeating context for realistic article sizing across 500 articles."
+            let p: Vec<bsqlite.OwnedVal> = [
+                sql_text("kba_bench_${i}"), sql_text("eddy"), sql_text("guide-${i}"),
+                sql_text("Help Guide ${i} for ${cat}"), sql_text(body), sql_text(cat),
+                sql_text("[\"${cat}\",\"guide\"]"), sql_text("published"),
+                sql_int(i % 10i64), sql_int(0i64), sql_int(t0 + i), sql_int(t0 + i),
+            ]
+            let _ = crm.exec_params(
+                "INSERT INTO fw_kb_articles (id, project_id, slug, title, body_md, category, tags_json, status, helpful_count, unhelpful_count, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                p.view_of(),
+            )?
+        }
+        let _ = crm.exec("COMMIT")?
+
+        let search_ms: Vec<f64> = []
+        let render_idx_ms: Vec<f64> = []
+        let render_art_ms: Vec<f64> = []
+
+        for _ in 0i64..7i64 {
+            let s0 = std.sys.Clock.wall().ns
+            for _ in 0i64..5i64 {
+                let hits = kb_search_articles(mut crm, "eddy", "refund invoice policy", 10i64)?
+                assert !hits.is_empty()
+            }
+            let s_ns = std.num.max(1i64, std.sys.Clock.wall().ns - s0)
+            search_ms.push(s_ns.to_f64() / 5_000_000.0)
+
+            let r0 = std.sys.Clock.wall().ns
+            for _ in 0i64..5i64 {
+                let (st, html) = kb_render_help_html(mut crm, "eddy", "", "", "")?
+                assert st == 200u16 && !html.is_empty()
+            }
+            let r_ns = std.num.max(1i64, std.sys.Clock.wall().ns - r0)
+            render_idx_ms.push(r_ns.to_f64() / 5_000_000.0)
+
+            let a0 = std.sys.Clock.wall().ns
+            for _ in 0i64..20i64 {
+                let (st, html) = kb_render_help_html(mut crm, "eddy", "guide-0", "", "")?
+                assert st == 200u16 && !html.is_empty()
+            }
+            let a_ns = std.num.max(1i64, std.sys.Clock.wall().ns - a0)
+            render_art_ms.push(a_ns.to_f64() / 20_000_000.0)
+        }
+
+        let ms_s = round4(kb_bench_median(mut search_ms))
+        let ms_i = round4(kb_bench_median(mut render_idx_ms))
+        let ms_a = round4(kb_bench_median(mut render_art_ms))
+        std.sys.Stdio.eprintln("BENCH_KB_500 search_ms=${ms_s} render_index_ms=${ms_i} render_article_ms=${ms_a}")
+        assert ms_s > 0.0 && ms_i > 0.0 && ms_a > 0.0
+    }
+}

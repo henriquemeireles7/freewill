@@ -1,0 +1,718 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 7 (Intercom): Markdown Knowledge Base & Four-Stops-Gated Answer Drafts
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CrmKbArticle {
+    pub id: str
+    pub project_id: str
+    pub slug: str
+    pub title: str
+    pub body_md: str = ""
+    pub category: str = "general"
+    pub tags_json: str = "[]"
+    pub status: str = "draft"
+    pub helpful_count: i64 = 0i64
+    pub unhelpful_count: i64 = 0i64
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmKbArticleInput {
+    pub project_id: str = ""
+    pub slug: str = ""
+    pub title: str = ""
+    pub body_md: str = ""
+    pub category: str = ""
+    pub tags_json: str = ""
+    pub status: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmKbSearchHit {
+    pub id: str
+    pub project_id: str
+    pub slug: str
+    pub title: str
+    pub category: str = "general"
+    pub snippet: str = ""
+    pub score: f64 = 0.0
+    pub helpful_count: i64 = 0i64
+    pub unhelpful_count: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmKbDraft {
+    pub id: str
+    pub project_id: str
+    pub ticket_id: str
+    pub article_ids_json: str = "[]"
+    pub draft_body: str = ""
+    pub intent: str = "general"
+    pub money_gated: bool = false
+    pub auto_send_allowed: bool = false
+    pub decision_id: str = ""
+    pub status: str = "pending_review"
+    pub created_at: i64 = 0i64
+}
+
+const KB_ARTICLE_COLS: str = "id, project_id, slug, title, body_md, category, tags_json, status, helpful_count, unhelpful_count, created_at, updated_at"
+const KB_DRAFT_COLS: str = "id, project_id, ticket_id, article_ids_json, draft_body, intent, money_gated, decision_id, status, created_at"
+
+// ---------------------------------------------------------------------------
+// Schema (Idempotent Migration Called From open_crm_store)
+// ---------------------------------------------------------------------------
+
+pub fn init_crm_kb_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_kb_articles','fw_kb_drafts')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 2i64 {
+        return
+    }
+    let ddl = """
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS fw_kb_articles (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body_md TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT 'general',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'draft',
+            helpful_count INTEGER NOT NULL DEFAULT 0,
+            unhelpful_count INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (project_id, slug)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_kb_articles_proj_status ON fw_kb_articles(project_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_crm_kb_articles_proj_cat ON fw_kb_articles(project_id, status, category, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS fw_kb_drafts (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            article_ids_json TEXT NOT NULL DEFAULT '[]',
+            draft_body TEXT NOT NULL DEFAULT '',
+            intent TEXT NOT NULL DEFAULT 'general',
+            money_gated INTEGER NOT NULL DEFAULT 0,
+            decision_id TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending_review',
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_kb_drafts_ticket ON fw_kb_drafts(project_id, ticket_id, created_at DESC);
+        COMMIT;
+    """
+    let _ = db.exec(ddl)?
+}
+
+// ---------------------------------------------------------------------------
+// Validation, Normalization & Row Mappers
+// ---------------------------------------------------------------------------
+
+pub fn kb_validate_status(raw: str) -> str fails { CrmError } {
+    let s = ascii_lower(raw.trim())
+    if s.is_empty() { return "draft" }
+    if s == "draft" || s == "published" || s == "archived" { return s }
+    fail crm_err("invalid article status: ${raw} (expected draft|published|archived)")
+}
+
+priv fn is_slug_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+pub fn kb_normalize_slug(raw: str) -> str fails { CrmError } {
+    let lo = ascii_lower(crm_clean_text(raw, 96u64))
+    let out = std.bytes.Bytes.with_capacity(lo.len())
+    let prev_dash = false
+    for i in 0u64..lo.len() {
+        let b = lo.byte(i)
+        if is_slug_alnum(b) || b == '_' {
+            out.push_byte(b)
+            prev_dash = false
+        } else if (b == '-' || b == ' ') && !prev_dash && !out.is_empty() {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let slug = std.bytes.Bytes.into_str_lossy(move out)
+    let cut = slug.len()
+    while cut > 0u64 && slug.byte(cut - 1u64) == '-' { cut -= 1u64 }
+    let clean = slug[0u64..cut].clone()
+    if clean.is_empty() || !is_slug_alnum(clean.byte(0u64)) {
+        fail crm_err("slug must contain alphanumeric characters")
+    }
+    clean
+}
+
+pub fn kb_normalize_category(raw: str) -> str {
+    let s = ascii_lower(crm_clean_text(raw, 64u64))
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_slug_alnum(b) || b == '-' || b == '_' {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('-')
+        }
+    }
+    let cat = std.bytes.Bytes.into_str_lossy(move out)
+    if cat.is_empty() { "general" } else { cat }
+}
+
+priv fn kb_encode_str_array(items: [str]) -> str {
+    let w = std.json.Writer.with_capacity(items.len() * 16u64 + 8u64)
+    w.begin_array()
+    for it in items { w.str(it) }
+    w.end_array()
+    w.finish()
+}
+
+priv fn kb_clean_tags_json(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "[]" }
+    let tags: Vec<str> = []
+    if t.starts_with("[") {
+        let parsed: Vec<str> = try { std.json.decode<Vec<str>>(t)? } catch { _ => [] }
+        for it in parsed {
+            let c = ascii_lower(crm_clean_text(it, 48u64))
+            if !c.is_empty() && !tags.contains(c) { tags.push(c) }
+        }
+        return kb_encode_str_array(tags.view_of())
+    }
+    for part in t.split(",") {
+        let c = ascii_lower(crm_clean_text(part, 48u64))
+        if !c.is_empty() && !tags.contains(c) { tags.push(c) }
+    }
+    kb_encode_str_array(tags.view_of())
+}
+
+priv fn kb_redact_secrets(text: str) -> str {
+    if !clot.lib.redact.has_secret(text) { return text.clone() }
+    clot.lib.redact.redact(text)
+}
+
+priv fn kb_article_from_row(r: bsqlite.OutRow) -> CrmKbArticle {
+    CrmKbArticle {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), slug: row_str(r, 2u64),
+        title: row_str(r, 3u64), body_md: row_str(r, 4u64), category: row_str(r, 5u64),
+        tags_json: row_str(r, 6u64), status: row_str(r, 7u64),
+        helpful_count: row_i64(r, 8u64), unhelpful_count: row_i64(r, 9u64),
+        created_at: row_i64(r, 10u64), updated_at: row_i64(r, 11u64),
+    }
+}
+
+priv fn kb_draft_from_row(r: bsqlite.OutRow) -> CrmKbDraft {
+    CrmKbDraft {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), ticket_id: row_str(r, 2u64),
+        article_ids_json: row_str(r, 3u64), draft_body: row_str(r, 4u64), intent: row_str(r, 5u64),
+        money_gated: row_i64(r, 6u64) != 0i64, auto_send_allowed: false,
+        decision_id: row_str(r, 7u64), status: row_str(r, 8u64), created_at: row_i64(r, 9u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRUD & Voting Operations
+// ---------------------------------------------------------------------------
+
+pub fn kb_upsert_article(
+    mut db: bsqlite.Database,
+    inp: CrmKbArticleInput,
+    now_s: i64,
+) -> CrmKbArticle needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = inp.project_id.trim()
+    validate_crm_project(proj)?
+    let slug = kb_normalize_slug(inp.slug)?
+    let title = kb_redact_secrets(crm_clean_text(inp.title, 200u64))
+    if title.is_empty() { fail crm_err("article title is required") }
+    let body_md = kb_redact_secrets(crm_clean_text(inp.body_md, 65_536u64))
+    let cat = kb_normalize_category(inp.category)
+    let tags = kb_clean_tags_json(inp.tags_json)
+    let status = kb_validate_status(inp.status)?
+    let id = make_id("kba")
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(id), sql_text(proj.clone()), sql_text(slug.clone()), sql_text(title),
+        sql_text(body_md), sql_text(cat), sql_text(tags), sql_text(status),
+        sql_int(now_s), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_kb_articles (id, project_id, slug, title, body_md, category, tags_json, status, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(project_id, slug) DO UPDATE SET title=excluded.title, body_md=excluded.body_md, category=excluded.category, tags_json=excluded.tags_json, status=excluded.status, updated_at=excluded.updated_at",
+        p.view_of(),
+    )?
+    kb_get_article(mut db, proj, slug)?
+}
+
+pub fn kb_get_article(
+    mut db: bsqlite.Database,
+    project_id: str,
+    slug_or_id: str,
+) -> CrmKbArticle needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let key = slug_or_id.trim()
+    if key.is_empty() { fail crm_err("slug or article_id is required") }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(key.clone()), sql_text(ascii_lower(key))]
+    let rs = db.query_params(
+        "SELECT ${KB_ARTICLE_COLS} FROM fw_kb_articles WHERE project_id = ?1 AND (id = ?2 OR slug = ?3) LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "kb article not found") }
+    kb_article_from_row(rs.rows[0u64])
+}
+
+pub fn kb_get_published_article(
+    mut db: bsqlite.Database,
+    project_id: str,
+    slug: str,
+) -> Option<CrmKbArticle> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let proj = project_id.trim()
+    let sl = ascii_lower(slug.trim())
+    if !is_valid_project_id(proj) || sl.is_empty() { return .None }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(sl)]
+    let rs = db.query_params(
+        "SELECT ${KB_ARTICLE_COLS} FROM fw_kb_articles WHERE project_id = ?1 AND slug = ?2 AND status = 'published' LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(kb_article_from_row(rs.rows[0u64])) }
+}
+
+pub fn kb_list_articles(
+    mut db: bsqlite.Database,
+    project_id: str,
+    status_filter: str,
+    category_filter: str,
+    limit: i64,
+    offset: i64,
+) -> Vec<CrmKbArticle> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let st = if status_filter.trim().is_empty() { "" } else { kb_validate_status(status_filter)? }
+    let cat = if category_filter.trim().is_empty() { "" } else { kb_normalize_category(category_filter) }
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let off = if offset < 0i64 { 0i64 } else { offset }
+    let rs = kb_query_articles_indexed(mut db, proj, st, cat, lim, off)?
+    let out: Vec<CrmKbArticle> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(kb_article_from_row(r)) }
+    out
+}
+
+priv fn kb_query_articles_indexed(
+    mut db: bsqlite.Database,
+    proj: str,
+    st: str,
+    cat: str,
+    lim: i64,
+    off: i64,
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !st.is_empty() && !cat.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(st), sql_text(cat), sql_int(lim), sql_int(off)]
+        return db.query_params("SELECT ${KB_ARTICLE_COLS} FROM fw_kb_articles WHERE project_id = ?1 AND status = ?2 AND category = ?3 ORDER BY updated_at DESC LIMIT ?4 OFFSET ?5", p.view_of())?
+    }
+    if !st.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(st), sql_int(lim), sql_int(off)]
+        return db.query_params("SELECT ${KB_ARTICLE_COLS} FROM fw_kb_articles WHERE project_id = ?1 AND status = ?2 ORDER BY updated_at DESC LIMIT ?3 OFFSET ?4", p.view_of())?
+    }
+    if !cat.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cat), sql_int(lim), sql_int(off)]
+        return db.query_params("SELECT ${KB_ARTICLE_COLS} FROM fw_kb_articles WHERE project_id = ?1 AND category = ?2 ORDER BY updated_at DESC LIMIT ?3 OFFSET ?4", p.view_of())?
+    }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(lim), sql_int(off)]
+    db.query_params("SELECT ${KB_ARTICLE_COLS} FROM fw_kb_articles WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT ?2 OFFSET ?3", p.view_of())?
+}
+
+pub struct CrmKbCardSummary {
+    pub slug: str
+    pub title: str
+    pub category: str
+    pub snippet_raw: str
+    pub helpful_count: i64
+}
+
+pub fn kb_list_published_cards(
+    mut db: bsqlite.Database,
+    project_id: str,
+    category: str,
+    limit: i64,
+) -> Vec<CrmKbCardSummary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let rs = if category.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_int(lim)]
+        db.query_params("SELECT slug, title, category, SUBSTR(body_md, 1, 168), helpful_count FROM fw_kb_articles WHERE project_id = ?1 AND status = 'published' ORDER BY updated_at DESC LIMIT ?2", p.view_of())?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(category), sql_int(lim)]
+        db.query_params("SELECT slug, title, category, SUBSTR(body_md, 1, 168), helpful_count FROM fw_kb_articles WHERE project_id = ?1 AND status = 'published' AND category = ?2 ORDER BY updated_at DESC LIMIT ?3", p.view_of())?
+    }
+    let out: Vec<CrmKbCardSummary> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(CrmKbCardSummary {
+            slug: row_str(r, 0u64), title: row_str(r, 1u64), category: row_str(r, 2u64),
+            snippet_raw: row_str(r, 3u64), helpful_count: row_i64(r, 4u64),
+        })
+    }
+    out
+}
+
+pub fn kb_list_published_projects(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT DISTINCT project_id FROM fw_kb_articles WHERE status = 'published' ORDER BY project_id ASC LIMIT 100")?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(row_str(r, 0u64)) }
+    out
+}
+
+pub fn kb_list_categories(mut db: bsqlite.Database, project_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim())]
+    let rs = db.query_params(
+        "SELECT DISTINCT category FROM fw_kb_articles WHERE project_id = ?1 AND status = 'published' ORDER BY category ASC LIMIT 50",
+        p.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(row_str(r, 0u64)) }
+    out
+}
+
+pub fn kb_vote_article(
+    mut db: bsqlite.Database,
+    project_id: str,
+    slug_or_id: str,
+    helpful: bool,
+) -> CrmKbArticle needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let key = slug_or_id.trim()
+    if key.is_empty() { fail crm_err("slug or article_id is required") }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(key.clone()), sql_text(ascii_lower(key))]
+    let sql = if helpful {
+        "UPDATE fw_kb_articles SET helpful_count = helpful_count + 1 WHERE project_id = ?1 AND status = 'published' AND (id = ?2 OR slug = ?3)"
+    } else {
+        "UPDATE fw_kb_articles SET unhelpful_count = unhelpful_count + 1 WHERE project_id = ?1 AND status = 'published' AND (id = ?2 OR slug = ?3)"
+    }
+    let changed = db.exec_params(sql, p.view_of())?
+    if changed == 0i64 { fail crm_err_code(404u16, "published kb article not found") }
+    kb_get_article(mut db, project_id, slug_or_id)?
+}
+
+// ---------------------------------------------------------------------------
+// Token-Scored Knowledge Base Search (Published Articles Only)
+// ---------------------------------------------------------------------------
+
+priv fn kb_tokenize_query(q: str) -> Vec<str> {
+    let lo = ascii_lower(q.trim())
+    let tokens: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= lo.len() {
+        let is_sep = i == lo.len() || !is_slug_alnum(lo.byte(i))
+        if is_sep {
+            if i > start + 1u64 {
+                let tok = lo[start..i].clone()
+                if !tokens.contains(tok) && tokens.len() < 12u64 { tokens.push(tok) }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    tokens
+}
+
+@inline
+priv fn kb_ascii_lo_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn kb_find_ci(hay: str, needle_lo: str) -> Option<u64> {
+    let nlen = needle_lo.len()
+    let hlen = hay.len()
+    if nlen == 0u64 || nlen > hlen { return .None }
+    let lim = hlen - nlen + 1u64
+    let first = needle_lo.byte(0u64)
+    for i in 0u64..lim {
+        if kb_ascii_lo_byte(hay.byte(i)) != first { continue }
+        let matched = true
+        for j in 1u64..nlen {
+            if kb_ascii_lo_byte(hay.byte(i + j)) != needle_lo.byte(j) { matched = false; break }
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+@inline
+priv fn kb_contains_ci(hay: str, needle_lo: str) -> bool {
+    kb_find_ci(hay, needle_lo) is .Some(_)
+}
+
+pub fn kb_clean_snippet_slice(body_md: str, raw_start: u64, max_bytes: u64) -> str {
+    let start = body_md.floor_char_boundary(raw_start)
+    let end = body_md.floor_char_boundary(std.num.min(body_md.len(), start + max_bytes))
+    let slice = body_md[start..end].trim()
+    let out = std.bytes.Bytes.with_capacity(slice.len() + 8u64)
+    if start > 0u64 { out.push_str("...") }
+    for i in 0u64..slice.len() {
+        let b = slice.byte(i)
+        out.push_byte(if b == '\n' || b == '\r' || b == '#' || b == '`' { ' ' } else { b })
+    }
+    if end < body_md.len() { out.push_str("...") }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+priv fn kb_make_snippet(body_md: str, tokens: [str]) -> str {
+    let pos: u64 = 0u64
+    for tok in tokens {
+        if kb_find_ci(body_md, tok) is .Some(p) {
+            pos = if p > 40u64 { p - 40u64 } else { 0u64 }
+            break
+        }
+    }
+    kb_clean_snippet_slice(body_md, pos, 180u64)
+}
+
+priv fn kb_score_fields(title: str, body_md: str, cat: str, tags: str, helpful: i64, unhelpful: i64, q_lo: str, tokens: [str]) -> f64 {
+    let score: f64 = 0.0
+    if q_lo.len() >= 3u64 {
+        if kb_contains_ci(title, q_lo) { score += 8.0 }
+        if kb_contains_ci(body_md, q_lo) { score += 2.5 }
+    }
+    for tok in tokens {
+        if kb_contains_ci(title, tok) { score += 4.0 }
+        if kb_contains_ci(cat, tok) || kb_contains_ci(tags, tok) { score += 2.5 }
+        if kb_contains_ci(body_md, tok) { score += 1.5 }
+    }
+    if score <= 0.0 { return 0.0 }
+    round4(score + helpful.to_f64() / (helpful + unhelpful + 5i64).to_f64())
+}
+
+priv struct KbScoredRow {
+    pub row_idx: u64
+    pub score: f64
+    pub helpful: i64
+    pub updated_at: i64
+}
+
+priv fn kb_scored_better(a: KbScoredRow, b: KbScoredRow) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.helpful != b.helpful { return a.helpful > b.helpful }
+    a.updated_at > b.updated_at
+}
+
+priv fn kb_insert_top_k(mut top: Vec<KbScoredRow>, move cand: KbScoredRow, cap: u64) {
+    if top.len() >= cap && !kb_scored_better(cand, top[top.len() - 1u64]) { return }
+    if top.len() < cap {
+        top.push(move cand)
+    } else {
+        top[cap - 1u64] = move cand
+    }
+    let j = top.len() - 1u64
+    while j > 0u64 && kb_scored_better(top[j], top[j - 1u64]) {
+        let tmp = top[j].clone()
+        top[j] = top[j - 1u64].clone()
+        top[j - 1u64] = move tmp
+        j -= 1u64
+    }
+}
+
+priv fn kb_fetch_search_candidates(
+    mut db: bsqlite.Database,
+    proj: str,
+    tokens: [str],
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let base = "SELECT id, slug, title, body_md, category, tags_json, helpful_count, unhelpful_count, updated_at FROM fw_kb_articles WHERE project_id = ?1 AND status = 'published'"
+    if tokens.len() > 4u64 {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
+        return db.query_params(base, p.view_of())?
+    }
+    let sql = std.bytes.Bytes.with_capacity(420u64)
+    sql.push_str(base)
+    sql.push_str(" AND (")
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
+    for i in 0u64..tokens.len() {
+        let idx = i + 2u64
+        if i > 0u64 { sql.push_str(" OR ") }
+        sql.push_str("title LIKE ?${idx} OR category LIKE ?${idx} OR tags_json LIKE ?${idx} OR body_md LIKE ?${idx}")
+        p.push(sql_text("%${tokens[i]}%"))
+    }
+    sql.push_str(")")
+    db.query_params(std.bytes.Bytes.into_str_lossy(move sql), p.view_of())?
+}
+
+pub fn kb_search_articles(
+    mut db: bsqlite.Database,
+    project_id: str,
+    query: str,
+    limit: i64,
+) -> Vec<CrmKbSearchHit> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let q_lo = ascii_lower(query.trim())
+    let tokens = kb_tokenize_query(q_lo)
+    if tokens.is_empty() { return [] }
+    let lim = if limit <= 0i64 { 10i64 } else if limit > 50i64 { 50i64 } else { limit }
+    let cap = lim.to_u64()
+    let rs = kb_fetch_search_candidates(mut db, proj.clone(), tokens.view_of())?
+    let top: Vec<KbScoredRow> = Vec.with_capacity(cap)
+    for i in 0u64..rs.rows.len() {
+        let r = rs.rows[i]
+        let helpful = row_i64(r, 6u64)
+        let unhelpful = row_i64(r, 7u64)
+        let sc = kb_score_fields(row_str(r, 2u64), row_str(r, 3u64), row_str(r, 4u64), row_str(r, 5u64), helpful, unhelpful, q_lo, tokens.view_of())
+        if sc > 0.0 {
+            kb_insert_top_k(mut top, move KbScoredRow { row_idx: i, score: sc, helpful: helpful, updated_at: row_i64(r, 8u64) }, cap)
+        }
+    }
+    let out: Vec<CrmKbSearchHit> = Vec.with_capacity(top.len())
+    for item in top {
+        let r = rs.rows[item.row_idx]
+        out.push(CrmKbSearchHit {
+            id: row_str(r, 0u64), project_id: proj.clone(), slug: row_str(r, 1u64),
+            title: row_str(r, 2u64), category: row_str(r, 4u64),
+            snippet: kb_make_snippet(row_str(r, 3u64), tokens.view_of()),
+            score: item.score, helpful_count: item.helpful,
+            unhelpful_count: row_i64(r, 7u64), updated_at: item.updated_at,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Four-Stops-Gated Grounded Ticket Answer Drafts (Never Auto-Sends)
+// ---------------------------------------------------------------------------
+
+priv fn kb_classify_intent(text: str, category: str, ticket_money_gated: bool) -> (str, bool) {
+    let norm = normalize_security_text("${category} ${text}")
+    let is_refund = norm.contains("refund") || norm.contains("chargeback")
+    if is_refund { return ("refund", true) }
+    let is_billing = ticket_money_gated || category == "billing" || contains_four_stops_signal(norm)
+    if is_billing { return ("billing", true) }
+    if norm.contains("login") || norm.contains("password") || norm.contains("account") || norm.contains("access") {
+        return ("account", false)
+    }
+    if norm.contains("error") || norm.contains("bug") || norm.contains("crash") || norm.contains("api") {
+        return ("technical", false)
+    }
+    ("general", false)
+}
+
+priv fn kb_latest_ticket_message(mut crm_db: bsqlite.Database, proj: str, thread_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if thread_id.is_empty() { return "" }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(thread_id)]
+    let rs = crm_db.query_params(
+        "SELECT body_text FROM fw_messages WHERE project_id = ?1 AND thread_id = ?2 AND direction = 'inbound' ORDER BY created_s DESC LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { "" } else { row_str(rs.rows[0u64], 0u64) }
+}
+
+priv fn kb_build_draft_body(proj: str, intent: str, money_gated: bool, hits: [CrmKbSearchHit]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    if money_gated {
+        out.push_str("[FOUR-STOPS HUMAN APPROVAL REQUIRED: ${intent} action — verify policy before sending; auto-send is disabled.]\n\n")
+    }
+    if hits.is_empty() {
+        out.push_str("No matching published Help Center articles were found for this ticket. Please draft a tailored human response before sending.")
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    out.push_str("Suggested grounded response based on published Help Center documentation:\n\n")
+    for i in 0u64..hits.len() {
+        let h = hits[i]
+        out.push_str("- ${h.title} (/help/${proj}/${h.slug}): ${h.snippet}\n")
+    }
+    out.push_str("\nReview and personalize before sending to the customer (draft only; never auto-sent).")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn kb_queue_ops_decision(
+    mut ops_db: bsqlite.Database,
+    proj: str,
+    draft_id: str,
+    ticket_id: str,
+    intent: str,
+    money_gated: bool,
+    hit_count: u64,
+    now_s: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    // P-01: pass ONLY IDs, counts, and non-PII intent into ops_db (never customer PII or ticket text).
+    let safe_title = "Review KB answer draft ${draft_id} for ${ticket_id} (${intent})"
+    let safe_ctx = "Draft ${draft_id} cites ${hit_count} published KB article(s) for ticket ${ticket_id}. intent=${intent} money_gated=${money_gated}. Auto-send is disabled."
+    let apr_id = if money_gated {
+        create_pending_approval(mut ops_db, proj.clone(), draft_id.clone(), "kb_draft_${intent}", safe_title.clone(), safe_ctx.clone(), now_s * 1000i64)?
+    } else {
+        ""
+    }
+    let fmt = if money_gated { "APPROVAL" } else { "REVIEW" }
+    let bkt = if money_gated { "APPROVALS" } else { "QUALITY" }
+    let opts: Vec<DecisionOptionInput> = [
+        DecisionOptionInput { id: "", label: "A", title: "Approve draft ${draft_id}", summary: "Mark KB draft reviewed for human reply" },
+        DecisionOptionInput { id: "", label: "B", title: "Reject draft ${draft_id}", summary: "Discard draft and write manual reply" },
+    ]
+    let res = try propose_decision(
+        mut ops_db, proj.clone(), proj, fmt, bkt, safe_title, safe_ctx,
+        "crm-kb-drafter", "kb_answer_draft", "A", if money_gated { 1.0 } else { 0.4 },
+        opts.view_of(), apr_id, now_s * 1000i64,
+    )
+    match res {
+        .Ok(r) => r.decision.id
+        .Err(_) => ""
+    }
+}
+
+pub fn kb_draft_ticket_answer(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    project_id: str,
+    ticket_id: str,
+    queue_decision: bool,
+    now_s: i64,
+) -> CrmKbDraft needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let t = get_ticket(mut crm_db, proj.clone(), ticket_id)?
+    let latest_msg = kb_latest_ticket_message(mut crm_db, proj.clone(), t.thread_id.clone())?
+    let search_text = "${t.subject} ${t.category} ${latest_msg}"
+    let (intent, money_gated) = kb_classify_intent(search_text.clone(), t.category.clone(), t.money_gated)
+    let hits = kb_search_articles(mut crm_db, proj.clone(), search_text, 3i64)?
+    let art_ids: Vec<str> = Vec.with_capacity(hits.len())
+    for h in hits { art_ids.push(h.id.clone()) }
+    let art_ids_json = kb_encode_str_array(art_ids.view_of())
+    let draft_body = kb_build_draft_body(proj.clone(), intent.clone(), money_gated, hits.view_of())
+    let draft_id = make_id("kbd")
+    let dec_id = if queue_decision || money_gated {
+        kb_queue_ops_decision(mut ops_db, proj.clone(), draft_id.clone(), t.id.clone(), intent.clone(), money_gated, hits.len(), now_s)?
+    } else {
+        ""
+    }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(draft_id.clone()), sql_text(proj.clone()), sql_text(t.id.clone()),
+        sql_text(art_ids_json.clone()), sql_text(draft_body.clone()), sql_text(intent.clone()),
+        sql_int(if money_gated { 1i64 } else { 0i64 }), sql_text(dec_id.clone()),
+        sql_text("pending_review"), sql_int(now_s),
+    ]
+    let _ = crm_db.exec_params(
+        "INSERT INTO fw_kb_drafts (${KB_DRAFT_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        p.view_of(),
+    )?
+    CrmKbDraft {
+        id: draft_id, project_id: proj, ticket_id: t.id, article_ids_json: art_ids_json,
+        draft_body: draft_body, intent: intent, money_gated: money_gated,
+        auto_send_allowed: false, decision_id: dec_id, status: "pending_review",
+        created_at: now_s,
+    }
+}
+
+pub fn kb_list_drafts(
+    mut crm_db: bsqlite.Database,
+    project_id: str,
+    ticket_id: str,
+    limit: i64,
+) -> Vec<CrmKbDraft> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
+    let lim = if limit <= 0i64 { 20i64 } else if limit > 100i64 { 100i64 } else { limit }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(ticket_id.trim()), sql_int(lim)]
+    let rs = crm_db.query_params(
+        "SELECT ${KB_DRAFT_COLS} FROM fw_kb_drafts WHERE project_id = ?1 AND (?2 = '' OR ticket_id = ?2) ORDER BY created_at DESC, id ASC LIMIT ?3",
+        p.view_of(),
+    )?
+    let out: Vec<CrmKbDraft> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(kb_draft_from_row(r)) }
+    out
+}

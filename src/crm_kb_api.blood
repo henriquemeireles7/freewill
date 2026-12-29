@@ -1,0 +1,239 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 7 (Intercom): Help Center HTTP Routes, KB REST API & MCP Tools
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+priv struct CrmKbArticleListResp {
+    pub ok: bool = true
+    pub articles: Vec<CrmKbArticle>
+    pub count: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CrmKbSearchResp {
+    pub ok: bool = true
+    pub project_id: str
+    pub query: str
+    pub hits: Vec<CrmKbSearchHit>
+    pub count: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CrmKbDraftResp {
+    pub ok: bool = true
+    pub draft: CrmKbDraft
+    pub money_gated: bool = false
+    pub auto_send_allowed: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CrmKbDraftListResp {
+    pub ok: bool = true
+    pub drafts: Vec<CrmKbDraft>
+    pub count: i64 = 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Public Read-Only Help Center HTTP Routes (/help, /help/<project>, /help/<project>/<slug>)
+// ---------------------------------------------------------------------------
+
+priv fn kb_parse_help_path(path: str) -> Option<(str, str)> {
+    if path == "/help" || path == "/help/" { return .Some(("", "")) }
+    if !path.starts_with("/help/") { return .None }
+    let rest = path[6u64..path.len()].clone()
+    let trim_end = rest.len()
+    while trim_end > 0u64 && rest.byte(trim_end - 1u64) == '/' { trim_end -= 1u64 }
+    let clean = rest[0u64..trim_end].clone()
+    if clean.is_empty() { return .Some(("", "")) }
+    let slash: Option<u64> = .None
+    for i in 0u64..clean.len() {
+        if clean.byte(i) == '/' { slash = .Some(i); break }
+    }
+    match slash {
+        .None => .Some((clean, ""))
+        .Some(pos) => {
+            let proj = clean[0u64..pos].clone()
+            let slug = clean[pos + 1u64..clean.len()].clone()
+            if slug.contains("/") { return .None }
+            .Some((proj, slug))
+        }
+    }
+}
+
+pub fn route_crm_kb_help(mut crm_db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    let .Some((proj, slug)) = kb_parse_help_path(req.path) else {
+        return HttpResponse {
+            status: 404u16, status_text: "Not Found", content_type: "text/html; charset=utf-8",
+            body: "<!doctype html><html><body><h1>Not Found</h1></body></html>", cache: "no-cache",
+        }
+    }
+    let q = query_param(req.query, "q")
+    let cat = query_param(req.query, "category")
+    let (status, html) = try {
+        kb_render_help_html(mut crm_db, proj, slug, q.clone(), cat)?
+    } catch {
+        CrmError { code, .. } => (code, "<!doctype html><html><body><h1>Invalid Request</h1></body></html>")
+        _ => (500u16, "<!doctype html><html><body><h1>Help Center Error</h1></body></html>")
+    }
+    let cache_hdr = if status == 200u16 && q.trim().is_empty() { "public, max-age=60" } else { "no-cache" }
+    HttpResponse {
+        status: status,
+        status_text: bloodkit.http.status_reason(status),
+        content_type: "text/html; charset=utf-8",
+        body: html,
+        cache: cache_hdr,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated CRM KB REST API (/api/crm/kb/*)
+// ---------------------------------------------------------------------------
+
+priv fn kb_article_input_from(proj: str, c: Option<std.json.Cursor>) -> CrmKbArticleInput {
+    CrmKbArticleInput {
+        project_id: proj.clone(),
+        slug: d_str(c, "slug", ""),
+        title: d_str(c, "title", ""),
+        body_md: d_str2(c, "body_md", "body", ""),
+        category: d_str(c, "category", ""),
+        tags_json: d_str2(c, "tags_json", "tags", ""),
+        status: d_str(c, "status", "draft"),
+    }
+}
+
+priv fn route_crm_kb_reads(mut crm_db: bsqlite.Database, proj: str, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } {
+    if req.method != "GET" { return .None }
+    if req.path == "/api/crm/kb/articles" {
+        return .Some(try {
+            let slug = query_param(req.query, "slug").trim()
+            let id = query_param(req.query, "id").trim()
+            if !slug.is_empty() || !id.is_empty() {
+                let key = if !slug.is_empty() { slug } else { id }
+                http_json(200u16, "OK", std.json.encode(kb_get_article(mut crm_db, proj, key)?))
+            } else {
+                let rows = kb_list_articles(
+                    mut crm_db, proj, query_param(req.query, "status"), query_param(req.query, "category"),
+                    query_i64(req.query, "limit", 50i64), query_i64(req.query, "offset", 0i64),
+                )?
+                http_json(200u16, "OK", std.json.encode(CrmKbArticleListResp { ok: true, articles: rows.clone(), count: rows.len().to_i64() }))
+            }
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/kb/search" {
+        return .Some(try {
+            let q = query_param(req.query, "q")
+            let hits = kb_search_articles(mut crm_db, proj.clone(), q.clone(), query_i64(req.query, "limit", 10i64))?
+            http_json(200u16, "OK", std.json.encode(CrmKbSearchResp {
+                ok: true, project_id: proj.clone(), query: q, hits: hits.clone(), count: hits.len().to_i64(),
+            }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/kb/drafts" {
+        return .Some(try {
+            let drafts = kb_list_drafts(mut crm_db, proj, query_param(req.query, "ticket_id"), query_i64(req.query, "limit", 20i64))?
+            http_json(200u16, "OK", std.json.encode(CrmKbDraftListResp { ok: true, drafts: drafts.clone(), count: drafts.len().to_i64() }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+priv fn route_crm_kb_writes(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    proj: str,
+    req: HttpRequest,
+    c: Option<std.json.Cursor>,
+    now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.method != "POST" { return .None }
+    if req.path == "/api/crm/kb/articles" {
+        return .Some(try {
+            let a = kb_upsert_article(mut crm_db, kb_article_input_from(proj, c), now_s)?
+            http_json(200u16, "OK", std.json.encode(a))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/kb/vote" {
+        return .Some(try {
+            let key = d_str2(c, "slug", "article_id", "")
+            let helpful = d_bool(c, "helpful", true)
+            let a = kb_vote_article(mut crm_db, proj, key, helpful)?
+            http_json(200u16, "OK", std.json.encode(a))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/kb/draft" {
+        return .Some(try {
+            let tid = d_str2(c, "ticket_id", "id", "")
+            let qd = d_bool(c, "queue_decision", true)
+            let d = kb_draft_ticket_answer(mut ops_db, mut crm_db, proj, tid, qd, now_s)?
+            http_json(200u16, "OK", std.json.encode(CrmKbDraftResp {
+                ok: true, draft: d.clone(), money_gated: d.money_gated, auto_send_allowed: false,
+            }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+pub fn route_crm_kb(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    proj: str,
+    req: HttpRequest,
+    c: Option<std.json.Cursor>,
+    now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !req.path.starts_with("/api/crm/kb/") { return .None }
+    if req.method == "POST" && proj.trim().is_empty() && crm_is_http_write_path(req.path) {
+        return .Some(crm_http_project_required())
+    }
+    if req.method == "GET" { return route_crm_kb_reads(mut crm_db, proj, req) }
+    route_crm_kb_writes(mut ops_db, mut crm_db, proj, req, c, now_s)
+}
+
+// ---------------------------------------------------------------------------
+// Stdio & Remote MCP Tools (crm:read / crm:write)
+// ---------------------------------------------------------------------------
+
+pub fn push_tools_crm_kb(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    add_mcp_tool(mut tools, "freewill.crm_kb_upsert", "Create or update a markdown Help Center article by project_id and slug (draft|published|archived)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"slug":{"type":"string"},"title":{"type":"string"},"body_md":{"type":"string"},"category":{"type":"string"},"tags_json":{"type":"string"},"status":{"type":"string"}},"required":["project_id","slug","title"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_kb_search", "Search published Help Center articles for a project with token-scored snippets", r#"{"type":"object","properties":{"project_id":{"type":"string"},"query":{"type":"string"},"q":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_kb_draft_answer", "Draft a grounded Help Center answer for a support ticket with Four-Stops billing/refund human gate; never auto-sends", r#"{"type":"object","properties":{"project_id":{"type":"string"},"ticket_id":{"type":"string"},"queue_decision":{"type":"boolean"}},"required":["project_id","ticket_id"]}"#, true)
+}
+
+priv fn kb_mcp_is_write(name: str) -> bool {
+    name == "freewill.crm_kb_upsert" || name == "freewill.crm_kb_draft_answer"
+}
+
+pub fn dispatch_mcp_crm_kb(
+    mut ops_db: bsqlite.Database,
+    mut crm_db: bsqlite.Database,
+    name: str,
+    args: Option<std.json.Cursor>,
+    now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !name.starts_with("freewill.crm_kb_") { return .None }
+    let explicit_proj = crm_mcp_explicit_project(args)
+    if kb_mcp_is_write(name) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
+    let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
+    if name == "freewill.crm_kb_upsert" {
+        return .Some(try {
+            (true, std.json.encode(kb_upsert_article(mut crm_db, kb_article_input_from(proj, args), now_s)?))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_kb_search" {
+        return .Some(try {
+            let q = d_str2(args, "query", "q", "")
+            let hits = kb_search_articles(mut crm_db, proj.clone(), q.clone(), d_i64(args, "limit", 10i64))?
+            (true, std.json.encode(CrmKbSearchResp { ok: true, project_id: proj, query: q, hits: hits.clone(), count: hits.len().to_i64() }))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_kb_draft_answer" {
+        return .Some(try {
+            let tid = d_str2(args, "ticket_id", "id", "")
+            let d = kb_draft_ticket_answer(mut ops_db, mut crm_db, proj, tid, d_bool(args, "queue_decision", true), now_s)?
+            (true, std.json.encode(CrmKbDraftResp { ok: true, draft: d.clone(), money_gated: d.money_gated, auto_send_allowed: false }))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    .None
+}

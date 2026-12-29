@@ -97,7 +97,10 @@ pub fn crm_is_http_write_path(path: str) -> bool {
         | "/api/crm/macros"
         | "/api/crm/macros/apply"
         | "/api/crm/sla/policies"
-        | "/api/crm/sla/scan" => true
+        | "/api/crm/sla/scan"
+        | "/api/crm/kb/articles"
+        | "/api/crm/kb/vote"
+        | "/api/crm/kb/draft" => true
         _ => false
     }
 }
@@ -390,6 +393,7 @@ priv fn crm_dispatch_http(
             route_crm_feedback_ref_content(mut ops_db, mut crm_db, proj, req, c, now_s)
         }
         'g' => route_crm_attr_gdpr(mut crm_db, proj, req, c, now_s)
+        'k' => route_crm_kb(mut ops_db, mut crm_db, proj, req, c, now_s)
         'm' => if p.starts_with("/api/crm/macros") { route_crm_support(mut ops_db, mut crm_db, proj, req, c, now_s) } else { route_crm_inbox_segments(mut crm_db, proj, req, c, now_s) }
         'o' => route_crm_accounts(mut ops_db, mut crm_db, proj, req, c, now_s)
         'r' => if p == "/api/crm/revenue" { route_crm_attr_gdpr(mut crm_db, proj, req, c, now_s) } else { route_crm_feedback_ref_content(mut ops_db, mut crm_db, proj, req, c, now_s) }
@@ -443,6 +447,7 @@ pub fn push_tools_crm(mut tools: Vec<bloodkit.mcp.McpTool>) {
     push_tools_crm_accounts(mut tools)
     push_tools_crm_sales(mut tools)
     push_tools_crm_support(mut tools)
+    push_tools_crm_kb(mut tools)
     add_mcp_tool(mut tools, "freewill.crm_queue_content", "Queue outbound channel content into pending_approval with Four-Stops gate", r#"{"type":"object","properties":{"project_id":{"type":"string"},"channel":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"scheduled_s":{"type":"integer"}},"required":["project_id","channel","title"]}"#, true)
 }
 
@@ -546,6 +551,7 @@ pub fn dispatch_mcp_crm(
         'a' | 'o' => dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, name, args, now_s)
         'd' | 'p' => dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s)
         'f' => if name == "freewill.crm_forecast" { dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, name, args, now_s) }
+        'k' => dispatch_mcp_crm_kb(mut ops_db, mut crm_db, name, args, now_s)
         'l' => if name.starts_with("freewill.crm_lead") { dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s) }
         'm' => dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s)
         't' => if name.starts_with("freewill.crm_ticket") { dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s) }
