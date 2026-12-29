@@ -215,7 +215,7 @@ test "sec-25: a foreign Origin is rejected; loopback and allow-listed origins pa
     }
 }
 
-test "sec-26: per-token fixed-window rate limit returns 429 with Retry-After" {
+test "sec-26: per-token sliding-window rate limit returns 429 with Retry-After and blocks edge bursts" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
@@ -237,6 +237,65 @@ test "sec-26: per-token fixed-window rate limit returns 429 with Retry-After" {
         let next_window = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(11i64, "ping")), now + 60_000i64)
         assert next_window.status == 200u16
     }
+}
+
+test "sec-26b: sliding window blocks 2x edge burst across 60s boundary and reports exact Retry-After" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let crm_db = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm_db)
+        let cache = ServerCache { mcp: McpRemoteState { rate_per_min: 3u64 } }
+        let t0 = 1_760_000_000_000i64
+        let (_a, tok_a) = create_mcp_token(mut db, "edge", "crm:read", "eddy", 30i64, t0 / 1000i64)?
+        // 1 request at t0, 2 requests right before the 60s boundary (t0 + 59_000, t0 + 59_500).
+        assert route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(1i64, "ping")), t0).status == 200u16
+        assert route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(2i64, "ping")), t0 + 59_000i64).status == 200u16
+        assert route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(3i64, "ping")), t0 + 59_500i64).status == 200u16
+        // At t0 + 59_999 (1ms before t0 expires), 4th request is denied with Retry-After: 1.
+        let r_1ms = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(4i64, "ping")), t0 + 59_999i64)
+        assert r_1ms.status == 429u16 && r_1ms.extra_headers.contains("Retry-After: 1\r\n")
+        // At t0 + 60_000, only the t0 entry expired (the 59_000 & 59_500 entries are still in-window).
+        // A fixed window would have allowed 3 more here (5 in 1s); SlidingWindow allows exactly 1.
+        assert route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(5i64, "ping")), t0 + 60_000i64).status == 200u16
+        let burst = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(6i64, "ping")), t0 + 60_500i64)
+        assert burst.status == 429u16
+        // Oldest active request is t0 + 59_000 (expires t0 + 119_000); 58_500ms left -> ceil = 59s.
+        assert burst.extra_headers.contains("Retry-After: 59\r\n")
+        // Once t0 + 59_000 expires at t0 + 119_000, the next request succeeds.
+        assert route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_a, mcp_rpc_req(7i64, "ping")), t0 + 119_000i64).status == 200u16
+    }
+}
+
+test "sec-26c: mcp_rate_check parity on allowed counts, token isolation, zero limit, and clock rollback" {
+    let st = McpRemoteState { rate_per_min: 5u64 }
+    let t0 = 1_000_000i64
+    let allowed: u64 = 0u64
+    for i in 0i64..10i64 {
+        let retry = mcp_rate_check(mut st, "mct_tok1", t0 + i * 100i64)
+        if retry == 0i64 { allowed += 1u64 } else { assert retry > 0i64 && retry <= 60i64 }
+    }
+    assert allowed == 5u64
+    // Second token has full independent quota.
+    for i in 0i64..5i64 { assert mcp_rate_check(mut st, "mct_tok2", t0 + i * 100i64) == 0i64 }
+    assert mcp_rate_check(mut st, "mct_tok2", t0 + 500i64) == 60i64
+    // Repeated 429s count down Retry-After accurately until oldest timestamp expires.
+    assert mcp_rate_check(mut st, "mct_tok2", t0 + 1_000i64) == 59i64
+    assert mcp_rate_check(mut st, "mct_tok2", t0 + 10_000i64) == 50i64
+    assert mcp_rate_check(mut st, "mct_tok2", t0 + 59_999i64) == 1i64
+    assert mcp_rate_check(mut st, "mct_tok2", t0 + 60_000i64) == 0i64
+    // Clock rollback cannot grant extra quota and still returns Retry-After > 0.
+    let back = mcp_rate_check(mut st, "mct_tok1", t0 - 5_000i64)
+    assert back > 0i64 && back <= 60i64
+    // Zero limit fails closed with Retry-After = 60.
+    let zero_st = McpRemoteState { rate_per_min: 0u64 }
+    assert mcp_rate_check(mut zero_st, "mct_zero", t0) == 60i64
+    // Bounded table reuses expired slots above MCP_RATE_MAX_TOKENS without unbounded growth.
+    let bounded = McpRemoteState { rate_per_min: 2u64 }
+    for i in 0u64..4100u64 { assert mcp_rate_check(mut bounded, "mct_old_${std.text.show(i)}", t0) == 0i64 }
+    assert mcp_rate_check(mut bounded, "mct_fresh", t0 + 70_000i64) == 0i64
+    assert mcp_rate_check(mut bounded, "mct_fresh", t0 + 70_100i64) == 0i64
+    assert mcp_rate_check(mut bounded, "mct_fresh", t0 + 70_200i64) == 60i64
 }
 
 test "sec-27: tools/list shows only the tools the token may call" {
@@ -621,5 +680,49 @@ test "sec-38 bench: remote tools/call auth+guard+dispatch for crm_ticket_list on
         let stdio_us = remote_bench_median(mut stdio_runs)
         std.sys.Stdio.eprintln("mcp_remote_bench call_us=${round4(remote_us)} stdio_us=${round4(stdio_us)} overhead_us=${round4(remote_us - stdio_us)}")
         assert remote_us > 0.0 && stdio_us > 0.0
+    }
+}
+
+@tag("bench")
+test "sec-39 bench: mcp_rate_check hot path (same-token, 32-token interleaved, 429 Retry-After)" {
+    provide { std.sys.Host } {
+        let same_runs: Vec<f64> = []
+        let multi_runs: Vec<f64> = []
+        let deny_runs: Vec<f64> = []
+        let toks: Vec<str> = []
+        for i in 0u64..32u64 { toks.push("mct_bench_token_${std.text.show(i)}") }
+        for _ in 0u64..5u64 {
+            let st1 = McpRemoteState { rate_per_min: 120u64 }
+            let t0 = std.sys.Clock.wall().ns
+            let now: i64 = 1_760_000_000_000i64
+            for _ in 0u64..50_000u64 {
+                assert mcp_rate_check(mut st1, "mct_hot_token_0", now) == 0i64
+                now += 500i64
+            }
+            same_runs.push((std.sys.Clock.wall().ns - t0).to_f64() / 50_000.0)
+
+            let st2 = McpRemoteState { rate_per_min: 120u64 }
+            let t1 = std.sys.Clock.wall().ns
+            let now2: i64 = 1_760_000_000_000i64
+            for i in 0u64..50_000u64 {
+                assert mcp_rate_check(mut st2, toks[i & 31u64], now2) == 0i64
+                now2 += 16i64
+            }
+            multi_runs.push((std.sys.Clock.wall().ns - t1).to_f64() / 50_000.0)
+
+            let st3 = McpRemoteState { rate_per_min: 120u64 }
+            let now3: i64 = 1_760_000_000_000i64
+            for i in 0i64..120i64 { assert mcp_rate_check(mut st3, "mct_full", now3 + i * 10i64) == 0i64 }
+            let t2 = std.sys.Clock.wall().ns
+            for _ in 0u64..10_000u64 {
+                assert mcp_rate_check(mut st3, "mct_full", now3 + 1_500i64) > 0i64
+            }
+            deny_runs.push((std.sys.Clock.wall().ns - t2).to_f64() / 10_000.0)
+        }
+        let s_ns = remote_bench_median(mut same_runs)
+        let m_ns = remote_bench_median(mut multi_runs)
+        let d_ns = remote_bench_median(mut deny_runs)
+        std.sys.Stdio.eprintln("mcp_rate_bench same_ns=${round4(s_ns)} multi_ns=${round4(m_ns)} deny429_ns=${round4(d_ns)}")
+        assert s_ns > 0.0 && m_ns > 0.0 && d_ns > 0.0
     }
 }

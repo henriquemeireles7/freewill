@@ -9,7 +9,9 @@ pub const MCP_TOKEN_PREFIX: str = "fwm_"
 const MCP_TOKEN_SECRET_BYTES: u64 = 32u64
 pub const MCP_TOKEN_DEFAULT_TTL_DAYS: i64 = 90i64
 const MCP_TOKEN_MAX_TTL_DAYS: i64 = 3650i64
-const MCP_RATE_WINDOW_MS: i64 = 60_000i64
+const MCP_RATE_WINDOW_MS: u64 = 60_000u64
+const MCP_RATE_WINDOW_SECS: i64 = 60i64
+const MCP_RATE_MAX_TOKENS: u64 = 4096u64
 const MCP_RATE_DEFAULT_PER_MIN: u64 = 120u64
 const MCP_LAST_USED_STALE_S: i64 = 60i64
 const MCP_LATEST_PROTOCOL: str = "2025-06-18"
@@ -71,15 +73,15 @@ pub struct McpAuth {
 
 pub enum McpAuthResult { Missing, Invalid, Unavailable, Granted(McpAuth) }
 
-priv struct McpRateWindow {
-    start_ms: i64
-    count: u64
-}
-
 pub struct McpRemoteState {
     pub allowed_origins: str = ""
     pub rate_per_min: u64 = MCP_RATE_DEFAULT_PER_MIN
-    priv windows: Map<str, McpRateWindow> = Map.new()
+    priv window_index: Map<str, u64> = Map.new()
+    priv window_keys: Vec<str> = []
+    priv windows: Vec<clot.lib.ratelimit.SlidingWindow> = []
+    priv unlock_ms: Vec<u64> = []
+    priv last_idx: u64 = 0u64
+    priv evict_cursor: u64 = 0u64
     priv tools_list_cache: Map<u64, str> = Map.new()
 }
 
@@ -323,20 +325,83 @@ pub fn mcp_authenticate(mut db: bsqlite.Database, auth_header: str, now_s: i64) 
 // Rate Limit, Audit & Per-Scope tools/list Servers
 // ---------------------------------------------------------------------------
 
-/// Fixed 60s window per token; returns 0 when allowed, else the Retry-After seconds.
-priv fn mcp_rate_check(mut st: McpRemoteState, token_id: str, now: i64) -> i64 {
-    let (start, count) = match st.windows.get_view(token_id) {
-        .Some(w) => (w.start_ms, w.count)
-        .None => (now, 0u64)
+/// Earliest ms in `(now_ms, now_ms + 60_000]` where the window drops below `limit`, or 0 on clock skew.
+priv fn mcp_rate_unlock_ms(w: clot.lib.ratelimit.SlidingWindow, now_ms: u64, limit: u64) -> u64 {
+    let hi = now_ms + MCP_RATE_WINDOW_MS
+    if w.count(hi) >= limit { return 0u64 }
+    let lo = now_ms + 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if w.count(mid) < limit { hi = mid } else { lo = mid + 1u64 }
     }
-    let fresh = now - start >= MCP_RATE_WINDOW_MS || now < start
-    let win_start = if fresh { now } else { start }
-    let used = if fresh { 0u64 } else { count }
-    if used >= st.rate_per_min {
-        return std.num.max(1i64, (win_start + MCP_RATE_WINDOW_MS - now + 999i64) / 1000i64)
+    lo
+}
+
+priv fn mcp_rate_retry_from_unlock(unlock_ms: u64, now_ms: u64) -> i64 {
+    if unlock_ms <= now_ms { return 1i64 }
+    let secs = (unlock_ms - now_ms + 999u64) / 1000u64
+    let max_s = MCP_RATE_WINDOW_SECS.to_u64()
+    if secs > max_s { MCP_RATE_WINDOW_SECS } else if secs == 0u64 { 1i64 } else { secs.to_i64() }
+}
+
+/// Allocates or reuses a bounded slot for `token_id`, preferring idle/expired windows when full.
+priv fn mcp_rate_alloc_slot(mut st: McpRemoteState, token_id: str, now_ms: u64) -> u64 {
+    let n = st.windows.len()
+    if n < MCP_RATE_MAX_TOKENS {
+        st.window_keys.push(token_id.clone())
+        st.windows.push(clot.lib.ratelimit.SlidingWindow.new(st.rate_per_min, MCP_RATE_WINDOW_MS))
+        st.unlock_ms.push(0u64)
+        st.window_index.insert(token_id.clone(), n)
+        return n
     }
-    st.windows.insert(token_id.clone(), McpRateWindow { start_ms: win_start, count: used + 1u64 })
-    0i64
+    let victim = st.evict_cursor % n
+    for off in 0u64..n {
+        let idx = (st.evict_cursor + off) % n
+        if st.windows[idx].count(now_ms) == 0u64 {
+            victim = idx
+            break
+        }
+    }
+    let _ = st.window_index.remove(st.window_keys[victim])
+    st.window_keys[victim] = token_id.clone()
+    st.windows[victim] = clot.lib.ratelimit.SlidingWindow.new(st.rate_per_min, MCP_RATE_WINDOW_MS)
+    st.unlock_ms[victim] = 0u64
+    st.window_index.insert(token_id.clone(), victim)
+    st.evict_cursor = (victim + 1u64) % n
+    victim
+}
+
+priv fn mcp_rate_resolve_slot(mut st: McpRemoteState, token_id: str, now_ms: u64) -> u64 {
+    if st.last_idx < st.window_keys.len() && st.window_keys[st.last_idx] == token_id {
+        return st.last_idx
+    }
+    let idx = match st.window_index.lookup(token_id) {
+        .Some(i) => i
+        .None => mcp_rate_alloc_slot(mut st, token_id, now_ms)
+    }
+    st.last_idx = idx
+    idx
+}
+
+/// Rolling 60s window per token backed by `clot.lib.ratelimit.SlidingWindow`; returns 0 when allowed, else Retry-After seconds.
+pub fn mcp_rate_check(mut st: McpRemoteState, token_id: str, now: i64) -> i64 {
+    if st.rate_per_min == 0u64 { return MCP_RATE_WINDOW_SECS }
+    let now_u64 = if now < 0i64 { 0u64 } else { now.to_u64() }
+    let idx = mcp_rate_resolve_slot(mut st, token_id, now_u64)
+    if st.windows[idx].max_requests != st.rate_per_min {
+        st.windows[idx].max_requests = st.rate_per_min
+        st.unlock_ms[idx] = 0u64
+    }
+    if st.windows[idx].check_and_record(now_u64) {
+        if st.unlock_ms[idx] != 0u64 { st.unlock_ms[idx] = 0u64 }
+        return 0i64
+    }
+    let unlock = st.unlock_ms[idx]
+    if unlock > now_u64 { return mcp_rate_retry_from_unlock(unlock, now_u64) }
+    let next_unlock = mcp_rate_unlock_ms(st.windows[idx], now_u64, st.rate_per_min)
+    if next_unlock == 0u64 { return MCP_RATE_WINDOW_SECS }
+    st.unlock_ms[idx] = next_unlock
+    mcp_rate_retry_from_unlock(next_unlock, now_u64)
 }
 
 priv fn mcp_audit(mut db: bsqlite.Database, token_id: str, tool: str, ok: bool, code: i64, ms: i64, ts_s: i64) needs { std.sys.Fs } {
