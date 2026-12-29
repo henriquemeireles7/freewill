@@ -55,7 +55,7 @@ test "mcp lifecycle initialize ping notifications and tools list catalog" {
             count += 1i64
         }
         assert count >= 24i64
-        assert list_resp.contains("\"freewill.support.ingest\"")
+        assert list_resp.contains("\"freewill_support_ingest\"")
         assert list_resp.contains("\"freewill_pulse\"")
         assert list_resp.contains("\"workflow_register\"")
         assert list_resp.contains("\"board_task_create\"")

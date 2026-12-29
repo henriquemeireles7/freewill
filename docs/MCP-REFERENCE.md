@@ -2,35 +2,37 @@
 
 `freewill mcp` runs an MCP server that speaks newline-delimited JSON-RPC 2.0 over stdin and stdout, on protocol `2024-11-05`. `freewill serve` also serves the same tools remotely at `POST /mcp`, limited by token scopes (see [Remote Transport](#remote-transport-post-mcp)). Both open both databases: CRM tools read and write `crm.db`, and every other tool uses `freewill.db`. See [Architecture](ARCHITECTURE.md#two-databases-the-pii-wall).
 
-The code registers **73 tools**:
+The code registers **83 tools**:
 
-- 35 CRM tools
+- 45 CRM tools
 - 8 decision tools
 - 30 engine tools
 
-This page is generated from the `add_mcp_tool` calls in `src/mcp.blood`, `src/crm_api.blood`, `src/crm_accounts_api.blood`, `src/crm_sales_api.blood`, `src/crm_support_api.blood` and `src/decisions_api.blood`, and checked against `tools/list`. Required and optional arguments come from each tool's input schema, and each description is the one in code. In the `Gate` column, **money-gated** is the `money_gated` flag set in code, and ¹ marks a tool that `tools/list` reports as gated even though the code does not set the flag.
+All canonical tool names in `tools/list` are dot-free (`^[a-zA-Z0-9_-]{1,64}$`, using `freewill_*` underscores). Legacy dotted aliases (`freewill.*`, including `freewill.support.ingest` and `freewill.pulse`) remain accepted on `tools/call` for one release for backward compatibility with existing consumers.
+
+This page is generated from the `add_mcp_tool` calls in `src/mcp.blood`, `src/crm_api.blood`, `src/crm_accounts_api.blood`, `src/crm_sales_api.blood`, `src/crm_support_api.blood`, `src/crm_kb_api.blood`, `src/crm_scoring_api.blood`, `src/crm_webhooks_api.blood` and `src/decisions_api.blood`, and checked against `tools/list`. Required and optional arguments come from each tool's input schema, and each description is the one in code. In the `Gate` column, **money-gated** is the `money_gated` flag set in code, and ¹ marks a tool that `tools/list` reports as gated even though the code does not set the flag.
 
 > [!IMPORTANT]
-> **Eight tools are money-gated in code:** `freewill.crm_queue_campaign`, `freewill.crm_queue_content`, `freewill.crm_ticket_open`, `freewill.crm_ticket_update`, `freewill.crm_macro_apply`, `freewill.decide`, `approval_decide` and `freewill.support.ingest`. They carry `money_gated: true` and `auto_heal_allowed: false`. Each of these calls does one of three things:
+> **Nine tools are money-gated in code:** `freewill_crm_queue_campaign`, `freewill_crm_queue_content`, `freewill_crm_ticket_open`, `freewill_crm_ticket_update`, `freewill_crm_macro_apply`, `freewill_crm_kb_draft_answer`, `freewill_decide`, `approval_decide` and `freewill_support_ingest`. They carry `money_gated: true` and `auto_heal_allowed: false`. Each of these calls does one of three things:
 >
-> - **Opens an approval.** Bulk or cold campaign sends, content publishing and billing tickets from `freewill.support.ingest` open a Four-Stops approval in `fw_approvals`. So does solving a money-gated support ticket with `freewill.crm_ticket_update`, or with `freewill.crm_macro_apply` when the macro sets the status to `solved`. The ticket stays unsolved and the call returns `ok: false` with reason `four_stops_approval_required` and the `approval_id`.
-> - **Consumes a token.** `approval_decide` consumes a human approval token. So does `freewill.decide` when the decision is linked to an approval. Over MCP, that requires the server to have `FREEWILL_APPROVAL_TOKEN` set.
-> - **Runs ungated.** `freewill.crm_queue_campaign` queues a warm send to a single recipient without an approval. `freewill.support.ingest` files a non-billing ticket without one. `freewill.crm_ticket_open` only records the ticket, and every other ticket or macro change that does not solve a money-gated ticket needs no approval.
+> - **Opens an approval.** Bulk or cold campaign sends, content publishing, billing KB drafts and billing tickets from `freewill_support_ingest` open a Four-Stops approval in `fw_approvals`. So does solving a money-gated support ticket with `freewill_crm_ticket_update`, or with `freewill_crm_macro_apply` when the macro sets the status to `solved`. The ticket stays unsolved and the call returns `ok: false` with reason `four_stops_approval_required` and the `approval_id`.
+> - **Consumes a token.** `approval_decide` consumes a human approval token. So does `freewill_decide` when the decision is linked to an approval. Over MCP, that requires the server to have `FREEWILL_APPROVAL_TOKEN` set.
+> - **Runs ungated.** `freewill_crm_queue_campaign` queues a warm send to a single recipient without an approval. `freewill_support_ingest` files a non-billing ticket without one. `freewill_crm_ticket_open` only records the ticket, and every other ticket or macro change that does not solve a money-gated ticket needs no approval.
 
 `tools/list` publishes these flags under each tool's `annotations`.
 
-¹ **Listed only.** bloodkit's Four-Stops text matcher also flags `freewill.crm_lookup_contact` and `freewill.crm_record_revenue` as `money_gated`, because their descriptions mention Stripe. These two tools run without an approval. Only their `tools/list` annotations change.
+¹ **Listed only.** bloodkit's Four-Stops text matcher also flags `freewill_crm_lookup_contact` and `freewill_crm_record_revenue` as `money_gated`, because their descriptions mention Stripe. These two tools run without an approval. Only their `tools/list` annotations change.
 
 ## Transport
 
 ```sh
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"freewill.crm_upsert_contact","arguments":{"project_id":"demo","full_name":"Ada Example","email":"ada@example.com"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"freewill_crm_upsert_contact","arguments":{"project_id":"demo","full_name":"Ada Example","email":"ada@example.com"}}}' \
   | FREEWILL_DB=./freewill.db ./build/freewill mcp
 ```
 
-Every CRM tool requires `project_id`, which must match `^[a-z0-9][a-z0-9._-]{0,63}$`.
+Every CRM write tool requires `project_id`, which must match `^[a-z0-9][a-z0-9._-]{0,63}$`.
 
 ## Remote Transport (`POST /mcp`)
 
@@ -68,20 +70,20 @@ freewill mcp-token revoke mct_<id>
 
 ### Scopes
 
-A tool can be called remotely only if it is listed below and the token holds that scope. Every other tool is denied, and `tools/list` returns only the tools the token can call.
+A tool can be called remotely only if it is listed below and the token holds that scope. Every other tool is denied, and `tools/list` returns only the tools the token can call (using canonical dot-free names; legacy dotted aliases are still accepted on `tools/call` for one release).
 
 | Scope | Tools |
 |---|---|
-| `crm:read` | `freewill.crm_lookup_contact`, `freewill.crm_eval_segment`, `freewill.crm_gdpr_export`, `freewill.crm_top_feedback`, `freewill.crm_account_get`, `freewill.crm_owner_list`, `freewill.crm_deal_list`, `freewill.crm_lead_inbox`, `freewill.crm_forecast`, `freewill.crm_ticket_list` |
-| `crm:write` | `freewill.crm_upsert_contact`, `freewill.crm_record_consent`, `freewill.crm_ingest_message`, `freewill.crm_record_revenue`, `freewill.crm_gdpr_forget`, `freewill.crm_queue_campaign`, `freewill.crm_queue_content`, `freewill.crm_account_upsert`, `freewill.crm_account_link`, `freewill.crm_owner_assign`, `freewill.crm_field_define`, `freewill.crm_field_set`, `freewill.crm_pipeline_list`, `freewill.crm_deal_create`, `freewill.crm_deal_move`, `freewill.crm_deal_update`, `freewill.crm_lead_convert`, `freewill.crm_ticket_open`, `freewill.crm_ticket_update`, `freewill.crm_ticket_reply`, `freewill.crm_ticket_sla_scan`, `freewill.crm_macro_apply`, `freewill.crm_ticket_csat`, `freewill.crm_ticket_feedback` |
-| `ops:read` | `workflow_list`, `board_task_list`, `board_locks_list`, `otel_rollups`, `otel_errors`, `axiom_list`, `approvals_list`, `health_incidents_list`, `freewill.decisions_feed` |
-| `ops:write` | `board_task_create`, `experiment_create`, `axiom_create`, `gen3_report_finding`, `freewill.ask_decision` |
+| `crm:read` | `freewill_crm_lookup_contact`, `freewill_crm_eval_segment`, `freewill_crm_gdpr_export`, `freewill_crm_top_feedback`, `freewill_crm_account_get`, `freewill_crm_owner_list`, `freewill_crm_deal_list`, `freewill_crm_lead_inbox`, `freewill_crm_forecast`, `freewill_crm_ticket_list`, `freewill_crm_kb_search`, `freewill_crm_webhook_list`, `freewill_crm_webhook_deliveries` |
+| `crm:write` | `freewill_crm_upsert_contact`, `freewill_crm_record_consent`, `freewill_crm_ingest_message`, `freewill_crm_record_revenue`, `freewill_crm_gdpr_forget`, `freewill_crm_queue_campaign`, `freewill_crm_queue_content`, `freewill_crm_account_upsert`, `freewill_crm_account_link`, `freewill_crm_owner_assign`, `freewill_crm_field_define`, `freewill_crm_field_set`, `freewill_crm_pipeline_list`, `freewill_crm_deal_create`, `freewill_crm_deal_move`, `freewill_crm_deal_update`, `freewill_crm_lead_convert`, `freewill_crm_ticket_open`, `freewill_crm_ticket_update`, `freewill_crm_ticket_reply`, `freewill_crm_ticket_sla_scan`, `freewill_crm_macro_apply`, `freewill_crm_ticket_csat`, `freewill_crm_ticket_feedback`, `freewill_crm_kb_upsert`, `freewill_crm_kb_draft_answer`, `freewill_crm_score_rule_upsert`, `freewill_crm_lead_score`, `freewill_crm_lead_assign`, `freewill_crm_webhook_register`, `freewill_crm_webhook_replay` |
+| `ops:read` | `workflow_list`, `board_task_list`, `board_locks_list`, `otel_rollups`, `otel_errors`, `axiom_list`, `approvals_list`, `health_incidents_list`, `freewill_decisions_feed` |
+| `ops:write` | `board_task_create`, `experiment_create`, `axiom_create`, `gen3_report_finding`, `freewill_ask_decision` |
 
 - Scopes are independent: `crm:write` does not include `crm:read`.
-- Money-gated tools keep their Four-Stops approval lock. Gated sends become `pending_approval` and wait for a human. Remote `freewill.crm_ticket_open`, `freewill.crm_ticket_update` and `freewill.crm_macro_apply` keep the ticket solve lock: solving a money-gated ticket returns `four_stops_approval_required` and opens a pending approval.
-- Tools are placed by what their code does. `freewill.crm_pipeline_list` (seeds a default pipeline), `freewill.crm_ticket_sla_scan` (marks breaches) and `freewill.crm_ticket_csat` (records ratings) write, so they need `crm:write`.
-- `approval_decide`, `freewill.decide` and any `*_decide` or `approve` tool can never be called remotely, whatever the token's scopes. Calls to them get `-32003` with `Forbidden: approval decisions are human-only`.
-- Unlisted tools are denied, for example `freewill_pulse`, `workflow_register`, `freewill.propose_decision` and `freewill.support.ingest`. They do not appear in a remote `tools/list`, and calls to them get `-32003` with `Forbidden: tool not permitted for this token`.
+- Money-gated tools keep their Four-Stops approval lock. Gated sends become `pending_approval` and wait for a human. Remote `freewill_crm_ticket_open`, `freewill_crm_ticket_update` and `freewill_crm_macro_apply` keep the ticket solve lock: solving a money-gated ticket returns `four_stops_approval_required` and opens a pending approval.
+- Tools are placed by what their code does. `freewill_crm_pipeline_list` (seeds a default pipeline), `freewill_crm_ticket_sla_scan` (marks breaches) and `freewill_crm_ticket_csat` (records ratings) write, so they need `crm:write`.
+- `approval_decide`, `freewill_decide` (and legacy `freewill.decide`), and any `*_decide` or `approve` tool can never be called remotely, whatever the token's scopes. Calls to them get `-32003` with `Forbidden: approval decisions are human-only`.
+- Unlisted tools are denied, for example `freewill_pulse`, `workflow_register`, `freewill_propose_decision` and `freewill_support_ingest`. They do not appear in a remote `tools/list`, and calls to them get `-32003` with `Forbidden: tool not permitted for this token`.
 
 ### Project scoping
 
@@ -91,14 +93,14 @@ A denied call gets JSON-RPC error `-32003` with a fixed message and no project d
 
 ### Audit
 
-Each remote `tools/call` writes one row to `fw_mcp_audit` with `token_id`, `tool`, `ok`, `code`, `ms` and `ts_s`. Arguments and results are never stored. A tool that is not in the scope table above is recorded as `unlisted`, unless it is `approval_decide` or `freewill.decide`.
+Each remote `tools/call` writes one row to `fw_mcp_audit` with `token_id`, `tool` (normalized canonical name), `ok`, `code`, `ms` and `ts_s`. Arguments and results are never stored. A tool that is not in the scope table above is recorded as `unlisted`, unless it is `approval_decide` or `freewill_decide`.
 
 ### Example
 
 ```sh
 curl -s http://127.0.0.1:8787/mcp \
   -H "Authorization: Bearer $FREEWILL_MCP_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"freewill.crm_top_feedback","arguments":{"project_id":"eddy"}}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"freewill_crm_top_feedback","arguments":{"project_id":"eddy"}}}'
 ```
 
 ## 1. CRM
@@ -107,98 +109,111 @@ curl -s http://127.0.0.1:8787/mcp \
 
 Contacts, identities, consent and suppression, companies/accounts, owners, custom fields, GDPR/LGPD.
 
+- `freewill_crm_lookup_contact` accepts either `contact_id` or `kind` + `value`, where `kind` has schema enum `["email", "phone", "whatsapp", "ig", "stripe", "lastlink"]`. Passing a shorthand field such as `{"project_id":"demo","email":"a@b.com"}` or an unsupported `kind` returns a structured what/why/fix error listing the allowed kinds and exact call shape.
+- `freewill_crm_record_consent` and `freewill_crm_ingest_message` expose `channel` enum `["email", "whatsapp", "ig_dm", "sms", "in_app"]` (plus `status` enum `["opted_in", "opted_out", "revoked", "pending"]` and `direction` enum `["inbound", "outbound"]`).
+
 | Tool | Gate | Required | Optional | What it does |
 |---|---|---|---|---|
-| `freewill.crm_upsert_contact` | — | `project_id` | `canonical_person_id`, `full_name`, `email`, `phone`, `whatsapp_id`, `ig_handle`, `stripe_customer_id`, `lastlink_customer_id`, `tags_csv`, `enrichment_json` | Upsert a customer contact and sync normalized identities in isolated crm.db |
-| `freewill.crm_lookup_contact` | listed only ¹ | `project_id` | `contact_id`, `kind`, `value` | Resolve a customer contact by id or O(1) indexed identity (email/phone/whatsapp/ig/stripe/lastlink) |
-| `freewill.crm_record_consent` | — | `project_id`, `contact_id`, `channel`, `status` | `source`, `proof_hash` | Record channel opt-in/opt-out/revoked consent with SHA-256 proof and auto-suppression |
-| `freewill.crm_account_upsert` | — | `project_id` | `account_id`, `name`, `domain`, `industry`, `size_band`, `lifecycle`, `tags_csv`, `owner_id` | Upsert a company/account by id or normalized domain with lifecycle prospect\|customer\|churned, tags and owner |
-| `freewill.crm_account_get` | — | `project_id` | `account_id`, `lifecycle`, `owner_id`, `tag`, `limit`, `cursor` | Get an account view (linked contacts, LTV revenue rollup, custom fields) by account_id, or list accounts filtered by lifecycle/owner_id/tag with keyset cursor |
-| `freewill.crm_account_link` | — | `project_id`, `contact_id` | `account_id`, `role`, `is_primary`, `unlink`, `auto` | Link or unlink a contact to an account (one primary per contact), or auto-link by business email domain skipping free-mail |
-| `freewill.crm_owner_assign` | — | `project_id`, `record_kind`, `record_id` | `owner_id`, `unassign` | Assign or unassign an operator/agent owner handle for a contact\|account\|deal\|ticket record |
-| `freewill.crm_owner_list` | — | `project_id`, `owner_id` | `record_kind`, `limit` | List records owned by an operator/agent handle, optionally filtered by record_kind |
-| `freewill.crm_field_define` | — | `project_id`, `record_kind`, `key`, `field_type` | `label`, `options_csv`, `required` | Define a typed custom field (text\|number\|bool\|date\|enum) for a record kind; max 100 per kind |
-| `freewill.crm_field_set` | — | `project_id`, `record_kind`, `record_id`, `key` | `value` | Set (or clear with empty value) a strictly validated custom field value on a record and return its fields |
-| `freewill.crm_gdpr_export` | — | `project_id`, `contact_id` | `section`, `offset`, `limit`, `max_bytes` | Export a complete portable GDPR/LGPD JSON bundle for a contact (incl. the full `timeline`, `account_links`, `record_owners`, `custom_fields`, `deals` with stage `history`, `tickets`, `deal_ticket_custom_fields`) with a SHA-256 audit receipt over per-section counts. Over 4 MiB it fails with per-section totals and no receipt; then page each section with `section`/`offset`/`limit` until `complete` |
-| `freewill.crm_gdpr_forget` | — | `project_id`, `contact_id` | — | Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt whose `sections` list the rows erased per section; the hash covers those counts, the project and the contact |
+| `freewill_crm_upsert_contact` | — | `project_id` | `canonical_person_id`, `full_name`, `email`, `phone`, `whatsapp_id`, `ig_handle`, `stripe_customer_id`, `lastlink_customer_id`, `tags_csv`, `enrichment_json` | Upsert a customer contact and sync normalized identities in isolated crm.db |
+| `freewill_crm_lookup_contact` | listed only ¹ | `project_id` | `contact_id`, `kind` (`email\|phone\|whatsapp\|ig\|stripe\|lastlink`), `value` | Resolve a customer contact by id or O(1) indexed identity (email/phone/whatsapp/ig/stripe/lastlink) |
+| `freewill_crm_record_consent` | — | `project_id`, `contact_id`, `channel`, `status` | `source`, `proof_hash` | Record channel opt-in/opt-out/revoked consent with SHA-256 proof and auto-suppression |
+| `freewill_crm_account_upsert` | — | `project_id` | `account_id`, `name`, `domain`, `industry`, `size_band`, `lifecycle`, `tags_csv`, `owner_id` | Upsert a company/account by id or normalized domain with lifecycle prospect\|customer\|churned, tags and owner |
+| `freewill_crm_account_get` | — | `project_id` | `account_id`, `lifecycle`, `owner_id`, `tag`, `limit`, `cursor` | Get an account view (linked contacts, LTV revenue rollup, custom fields) by account_id, or list accounts filtered by lifecycle/owner_id/tag with keyset cursor |
+| `freewill_crm_account_link` | — | `project_id`, `contact_id` | `account_id`, `role`, `is_primary`, `unlink`, `auto` | Link or unlink a contact to an account (one primary per contact), or auto-link by business email domain skipping free-mail |
+| `freewill_crm_owner_assign` | — | `project_id`, `record_kind`, `record_id` | `owner_id`, `unassign` | Assign or unassign an operator/agent owner handle for a contact\|account\|deal\|ticket record |
+| `freewill_crm_owner_list` | — | `project_id`, `owner_id` | `record_kind`, `limit` | List records owned by an operator/agent handle, optionally filtered by record_kind |
+| `freewill_crm_field_define` | — | `project_id`, `record_kind`, `key`, `field_type` | `label`, `options_csv`, `required` | Define a typed custom field (text\|number\|bool\|date\|enum) for a record kind; max 100 per kind |
+| `freewill_crm_field_set` | — | `project_id`, `record_kind`, `record_id`, `key` | `value` | Set (or clear with empty value) a strictly validated custom field value on a record and return its fields |
+| `freewill_crm_gdpr_export` | — | `project_id`, `contact_id` | `section`, `offset`, `limit`, `max_bytes` | Export a complete portable GDPR/LGPD JSON bundle for a contact (incl. the full `timeline`, `account_links`, `record_owners`, `custom_fields`, `deals` with stage `history`, `tickets`, `deal_ticket_custom_fields`) with a SHA-256 audit receipt over per-section counts. Over 4 MiB it fails with per-section totals and no receipt; then page each section with `section`/`offset`/`limit` until `complete` |
+| `freewill_crm_gdpr_forget` | — | `project_id`, `contact_id` | — | Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt whose `sections` list the rows erased per section; the hash covers those counts, the project and the contact |
 
-The export bundle holds the contact, consents, messages, timeline, attributions, revenue events, feedback, account links, record owners, custom fields, deals with stage history, and tickets (cl-ea1b, `1da5b00`). cl-6062 added the full timeline (no 200-event cap) and `deal_ticket_custom_fields`, the custom field values on the contact's deals and tickets. Forget deletes those values in the same transaction. The receipt hashes a count for each section, never their values. Forget (cl-b584) deletes the contact's revenue events, except an event a deal links as its revenue: that one is kept for the forecast with `contact_id` cleared and `external_event_id` set to `forgotten:<event id>`. The receipt lists both counts (`revenue_events`, `revenue_events_anonymized`); `freewill.crm_record_revenue` rejects external ids that start with `forgotten:`.
+The export bundle holds the contact, consents, messages, timeline, attributions, revenue events, feedback, account links, record owners, custom fields, deals with stage history, and tickets (cl-ea1b, `1da5b00`). cl-6062 added the full timeline (no 200-event cap) and `deal_ticket_custom_fields`, the custom field values on the contact's deals and tickets. Forget deletes those values in the same transaction. The receipt hashes a count for each section, never their values. Forget (cl-b584) deletes the contact's revenue events, except an event a deal links as its revenue: that one is kept for the forecast with `contact_id` cleared and `external_event_id` set to `forgotten:<event id>`. The receipt lists both counts (`revenue_events`, `revenue_events_anonymized`); `freewill_crm_record_revenue` rejects external ids that start with `forgotten:`.
 
-### 1.2 Sales
+### 1.2 Sales, Lead Scoring & Routing
 
-Pipelines with ordered stages, deals, the lead inbox, stale-deal tracking and a weighted forecast, plus payment events and LTV. Every project gets a default pipeline (`pipe_default_<project>`) with stages `new`, `qualified`, `demo`, `proposal`, `negotiation`, `won` and `lost`. Custom pipelines are HTTP-only (`POST /api/crm/pipelines`).
+Pipelines with ordered stages, deals, the lead inbox, stale-deal tracking, deterministic lead scoring, round-robin assignment and a weighted forecast, plus payment events and LTV. Every project gets a default pipeline (`pipe_default_<project>`) with stages `new`, `qualified`, `demo`, `proposal`, `negotiation`, `won` and `lost`. Custom pipelines are HTTP-only (`POST /api/crm/pipelines`).
 
 - Marking a deal `lost` needs a `lost_reason`. A closed deal must be reopened before it can move.
 - Winning a deal promotes its contact to `paid` when the lifecycle rules allow that move. A contact that is already `paid` or `advocate` keeps its stage.
-- `freewill.crm_deal_update` links a revenue event only if it belongs to the same contact and uses the same currency. Each revenue event links to at most one deal.
+- `freewill_crm_deal_update` links a revenue event only if it belongs to the same contact and uses the same currency. Each revenue event links to at most one deal.
 - A deal is stale when it is open and its next-step due time is unset or past.
 - No sales tool is money-gated.
 
 | Tool | Gate | Required | Optional | What it does |
 |---|---|---|---|---|
-| `freewill.crm_pipeline_list` | — | `project_id` | — | List sales pipelines with ordered stages and win probabilities (seeds the default pipeline) |
-| `freewill.crm_deal_create` | — | `project_id`, `contact_id`, `title` | `pipeline_id`, `stage_key`, `account_id`, `owner_id`, `amount_cents`, `currency`, `expected_close_s`, `next_step`, `next_step_due_s`, `source` | Create an open deal for an existing contact in a pipeline stage |
-| `freewill.crm_deal_move` | — | `project_id`, `deal_id` | `stage_key`, `outcome`, `lost_reason` | Move a deal to a stage, or set outcome won\|lost\|reopen (lost needs lost_reason) |
-| `freewill.crm_deal_update` | — | `project_id`, `deal_id` | `next_step`, `next_step_due_s`, `owner_id`, `revenue_event_id` | Set a deal next step and due time, assign owner, or link a same-contact revenue event |
-| `freewill.crm_deal_list` | — | `project_id` | `deal_id`, `status`, `owner_id`, `pipeline_id`, `contact_id`, `stale`, `limit` | Get one deal with stage history (deal_id), list deals by filters, or list stale open deals (stale=true) |
-| `freewill.crm_lead_inbox` | — | `project_id` | `source`, `tag`, `limit` | List lead-stage contacts with no open deal, optionally by utm source or tag |
-| `freewill.crm_lead_convert` | — | `project_id`, `contact_id` | `title`, `pipeline_id`, `stage_key`, `owner_id`, `amount_cents`, `currency`, `expected_close_s`, `next_step`, `next_step_due_s`, `source` | Convert a lead-stage contact with no open deal into a new open deal |
-| `freewill.crm_forecast` | — | `project_id` | `currency`, `from_s`, `to_s` | Weighted pipeline by close month and owner, won commit, win rate and sales cycle over a window |
-| `freewill.crm_record_revenue` | listed only ¹ | `project_id`, `contact_id`, `provider`, `external_event_id`, `amount_cents` | `currency`, `status` | Record an idempotent Stripe or Lastlink revenue event and atomically update contact LTV |
+| `freewill_crm_pipeline_list` | — | `project_id` | — | List sales pipelines with ordered stages and win probabilities (seeds the default pipeline) |
+| `freewill_crm_deal_create` | — | `project_id`, `contact_id`, `title` | `pipeline_id`, `stage_key`, `account_id`, `owner_id`, `amount_cents`, `currency`, `expected_close_s`, `next_step`, `next_step_due_s`, `source` | Create an open deal for an existing contact in a pipeline stage |
+| `freewill_crm_deal_move` | — | `project_id`, `deal_id` | `stage_key`, `outcome`, `lost_reason` | Move a deal to a stage, or set outcome won\|lost\|reopen (lost needs lost_reason) |
+| `freewill_crm_deal_update` | — | `project_id`, `deal_id` | `next_step`, `next_step_due_s`, `owner_id`, `revenue_event_id` | Set a deal next step and due time, assign owner, or link a same-contact revenue event |
+| `freewill_crm_deal_list` | — | `project_id` | `deal_id`, `status`, `owner_id`, `pipeline_id`, `contact_id`, `stale`, `limit` | Get one deal with stage history (deal_id), list deals by filters, or list stale open deals (stale=true) |
+| `freewill_crm_lead_inbox` | — | `project_id` | `source`, `tag`, `limit` | List lead-stage contacts with no open deal, optionally by utm source or tag |
+| `freewill_crm_lead_convert` | — | `project_id`, `contact_id` | `title`, `pipeline_id`, `stage_key`, `owner_id`, `amount_cents`, `currency`, `expected_close_s`, `next_step`, `next_step_due_s`, `source` | Convert a lead-stage contact with no open deal into a new open deal |
+| `freewill_crm_forecast` | — | `project_id` | `currency`, `from_s`, `to_s` | Weighted pipeline by close month and owner, won commit, win rate and sales cycle over a window |
+| `freewill_crm_record_revenue` | listed only ¹ | `project_id`, `contact_id`, `provider`, `external_event_id`, `amount_cents` | `currency`, `status` | Record an idempotent Stripe or Lastlink revenue event and atomically update contact LTV |
+| `freewill_crm_score_rule_upsert` | — | `project_id`, `name`, `field`, `op`, `points` | `id`, `value`, `active` | Create or update a deterministic lead scoring rule (`eq\|contains\|gte\|exists`, points `-100..100`) |
+| `freewill_crm_lead_score` | — | `project_id` | `contact_id`, `stage`, `limit` | Compute and persist deterministic lead score and breakdown for one contact or batch |
+| `freewill_crm_lead_assign` | — | `project_id`, `contact_id` | `pool_key`, `owner_ids`, `owners_csv` | Atomically round-robin assign a contact/lead to the next active owner in a project pool |
 
-### 1.3 Customer Support
+### 1.3 Customer Support & Help Center KB
 
-Tickets with SLA timers, macros, recorded replies, CSAT and ticket-to-feedback, on top of inbox threads and the `freewill.support.ingest` contract.
+Tickets with SLA timers, macros, recorded replies, CSAT, ticket-to-feedback, markdown Help Center KB articles + grounded Four-Stops answer drafts, on top of inbox threads and the `freewill_support_ingest` contract.
 
 - Statuses are `new`, `open`, `pending`, `on_hold`, `solved` and `closed`. `closed` is final, and a `solved` ticket can only reopen or close. `pending` and `on_hold` pause the resolution clock.
 - Default SLA targets (first response / resolution, in minutes) are `low` 1440/7200, `normal` 480/2880, `high` 120/1440 and `urgent` 30/240. Creating SLA policies and macros is HTTP-only.
 - A thread can have only one ticket that is not `closed`.
-- A ticket is money-gated when the call sets `money_gated`, its category is `billing` or `refund`, or its category or subject contains a Four-Stops signal. Solving it opens a `crm_ticket_solve` approval instead. After a human approves with `approval_decide` (or `POST /api/crm/tickets/approve`), call `freewill.crm_ticket_update` with `status: "solved"` again.
-- Replies and macros are recorded only. freewill never delivers them to the customer.
+- A ticket is money-gated when the call sets `money_gated`, its category is `billing` or `refund`, or its category or subject contains a Four-Stops signal. Solving it opens a `crm_ticket_solve` approval instead. After a human approves with `approval_decide` (or `POST /api/crm/tickets/approve`), call `freewill_crm_ticket_update` with `status: "solved"` again.
+- Replies, macros and KB answer drafts are recorded only. freewill never delivers them to the customer.
 
 | Tool | Gate | Required | Optional | What it does |
 |---|---|---|---|---|
-| `freewill.crm_ticket_open` | **money-gated** | `project_id`, `contact_id` | `thread_id`, `channel`, `body_text`, `subject`, `category`, `priority`, `assignee_id`, `external_ref`, `tags_csv`, `money_gated` | Open a support ticket on an existing contact thread or a first inbound message; billing/refund tickets are money_gated |
-| `freewill.crm_ticket_list` | — | `project_id` | `ticket_id`, `status`, `priority`, `assignee_id`, `contact_id`, `breached`, `limit` | Get one ticket by id or list the support queue filtered by status (or active), priority, assignee, contact, breached |
-| `freewill.crm_ticket_update` | **money-gated** | `project_id`, `ticket_id` | `status`, `priority`, `assignee_id`, `add_tags` | Change ticket status/priority/assignee/tags; solving a money_gated ticket only requests a Four-Stops approval |
-| `freewill.crm_ticket_reply` | — | `project_id`, `ticket_id`, `body_text` | `direction`, `external_id` | Record an agent (outbound) or customer (inbound) reply on the ticket thread; records only, never delivers |
-| `freewill.crm_ticket_sla_scan` | — | `project_id` | `window_s`, `limit` | Mark SLA breaches idempotently and return breached and due-soon tickets |
-| `freewill.crm_macro_apply` | **money-gated** | `project_id`, `ticket_id`, `macro_id` | — | Render a support macro for a ticket and apply its field changes; returns text and sends nothing |
-| `freewill.crm_ticket_csat` | — | `project_id` | `ticket_id`, `score`, `comment`, `summary`, `assignee_id`, `since_s`, `until_s` | Record the single 1..5 CSAT rating on a solved/closed ticket, or summarize CSAT when summary=true |
-| `freewill.crm_ticket_feedback` | — | `project_id`, `ticket_id` | `title` | Convert a ticket into a revenue-weighted roadmap feedback item and link it |
-| `freewill.crm_ingest_message` | — | `project_id`, `contact_id`, `channel`, `direction`, `body_text` | `external_thread_id`, `external_id` | Ingest inbound or outbound channel message, update 24h thread window, and append timeline |
-| `freewill.support.ingest` | **money-gated** | `project_id`, `summary` | `id`, `category`, `severity`, `created_ms`, `money_gated`, `auto_heal_allowed` | Ingest a getzeny.support ticket enforcing Four-Stops billing lock and Work Board tracking |
+| `freewill_crm_ticket_open` | **money-gated** | `project_id`, `contact_id` | `thread_id`, `channel`, `body_text`, `subject`, `category`, `priority`, `assignee_id`, `external_ref`, `tags_csv`, `money_gated` | Open a support ticket on an existing contact thread or a first inbound message; billing/refund tickets are money_gated |
+| `freewill_crm_ticket_list` | — | `project_id` | `ticket_id`, `status`, `priority`, `assignee_id`, `contact_id`, `breached`, `limit` | Get one ticket by id or list the support queue filtered by status (or active), priority, assignee, contact, breached |
+| `freewill_crm_ticket_update` | **money-gated** | `project_id`, `ticket_id` | `status`, `priority`, `assignee_id`, `add_tags` | Change ticket status/priority/assignee/tags; solving a money_gated ticket only requests a Four-Stops approval |
+| `freewill_crm_ticket_reply` | — | `project_id`, `ticket_id`, `body_text` | `direction`, `external_id` | Record an agent (outbound) or customer (inbound) reply on the ticket thread; records only, never delivers |
+| `freewill_crm_ticket_sla_scan` | — | `project_id` | `window_s`, `limit` | Mark SLA breaches idempotently and return breached and due-soon tickets |
+| `freewill_crm_macro_apply` | **money-gated** | `project_id`, `ticket_id`, `macro_id` | — | Render a support macro for a ticket and apply its field changes; returns text and sends nothing |
+| `freewill_crm_ticket_csat` | — | `project_id` | `ticket_id`, `score`, `comment`, `summary`, `assignee_id`, `since_s`, `until_s` | Record the single 1..5 CSAT rating on a solved/closed ticket, or summarize CSAT when summary=true |
+| `freewill_crm_ticket_feedback` | — | `project_id`, `ticket_id` | `title` | Convert a ticket into a revenue-weighted roadmap feedback item and link it |
+| `freewill_crm_ingest_message` | — | `project_id`, `contact_id`, `channel`, `direction`, `body_text` | `external_thread_id`, `external_id` | Ingest inbound or outbound channel message, update 24h thread window, and append timeline |
+| `freewill_crm_kb_upsert` | — | `project_id`, `slug`, `title` | `body_md`, `category`, `tags_json`, `status` | Create or update a markdown Help Center article by project_id and slug (draft\|published\|archived) |
+| `freewill_crm_kb_search` | — | `project_id` | `query`, `q`, `limit` | Search published Help Center articles for a project with token-scored snippets |
+| `freewill_crm_kb_draft_answer` | **money-gated** | `project_id`, `ticket_id` | `queue_decision` | Draft a grounded Help Center answer for a support ticket with Four-Stops billing/refund human gate; never auto-sends |
+| `freewill_support_ingest` | **money-gated** | `project_id`, `summary` | `id`, `category`, `severity`, `created_ms`, `money_gated`, `auto_heal_allowed` | Ingest a getzeny.support ticket enforcing Four-Stops billing lock and Work Board tracking |
 
-### 1.4 Marketing
+### 1.4 Marketing & Outbound Webhooks
 
 Creating segments and campaigns, delivery feedback, referrals and the CAPI outbox are HTTP-only today. See [HTTP-only CRM routes](#http-only-crm-routes).
 
 | Tool | Gate | Required | Optional | What it does |
 |---|---|---|---|---|
-| `freewill.crm_eval_segment` | — | `project_id` | `segment_id`, `stage_filter`, `tag_filter`, `channel_filter`, `min_ltv_cents` | Evaluate a saved or ad-hoc customer segment with parameterized SQL respecting consents and suppressions |
-| `freewill.crm_queue_campaign` | **money-gated** | `project_id`, `campaign_id` | `is_cold_outbound` | Queue a campaign send with Four-Stops approval gate for bulk (>1) or cold outbound broadcasts |
-| `freewill.crm_queue_content` | **money-gated** | `project_id`, `channel`, `title` | `body`, `scheduled_s` | Queue outbound channel content into pending_approval with Four-Stops gate |
+| `freewill_crm_eval_segment` | — | `project_id` | `segment_id`, `stage_filter`, `tag_filter`, `channel_filter`, `min_ltv_cents` | Evaluate a saved or ad-hoc customer segment with parameterized SQL respecting consents and suppressions |
+| `freewill_crm_queue_campaign` | **money-gated** | `project_id`, `campaign_id` | `is_cold_outbound` | Queue a campaign send with Four-Stops approval gate for bulk (>1) or cold outbound broadcasts |
+| `freewill_crm_queue_content` | **money-gated** | `project_id`, `channel`, `title` | `body`, `scheduled_s` | Queue outbound channel content into pending_approval with Four-Stops gate |
+| `freewill_crm_webhook_register` | — | `project_id`, `url` | `event_types`, `secret`, `include_pii` | Register a signed outbound CRM webhook endpoint with SSRF validation and PII-redacted default payloads |
+| `freewill_crm_webhook_list` | — | `project_id` | — | List registered CRM webhook endpoints for a project with signing secrets redacted |
+| `freewill_crm_webhook_deliveries` | — | `project_id` | `status`, `limit` | List CRM webhook deliveries optionally filtered by status (pending\|retry_wait\|delivered\|dead_letter) |
+| `freewill_crm_webhook_replay` | — | `project_id`, `delivery_id` | — | Replay a dead-letter or failed CRM webhook delivery preserving its exact idempotency_key |
 
 ### 1.5 Decision evidence
 
 | Tool | Gate | Required | Optional | What it does |
 |---|---|---|---|---|
-| `freewill.crm_top_feedback` | — | `project_id` | `limit` | Rank customer feature requests by summed voter LTV cents |
+| `freewill_crm_top_feedback` | — | `project_id` | `limit` | Rank customer feature requests by summed voter LTV cents |
 
 ## 2. Decisions
 
 | Tool | Gate | Required | Optional | What it does |
 |---|---|---|---|---|
-| `freewill.propose_decision` | — | `title`, `context` | `project_id`, `app_id`, `format`, `bucket`, `proposer_agent`, `template_id`, `recommended_option_id`, `expected_impact`, `approval_id`, `options` | Propose a structured decision card (CHOICE requires 2-3 options, recommendation, and context) |
-| `freewill.decisions_feed` | — | — | `app`, `project_id`, `bucket`, `limit`, `include_suppressed` | Return the ranked For-You founder decision feed with 4-bucket balance, template quality, and Shadow CEO stats |
-| `freewill.decide` | **money-gated** | `chosen_option_id` | `decision_id`, `id`, `founder_why`, `approval_token`, `decided_by`, `spawn_task`, `auto_decide` | Decide an open decision, save taste rule, resolve linked Four-Stops approval, and atomically spawn work board task |
-| `freewill.vote_decision` | — | `vote` | `decision_id`, `id`, `reason` | Upvote (1) or downvote (-1) a decision question with a reason chip to tune or suppress noisy templates |
-| `freewill.skip_decision` | — | — | `decision_id`, `id` | Skip an open decision card (increments skip_count and applies skip decay) |
-| `freewill.ask_decision` | — | `title` | `project_id`, `app_id`, `question`, `context`, `bucket`, `proposer_agent` | Create a founder ASK card and automatically spawn a linked research,decision-options task |
-| `freewill.decision_lineage` | — | — | `decision_id`, `id` | Return end-to-bottom lineage: decision, options, votes, taste_rule, tasks, commit_receipts, otel_summary, experiments, financial_return_cents |
-| `freewill.record_commit_receipt` | — | `sha`, `project_id` | `task_id`, `decision_id`, `agent`, `verified_json`, `latency_ms`, `revenue_delta_cents` | Record a landed clot commit receipt linked to a task and decision with verified proof and revenue delta |
+| `freewill_propose_decision` | — | `title`, `context` | `project_id`, `app_id`, `format`, `bucket`, `proposer_agent`, `template_id`, `recommended_option_id`, `expected_impact`, `approval_id`, `options` | Propose a structured decision card (CHOICE requires 2-3 options, recommendation, and context) |
+| `freewill_decisions_feed` | — | — | `app`, `project_id`, `bucket`, `limit`, `include_suppressed` | Return the ranked For-You founder decision feed with 4-bucket balance, template quality, and Shadow CEO stats |
+| `freewill_decide` | **money-gated** | `chosen_option_id` | `decision_id`, `id`, `founder_why`, `approval_token`, `decided_by`, `spawn_task`, `auto_decide` | Decide an open decision, save taste rule, resolve linked Four-Stops approval, and atomically spawn work board task |
+| `freewill_vote_decision` | — | `vote` | `decision_id`, `id`, `reason` | Upvote (1) or downvote (-1) a decision question with a reason chip to tune or suppress noisy templates |
+| `freewill_skip_decision` | — | — | `decision_id`, `id` | Skip an open decision card (increments skip_count and applies skip decay) |
+| `freewill_ask_decision` | — | `title` | `project_id`, `app_id`, `question`, `context`, `bucket`, `proposer_agent` | Create a founder ASK card and automatically spawn a linked research,decision-options task |
+| `freewill_decision_lineage` | — | — | `decision_id`, `id` | Return end-to-bottom lineage: decision, options, votes, taste_rule, tasks, commit_receipts, otel_summary, experiments, financial_return_cents |
+| `freewill_record_commit_receipt` | — | `sha`, `project_id` | `task_id`, `decision_id`, `agent`, `verified_json`, `latency_ms`, `revenue_delta_cents` | Record a landed clot commit receipt linked to a task and decision with verified proof and revenue delta |
 
-Decision tools take `id` as an alias for `decision_id`. A `CHOICE` card needs 2–3 options plus a recommendation and context. To ground a card in customer evidence, pass ranked items from `freewill.crm_top_feedback` and revenue figures as the card's `context` and `expected_impact`. Nothing creates decisions from CRM data automatically.
+Decision tools take `id` as an alias for `decision_id`. A `CHOICE` card needs 2–3 options plus a recommendation and context. To ground a card in customer evidence, pass ranked items from `freewill_crm_top_feedback` and revenue figures as the card's `context` and `expected_impact`. Nothing creates decisions from CRM data automatically.
 
 ## 3. Engine
 
@@ -268,7 +283,7 @@ The engine is the ops layer underneath the CRM. It covers durable loops, the wor
 
 ## HTTP-only CRM Routes
 
-These CRM operations have no MCP tool yet. Call them over HTTP. Paths are relative to `/api/crm/`.
+These CRM operations have no MCP tool yet. Call them over HTTP. Paths are relative to `/api/crm/`. All `POST /api/crm/*` routes require a valid JSON object body (invalid JSON returns `400` with `error_code: "invalid_json"`).
 
 | Area | Routes |
 |---|---|
@@ -279,4 +294,4 @@ These CRM operations have no MCP tool yet. Call them over HTTP. Paths are relati
 | Sales | `POST /pipelines` (custom pipelines) |
 | Support | `POST /tickets/approve`, `GET /macros`, `POST /macros`, `GET /sla/policies`, `POST /sla/policies` |
 
-Unlinking and unassigning are not in this list because they also work over MCP: pass `unlink: true` to `freewill.crm_account_link` or `unassign: true` to `freewill.crm_owner_assign`. A gated ticket solve can also be approved over MCP with `approval_decide`, then finished with `freewill.crm_ticket_update`. The full route list is in [Architecture](ARCHITECTURE.md#crm-http-routes).
+Unlinking and unassigning are not in this list because they also work over MCP: pass `unlink: true` to `freewill_crm_account_link` or `unassign: true` to `freewill_crm_owner_assign`. A gated ticket solve can also be approved over MCP with `approval_decide`, then finished with `freewill_crm_ticket_update`. The full route list is in [Architecture](ARCHITECTURE.md#crm-http-routes).

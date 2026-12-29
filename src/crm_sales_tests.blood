@@ -340,9 +340,9 @@ test "crm sales http routes and mcp tools round-trip with project isolation" {
         let tools: Vec<bloodkit.mcp.McpTool> = []
         push_tools_crm_sales(mut tools)
         assert tools.len() == 8u64
-        for t in tools { assert t.name.starts_with("freewill.crm_") && !t.money_gated }
+        for t in tools { assert t.name.starts_with("freewill_crm_") && !t.money_gated }
         let .Some(list_resp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else { assert false; return }
-        assert list_resp.contains("\"freewill.crm_forecast\"") && list_resp.contains("\"freewill.crm_deal_move\"")
+        assert list_resp.contains("\"freewill_crm_forecast\"") && list_resp.contains("\"freewill_crm_deal_move\"")
 
         let cid = sales_test_contact(mut crm, "eddy", "wire@example.com", "", now_val / 1000i64)?
         let .Some(r1) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(2i64, "freewill.crm_deal_create", "{\"project_id\":\"eddy\",\"contact_id\":\"${cid}\",\"title\":\"Wire deal\",\"amount_cents\":12000,\"owner_id\":\"rep_a\"}")) else { assert false; return }

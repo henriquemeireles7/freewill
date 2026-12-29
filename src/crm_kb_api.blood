@@ -196,13 +196,13 @@ pub fn route_crm_kb(
 // ---------------------------------------------------------------------------
 
 pub fn push_tools_crm_kb(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    add_mcp_tool(mut tools, "freewill.crm_kb_upsert", "Create or update a markdown Help Center article by project_id and slug (draft|published|archived)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"slug":{"type":"string"},"title":{"type":"string"},"body_md":{"type":"string"},"category":{"type":"string"},"tags_json":{"type":"string"},"status":{"type":"string"}},"required":["project_id","slug","title"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_kb_search", "Search published Help Center articles for a project with token-scored snippets", r#"{"type":"object","properties":{"project_id":{"type":"string"},"query":{"type":"string"},"q":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_kb_draft_answer", "Draft a grounded Help Center answer for a support ticket with Four-Stops billing/refund human gate; never auto-sends", r#"{"type":"object","properties":{"project_id":{"type":"string"},"ticket_id":{"type":"string"},"queue_decision":{"type":"boolean"}},"required":["project_id","ticket_id"]}"#, true)
+    add_mcp_tool(mut tools, "freewill_crm_kb_upsert", "Create or update a markdown Help Center article by project_id and slug (draft|published|archived)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"slug":{"type":"string"},"title":{"type":"string"},"body_md":{"type":"string"},"category":{"type":"string"},"tags_json":{"type":"string"},"status":{"type":"string"}},"required":["project_id","slug","title"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_kb_search", "Search published Help Center articles for a project with token-scored snippets", r#"{"type":"object","properties":{"project_id":{"type":"string"},"query":{"type":"string"},"q":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_kb_draft_answer", "Draft a grounded Help Center answer for a support ticket with Four-Stops billing/refund human gate; never auto-sends", r#"{"type":"object","properties":{"project_id":{"type":"string"},"ticket_id":{"type":"string"},"queue_decision":{"type":"boolean"}},"required":["project_id","ticket_id"]}"#, true)
 }
 
 priv fn kb_mcp_is_write(name: str) -> bool {
-    name == "freewill.crm_kb_upsert" || name == "freewill.crm_kb_draft_answer"
+    name == "freewill_crm_kb_upsert" || name == "freewill_crm_kb_draft_answer"
 }
 
 pub fn dispatch_mcp_crm_kb(
@@ -212,23 +212,24 @@ pub fn dispatch_mcp_crm_kb(
     args: Option<std.json.Cursor>,
     now_s: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if !name.starts_with("freewill.crm_kb_") { return .None }
+    let canon = canonical_mcp_tool_name(name)
+    if !canon.starts_with("freewill_crm_kb_") { return .None }
     let explicit_proj = crm_mcp_explicit_project(args)
-    if kb_mcp_is_write(name) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
+    if kb_mcp_is_write(canon) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
     let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
-    if name == "freewill.crm_kb_upsert" {
+    if canon == "freewill_crm_kb_upsert" {
         return .Some(try {
             (true, std.json.encode(kb_upsert_article(mut crm_db, kb_article_input_from(proj, args), now_s)?))
         } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
     }
-    if name == "freewill.crm_kb_search" {
+    if canon == "freewill_crm_kb_search" {
         return .Some(try {
             let q = d_str2(args, "query", "q", "")
             let hits = kb_search_articles(mut crm_db, proj.clone(), q.clone(), d_i64(args, "limit", 10i64))?
             (true, std.json.encode(CrmKbSearchResp { ok: true, project_id: proj, query: q, hits: hits.clone(), count: hits.len().to_i64() }))
         } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
     }
-    if name == "freewill.crm_kb_draft_answer" {
+    if canon == "freewill_crm_kb_draft_answer" {
         return .Some(try {
             let tid = d_str2(args, "ticket_id", "id", "")
             let d = kb_draft_ticket_answer(mut ops_db, mut crm_db, proj, tid, d_bool(args, "queue_decision", true), now_s)?

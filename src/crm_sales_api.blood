@@ -379,14 +379,14 @@ pub fn route_crm_sales(
 // ---------------------------------------------------------------------------
 
 pub fn push_tools_crm_sales(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    add_mcp_tool(mut tools, "freewill.crm_pipeline_list", "List sales pipelines with ordered stages and win probabilities (seeds the default pipeline)", r#"{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_deal_create", "Create an open deal for an existing contact in a pipeline stage", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"title":{"type":"string"},"pipeline_id":{"type":"string"},"stage_key":{"type":"string"},"account_id":{"type":"string"},"owner_id":{"type":"string"},"amount_cents":{"type":"integer"},"currency":{"type":"string"},"expected_close_s":{"type":"integer"},"next_step":{"type":"string"},"next_step_due_s":{"type":"integer"},"source":{"type":"string"}},"required":["project_id","contact_id","title"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_deal_move", "Move a deal to a stage, or set outcome won|lost|reopen (lost needs lost_reason)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"deal_id":{"type":"string"},"stage_key":{"type":"string"},"outcome":{"type":"string","enum":["won","lost","reopen"]},"lost_reason":{"type":"string"}},"required":["project_id","deal_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_deal_update", "Set a deal next step and due time, assign owner, or link a same-contact revenue event", r#"{"type":"object","properties":{"project_id":{"type":"string"},"deal_id":{"type":"string"},"next_step":{"type":"string"},"next_step_due_s":{"type":"integer"},"owner_id":{"type":"string"},"revenue_event_id":{"type":"string"}},"required":["project_id","deal_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_deal_list", "Get one deal with stage history (deal_id), list deals by filters, or list stale open deals (stale=true)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"deal_id":{"type":"string"},"status":{"type":"string"},"owner_id":{"type":"string"},"pipeline_id":{"type":"string"},"contact_id":{"type":"string"},"stale":{"type":"boolean"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_lead_inbox", "List lead-stage contacts with no open deal, optionally by utm source or tag", r#"{"type":"object","properties":{"project_id":{"type":"string"},"source":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_lead_convert", "Convert a lead-stage contact with no open deal into a new open deal", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"title":{"type":"string"},"pipeline_id":{"type":"string"},"stage_key":{"type":"string"},"owner_id":{"type":"string"},"amount_cents":{"type":"integer"},"currency":{"type":"string"},"expected_close_s":{"type":"integer"},"next_step":{"type":"string"},"next_step_due_s":{"type":"integer"},"source":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_forecast", "Weighted pipeline by close month and owner, won commit, win rate and sales cycle over a window", r#"{"type":"object","properties":{"project_id":{"type":"string"},"currency":{"type":"string"},"from_s":{"type":"integer"},"to_s":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_pipeline_list", "List sales pipelines with ordered stages and win probabilities (seeds the default pipeline)", r#"{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_deal_create", "Create an open deal for an existing contact in a pipeline stage", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"title":{"type":"string"},"pipeline_id":{"type":"string"},"stage_key":{"type":"string"},"account_id":{"type":"string"},"owner_id":{"type":"string"},"amount_cents":{"type":"integer"},"currency":{"type":"string"},"expected_close_s":{"type":"integer"},"next_step":{"type":"string"},"next_step_due_s":{"type":"integer"},"source":{"type":"string"}},"required":["project_id","contact_id","title"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_deal_move", "Move a deal to a stage, or set outcome won|lost|reopen (lost needs lost_reason)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"deal_id":{"type":"string"},"stage_key":{"type":"string"},"outcome":{"type":"string","enum":["won","lost","reopen"]},"lost_reason":{"type":"string"}},"required":["project_id","deal_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_deal_update", "Set a deal next step and due time, assign owner, or link a same-contact revenue event", r#"{"type":"object","properties":{"project_id":{"type":"string"},"deal_id":{"type":"string"},"next_step":{"type":"string"},"next_step_due_s":{"type":"integer"},"owner_id":{"type":"string"},"revenue_event_id":{"type":"string"}},"required":["project_id","deal_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_deal_list", "Get one deal with stage history (deal_id), list deals by filters, or list stale open deals (stale=true)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"deal_id":{"type":"string"},"status":{"type":"string"},"owner_id":{"type":"string"},"pipeline_id":{"type":"string"},"contact_id":{"type":"string"},"stale":{"type":"boolean"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_lead_inbox", "List lead-stage contacts with no open deal, optionally by utm source or tag", r#"{"type":"object","properties":{"project_id":{"type":"string"},"source":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_lead_convert", "Convert a lead-stage contact with no open deal into a new open deal", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"title":{"type":"string"},"pipeline_id":{"type":"string"},"stage_key":{"type":"string"},"owner_id":{"type":"string"},"amount_cents":{"type":"integer"},"currency":{"type":"string"},"expected_close_s":{"type":"integer"},"next_step":{"type":"string"},"next_step_due_s":{"type":"integer"},"source":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_forecast", "Weighted pipeline by close month and owner, won commit, win rate and sales cycle over a window", r#"{"type":"object","properties":{"project_id":{"type":"string"},"currency":{"type":"string"},"from_s":{"type":"integer"},"to_s":{"type":"integer"}},"required":["project_id"]}"#, false)
 }
 
 priv fn mcp_deal_move(mut db: bsqlite.Database, proj: str, args: Option<std.json.Cursor>, now_s: i64) -> CrmDeal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
@@ -410,11 +410,11 @@ priv fn mcp_deal_list(mut db: bsqlite.Database, proj: str, args: Option<std.json
 
 priv fn sales_mcp_is_write(name: str) -> bool {
     match name {
-        "freewill.crm_pipeline_list"
-        | "freewill.crm_deal_create"
-        | "freewill.crm_deal_move"
-        | "freewill.crm_deal_update"
-        | "freewill.crm_lead_convert" => true
+        "freewill_crm_pipeline_list"
+        | "freewill_crm_deal_create"
+        | "freewill_crm_deal_move"
+        | "freewill_crm_deal_update"
+        | "freewill_crm_lead_convert" => true
         _ => false
     }
 }
@@ -422,16 +422,16 @@ priv fn sales_mcp_is_write(name: str) -> bool {
 priv fn mcp_sales_call(
     mut db: bsqlite.Database, name: str, proj: str, args: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
-    if name == "freewill.crm_pipeline_list" { return .Some(std.json.encode(CrmPipelinesResp { items: list_pipelines(mut db, proj, now_s)? })) }
-    if name == "freewill.crm_deal_create" { return .Some(std.json.encode(create_deal(mut db, deal_input_from(proj, args), now_s)?)) }
-    if name == "freewill.crm_deal_move" { return .Some(std.json.encode(mcp_deal_move(mut db, proj, args, now_s)?)) }
-    if name == "freewill.crm_deal_update" { return .Some(std.json.encode(apply_deal_update(mut db, proj, args, now_s)?)) }
-    if name == "freewill.crm_deal_list" { return .Some(mcp_deal_list(mut db, proj, args, now_s)?) }
-    if name == "freewill.crm_lead_inbox" {
+    if name == "freewill_crm_pipeline_list" { return .Some(std.json.encode(CrmPipelinesResp { items: list_pipelines(mut db, proj, now_s)? })) }
+    if name == "freewill_crm_deal_create" { return .Some(std.json.encode(create_deal(mut db, deal_input_from(proj, args), now_s)?)) }
+    if name == "freewill_crm_deal_move" { return .Some(std.json.encode(mcp_deal_move(mut db, proj, args, now_s)?)) }
+    if name == "freewill_crm_deal_update" { return .Some(std.json.encode(apply_deal_update(mut db, proj, args, now_s)?)) }
+    if name == "freewill_crm_deal_list" { return .Some(mcp_deal_list(mut db, proj, args, now_s)?) }
+    if name == "freewill_crm_lead_inbox" {
         return .Some(std.json.encode(CrmLeadInboxResp { items: lead_inbox(mut db, proj, d_str(args, "source", ""), d_str(args, "tag", ""), d_i64(args, "limit", 50i64))? }))
     }
-    if name == "freewill.crm_lead_convert" { return .Some(std.json.encode(convert_lead_to_deal(mut db, deal_input_from(proj, args), now_s)?)) }
-    if name == "freewill.crm_forecast" {
+    if name == "freewill_crm_lead_convert" { return .Some(std.json.encode(convert_lead_to_deal(mut db, deal_input_from(proj, args), now_s)?)) }
+    if name == "freewill_crm_forecast" {
         let to_s = d_i64(args, "to_s", now_s)
         return .Some(std.json.encode(sales_forecast(mut db, proj, d_str(args, "currency", "USD"), d_i64(args, "from_s", to_s - FORECAST_DEFAULT_WINDOW_S), to_s)?))
     }
@@ -441,13 +441,14 @@ priv fn mcp_sales_call(
 pub fn dispatch_mcp_crm_sales(
     mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let mine = name.starts_with("freewill.crm_deal") || name.starts_with("freewill.crm_pipeline") || name.starts_with("freewill.crm_lead") || name.starts_with("freewill.crm_forecast")
+    let canon = canonical_mcp_tool_name(name)
+    let mine = canon.starts_with("freewill_crm_deal") || canon.starts_with("freewill_crm_pipeline") || canon.starts_with("freewill_crm_lead") || canon.starts_with("freewill_crm_forecast")
     if !mine { return .None }
     let explicit_proj = crm_mcp_explicit_project(args)
-    if sales_mcp_is_write(name) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
+    if sales_mcp_is_write(canon) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
     let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
     try {
-        match mcp_sales_call(mut crm_db, name, proj, args, now_s)? {
+        match mcp_sales_call(mut crm_db, canon, proj, args, now_s)? {
             .Some(body) => .Some((true, body))
             .None => .None
         }

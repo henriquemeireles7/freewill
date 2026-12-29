@@ -302,13 +302,13 @@ test "crm http api and stdio mcp round-trip including money_gated metadata" {
         let server = build_freewill_mcp_server()
         let now_val = now_ms()
 
-        // MCP tools/list exposes all 11 freewill.crm_* tools & money_gated flags on send/publish
+        // MCP tools/list exposes all 11 freewill_crm_* tools & money_gated flags on send/publish
         let .Some(list_resp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else { assert false; return }
-        assert list_resp.contains("\"freewill.crm_upsert_contact\"")
-        assert list_resp.contains("\"freewill.crm_lookup_contact\"")
-        assert list_resp.contains("\"freewill.crm_queue_campaign\"")
-        assert list_resp.contains("\"freewill.crm_gdpr_forget\"")
-        assert list_resp.contains("\"freewill.crm_queue_content\"")
+        assert list_resp.contains("\"freewill_crm_upsert_contact\"")
+        assert list_resp.contains("\"freewill_crm_lookup_contact\"")
+        assert list_resp.contains("\"freewill_crm_queue_campaign\"")
+        assert list_resp.contains("\"freewill_crm_gdpr_forget\"")
+        assert list_resp.contains("\"freewill_crm_queue_content\"")
 
         // MCP upsert + lookup + consent + revenue + gdpr_forget round-trip
         let .Some(r1) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(2i64, "freewill.crm_upsert_contact", "{\"project_id\":\"eddy\",\"full_name\":\"MCP User\",\"email\":\"mcp@example.com\"}")) else { assert false; return }

@@ -638,22 +638,22 @@ pub fn route_crm_accounts(
 }
 
 pub fn push_tools_crm_accounts(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    add_mcp_tool(mut tools, "freewill.crm_account_upsert", "Upsert a company/account by id or normalized domain with lifecycle prospect|customer|churned, tags and owner", r#"{"type":"object","properties":{"project_id":{"type":"string"},"account_id":{"type":"string"},"name":{"type":"string"},"domain":{"type":"string"},"industry":{"type":"string"},"size_band":{"type":"string"},"lifecycle":{"type":"string"},"tags_csv":{"type":"string"},"owner_id":{"type":"string"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_account_get", "Get an account view (linked contacts, LTV revenue rollup, custom fields) by account_id, or list accounts filtered by lifecycle/owner_id/tag with keyset cursor", r#"{"type":"object","properties":{"project_id":{"type":"string"},"account_id":{"type":"string"},"lifecycle":{"type":"string"},"owner_id":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_account_link", "Link or unlink a contact to an account (one primary per contact), or auto-link by business email domain skipping free-mail", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"account_id":{"type":"string"},"role":{"type":"string"},"is_primary":{"type":"boolean"},"unlink":{"type":"boolean"},"auto":{"type":"boolean"}},"required":["project_id","contact_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_owner_assign", "Assign or unassign an operator/agent owner handle for a contact|account|deal|ticket record", r#"{"type":"object","properties":{"project_id":{"type":"string"},"record_kind":{"type":"string"},"record_id":{"type":"string"},"owner_id":{"type":"string"},"unassign":{"type":"boolean"}},"required":["project_id","record_kind","record_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_owner_list", "List records owned by an operator/agent handle, optionally filtered by record_kind", r#"{"type":"object","properties":{"project_id":{"type":"string"},"owner_id":{"type":"string"},"record_kind":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id","owner_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_field_define", "Define a typed custom field (text|number|bool|date|enum) for a record kind; max 100 per kind", r#"{"type":"object","properties":{"project_id":{"type":"string"},"record_kind":{"type":"string"},"key":{"type":"string"},"label":{"type":"string"},"field_type":{"type":"string"},"options_csv":{"type":"string"},"required":{"type":"boolean"}},"required":["project_id","record_kind","key","field_type"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_field_set", "Set (or clear with empty value) a strictly validated custom field value on a record and return its fields", r#"{"type":"object","properties":{"project_id":{"type":"string"},"record_kind":{"type":"string"},"record_id":{"type":"string"},"key":{"type":"string"},"value":{"type":"string"}},"required":["project_id","record_kind","record_id","key"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_account_upsert", "Upsert a company/account by id or normalized domain with lifecycle prospect|customer|churned, tags and owner", r#"{"type":"object","properties":{"project_id":{"type":"string"},"account_id":{"type":"string"},"name":{"type":"string"},"domain":{"type":"string"},"industry":{"type":"string"},"size_band":{"type":"string"},"lifecycle":{"type":"string"},"tags_csv":{"type":"string"},"owner_id":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_account_get", "Get an account view (linked contacts, LTV revenue rollup, custom fields) by account_id, or list accounts filtered by lifecycle/owner_id/tag with keyset cursor", r#"{"type":"object","properties":{"project_id":{"type":"string"},"account_id":{"type":"string"},"lifecycle":{"type":"string"},"owner_id":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_account_link", "Link or unlink a contact to an account (one primary per contact), or auto-link by business email domain skipping free-mail", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"account_id":{"type":"string"},"role":{"type":"string"},"is_primary":{"type":"boolean"},"unlink":{"type":"boolean"},"auto":{"type":"boolean"}},"required":["project_id","contact_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_owner_assign", "Assign or unassign an operator/agent owner handle for a contact|account|deal|ticket record", r#"{"type":"object","properties":{"project_id":{"type":"string"},"record_kind":{"type":"string"},"record_id":{"type":"string"},"owner_id":{"type":"string"},"unassign":{"type":"boolean"}},"required":["project_id","record_kind","record_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_owner_list", "List records owned by an operator/agent handle, optionally filtered by record_kind", r#"{"type":"object","properties":{"project_id":{"type":"string"},"owner_id":{"type":"string"},"record_kind":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id","owner_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_field_define", "Define a typed custom field (text|number|bool|date|enum) for a record kind; max 100 per kind", r#"{"type":"object","properties":{"project_id":{"type":"string"},"record_kind":{"type":"string"},"key":{"type":"string"},"label":{"type":"string"},"field_type":{"type":"string"},"options_csv":{"type":"string"},"required":{"type":"boolean"}},"required":["project_id","record_kind","key","field_type"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_field_set", "Set (or clear with empty value) a strictly validated custom field value on a record and return its fields", r#"{"type":"object","properties":{"project_id":{"type":"string"},"record_kind":{"type":"string"},"record_id":{"type":"string"},"key":{"type":"string"},"value":{"type":"string"}},"required":["project_id","record_kind","record_id","key"]}"#, false)
 }
 
 priv fn accounts_mcp_is_write(name: str) -> bool {
     match name {
-        "freewill.crm_account_upsert"
-        | "freewill.crm_account_link"
-        | "freewill.crm_owner_assign"
-        | "freewill.crm_field_define"
-        | "freewill.crm_field_set" => true
+        "freewill_crm_account_upsert"
+        | "freewill_crm_account_link"
+        | "freewill_crm_owner_assign"
+        | "freewill_crm_field_define"
+        | "freewill_crm_field_set" => true
         _ => false
     }
 }
@@ -661,33 +661,34 @@ priv fn accounts_mcp_is_write(name: str) -> bool {
 priv fn accounts_mcp(
     mut crm_db: bsqlite.Database, name: str, proj: str, a: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
-    if name == "freewill.crm_account_upsert" { return .Some(std.json.encode(upsert_account(mut crm_db, account_input_from(proj, a), now_s)?)) }
-    if name == "freewill.crm_account_get" {
+    if name == "freewill_crm_account_upsert" { return .Some(std.json.encode(upsert_account(mut crm_db, account_input_from(proj, a), now_s)?)) }
+    if name == "freewill_crm_account_get" {
         return .Some(account_get_json(
             mut crm_db, proj, d_str2(a, "account_id", "id", ""), d_str(a, "lifecycle", ""), d_str(a, "owner_id", ""),
             d_str(a, "tag", ""), d_i64(a, "limit", 0i64), d_str(a, "cursor", ""),
         )?)
     }
-    if name == "freewill.crm_account_link" { return .Some(account_link_json(mut crm_db, proj, a, false, now_s)?) }
-    if name == "freewill.crm_owner_assign" { return .Some(owner_assign_json(mut crm_db, proj, a, false, now_s)?) }
-    if name == "freewill.crm_owner_list" {
+    if name == "freewill_crm_account_link" { return .Some(account_link_json(mut crm_db, proj, a, false, now_s)?) }
+    if name == "freewill_crm_owner_assign" { return .Some(owner_assign_json(mut crm_db, proj, a, false, now_s)?) }
+    if name == "freewill_crm_owner_list" {
         return .Some(owned_json(mut crm_db, proj, d_str(a, "owner_id", ""), d_str(a, "record_kind", ""), d_i64(a, "limit", 0i64))?)
     }
-    if name == "freewill.crm_field_define" { return .Some(field_define_json(mut crm_db, proj, a, now_s)?) }
-    if name == "freewill.crm_field_set" { return .Some(field_set_json(mut crm_db, proj, a, now_s)?) }
+    if name == "freewill_crm_field_define" { return .Some(field_define_json(mut crm_db, proj, a, now_s)?) }
+    if name == "freewill_crm_field_set" { return .Some(field_set_json(mut crm_db, proj, a, now_s)?) }
     .None
 }
 
 pub fn dispatch_mcp_crm_accounts(
     mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let ours = name.starts_with("freewill.crm_account") || name.starts_with("freewill.crm_owner") || name.starts_with("freewill.crm_field")
+    let canon = canonical_mcp_tool_name(name)
+    let ours = canon.starts_with("freewill_crm_account") || canon.starts_with("freewill_crm_owner") || canon.starts_with("freewill_crm_field")
     if !ours { return .None }
     let explicit_proj = crm_mcp_explicit_project(args)
-    if accounts_mcp_is_write(name) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
+    if accounts_mcp_is_write(canon) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
     let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
     try {
-        match accounts_mcp(mut crm_db, name, proj, args, now_s)? {
+        match accounts_mcp(mut crm_db, canon, proj, args, now_s)? {
             .Some(body) => .Some((true, body))
             .None => .None
         }

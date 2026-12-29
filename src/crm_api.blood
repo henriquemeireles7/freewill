@@ -38,6 +38,10 @@ pub struct CrmBenchResult {
 
 const CRM_HTTP_PROJECT_REQUIRED_JSON: str = "{\"ok\":false,\"error_code\":\"project_required\",\"error\":\"project_id is required for CRM writes\",\"hint\":\"Pass project_id in the JSON body or X-Freewill-Project header.\"}"
 const CRM_MCP_PROJECT_REQUIRED_JSON: str = "{\"ok\":false,\"error_code\":\"project_required\",\"error\":\"project_id is required for CRM writes\",\"hint\":\"Pass a non-empty project_id argument to this CRM MCP tool.\"}"
+const CRM_HTTP_INVALID_JSON: str = "{\"ok\":false,\"error_code\":\"invalid_json\",\"error\":\"invalid JSON request body: expected a JSON object\",\"hint\":\"Send Content-Type: application/json with a valid JSON object body, e.g. {\\\"project_id\\\":\\\"demo\\\",\\\"full_name\\\":\\\"Ada\\\",\\\"email\\\":\\\"ada@example.com\\\"}.\"}"
+const CRM_VALID_IDENTITY_KINDS: str = "email, phone, whatsapp, ig, stripe, lastlink"
+const CRM_VALID_CHANNELS: str = "email, whatsapp, ig_dm, sms, in_app"
+const CRM_VALID_CONSENT_STATUSES: str = "opted_in, opted_out, revoked, pending"
 
 pub fn crm_http_project_required() -> HttpResponse {
     http_json(400u16, "Bad Request", CRM_HTTP_PROJECT_REQUIRED_JSON)
@@ -53,67 +57,121 @@ pub fn crm_mcp_explicit_project(args: Option<std.json.Cursor>) -> str {
 
 pub fn crm_is_http_write_path(path: str) -> bool {
     match path {
-        "/api/crm/contacts"
-        | "/api/crm/contacts/stage"
-        | "/api/crm/contacts/enrich"
-        | "/api/crm/consents"
-        | "/api/crm/messages"
-        | "/api/crm/segments"
-        | "/api/crm/campaigns"
-        | "/api/crm/campaigns/queue"
-        | "/api/crm/campaigns/approve"
-        | "/api/crm/campaigns/feedback"
-        | "/api/crm/attributions"
-        | "/api/crm/revenue"
-        | "/api/crm/capi"
-        | "/api/crm/gdpr/export"
-        | "/api/crm/gdpr/forget"
-        | "/api/crm/feedback"
-        | "/api/crm/feedback/vote"
-        | "/api/crm/referrals"
-        | "/api/crm/referrals/redeem"
-        | "/api/crm/content-queue"
-        | "/api/crm/accounts"
-        | "/api/crm/accounts/link"
-        | "/api/crm/accounts/unlink"
-        | "/api/crm/owners"
-        | "/api/crm/owners/unassign"
-        | "/api/crm/fields/defs"
-        | "/api/crm/fields"
-        | "/api/crm/pipelines"
-        | "/api/crm/deals"
-        | "/api/crm/deals/stage"
-        | "/api/crm/deals/win"
-        | "/api/crm/deals/lose"
-        | "/api/crm/deals/reopen"
-        | "/api/crm/deals/update"
-        | "/api/crm/leads/convert"
-        | "/api/crm/leads/rules"
-        | "/api/crm/leads/score"
-        | "/api/crm/leads/assign"
-        | "/api/crm/tickets"
-        | "/api/crm/tickets/update"
-        | "/api/crm/tickets/approve"
-        | "/api/crm/tickets/reply"
-        | "/api/crm/tickets/csat"
-        | "/api/crm/tickets/feedback"
-        | "/api/crm/macros"
-        | "/api/crm/macros/apply"
-        | "/api/crm/sla/policies"
-        | "/api/crm/sla/scan"
-        | "/api/crm/kb/articles"
-        | "/api/crm/kb/vote"
-        | "/api/crm/kb/draft"
-        | "/api/crm/webhooks"
-        | "/api/crm/webhooks/enabled"
-        | "/api/crm/webhooks/deliver"
-        | "/api/crm/webhooks/replay" => true
+        "/api/crm/contacts" | "/api/crm/contacts/stage" | "/api/crm/contacts/enrich"
+        | "/api/crm/consents" | "/api/crm/messages" | "/api/crm/segments"
+        | "/api/crm/campaigns" | "/api/crm/campaigns/queue" | "/api/crm/campaigns/approve" | "/api/crm/campaigns/feedback"
+        | "/api/crm/attributions" | "/api/crm/revenue" | "/api/crm/capi"
+        | "/api/crm/gdpr/export" | "/api/crm/gdpr/forget"
+        | "/api/crm/feedback" | "/api/crm/feedback/vote"
+        | "/api/crm/referrals" | "/api/crm/referrals/redeem" | "/api/crm/content-queue"
+        | "/api/crm/accounts" | "/api/crm/accounts/link" | "/api/crm/accounts/unlink"
+        | "/api/crm/owners" | "/api/crm/owners/unassign" | "/api/crm/fields/defs" | "/api/crm/fields"
+        | "/api/crm/pipelines" | "/api/crm/deals" | "/api/crm/deals/stage" | "/api/crm/deals/win"
+        | "/api/crm/deals/lose" | "/api/crm/deals/reopen" | "/api/crm/deals/update"
+        | "/api/crm/leads/convert" | "/api/crm/leads/rules" | "/api/crm/leads/score" | "/api/crm/leads/assign"
+        | "/api/crm/tickets" | "/api/crm/tickets/update" | "/api/crm/tickets/approve"
+        | "/api/crm/tickets/reply" | "/api/crm/tickets/csat" | "/api/crm/tickets/feedback"
+        | "/api/crm/macros" | "/api/crm/macros/apply" | "/api/crm/sla/policies" | "/api/crm/sla/scan"
+        | "/api/crm/kb/articles" | "/api/crm/kb/vote" | "/api/crm/kb/draft"
+        | "/api/crm/webhooks" | "/api/crm/webhooks/enabled" | "/api/crm/webhooks/deliver" | "/api/crm/webhooks/replay" => true
         _ => false
     }
 }
 
-priv fn crm_cursor(body: str) -> Option<std.json.Cursor> {
-    if body.is_empty() { .None } else { .Some(std.json.Cursor.new(body)) }
+priv enum CrmBodyParse { Empty, Obj(std.json.Cursor), Invalid }
+
+priv fn crm_is_valid_json_obj_slice(bs: [u8]) -> bool {
+    let s: u64 = 0u64
+    let e = bs.len
+    while s < e && bs[s] <= 32u8 { s += 1u64 }
+    while e > s && bs[e - 1u64] <= 32u8 { e -= 1u64 }
+    if s >= e || bs[s] != '{' || bs[e - 1u64] != '}' { return false }
+    let slice = bs[s..e]
+    let cur = std.json.Cursor.new(slice)
+    try {
+        let k = cur.kind()?
+        (k is .Object) && cur.raw()?.len == slice.len
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn crm_parse_http_body(body: str) -> CrmBodyParse {
+    if body.trim().is_empty() { return .Empty }
+    let bs: [u8] = body
+    if crm_is_valid_json_obj_slice(bs) { return .Obj(std.json.Cursor.new(body)) }
+    if body.contains("\t") {
+        let cleaned = body.replace("\t", " ")
+        let cbs: [u8] = cleaned
+        if crm_is_valid_json_obj_slice(cbs) { return .Obj(std.json.Cursor.new(body)) }
+    }
+    .Invalid
+}
+
+priv fn crm_is_supported_identity_kind(raw: str) -> bool {
+    match ascii_lower(raw.trim()) {
+        "email"
+        | "phone" | "phone_e164"
+        | "whatsapp" | "whatsapp_id"
+        | "ig" | "ig_handle" | "instagram"
+        | "stripe" | "stripe_customer_id"
+        | "lastlink" | "lastlink_customer_id" => true
+        _ => false
+    }
+}
+
+priv fn crm_detect_shorthand_identity(args: Option<std.json.Cursor>) -> Option<(str, str)> {
+    let pairs: Vec<(str, str)> = [
+        ("email", "email"), ("email_norm", "email"), ("phone", "phone"), ("phone_e164", "phone"),
+        ("whatsapp_id", "whatsapp"), ("whatsapp", "whatsapp"), ("ig_handle", "ig"), ("instagram", "ig"),
+        ("stripe_customer_id", "stripe"), ("lastlink_customer_id", "lastlink"),
+    ]
+    for (field, kind) in pairs {
+        if !d_str(args, field, "").trim().is_empty() { return .Some((field.clone(), kind.clone())) }
+    }
+    .None
+}
+
+priv fn crm_detect_shorthand_query(query: str) -> Option<(str, str)> {
+    let pairs: Vec<(str, str)> = [
+        ("email", "email"), ("phone", "phone"), ("whatsapp_id", "whatsapp"),
+        ("ig_handle", "ig"), ("stripe_customer_id", "stripe"), ("lastlink_customer_id", "lastlink"),
+    ]
+    for (field, kind) in pairs {
+        if !query_param(query, field).trim().is_empty() { return .Some((field.clone(), kind.clone())) }
+    }
+    .None
+}
+
+priv fn crm_lookup_mcp_error(proj: str, kind: str, val: str, args: Option<std.json.Cursor>) -> Option<str> {
+    let k = kind.trim()
+    if k.is_empty() {
+        if crm_detect_shorthand_identity(args) is .Some((field, mapped)) {
+            return .Some("invalid lookup arguments: got shorthand field \"${field}\" instead of kind+value. Allowed kind values: ${CRM_VALID_IDENTITY_KINDS}. Fix: pass {\"project_id\":\"${proj}\",\"kind\":\"${mapped}\",\"value\":\"<value>\"} or {\"project_id\":\"${proj}\",\"contact_id\":\"cnt_...\"}.")
+        }
+        return .Some("missing lookup key: contact_id or kind+value is required. Allowed kind values: ${CRM_VALID_IDENTITY_KINDS}. Fix: pass {\"project_id\":\"${proj}\",\"kind\":\"email\",\"value\":\"user@example.com\"} or {\"project_id\":\"${proj}\",\"contact_id\":\"cnt_...\"}.")
+    }
+    if !crm_is_supported_identity_kind(k) {
+        return .Some("unsupported identity kind \"${k}\": must be one of ${CRM_VALID_IDENTITY_KINDS}. Fix: pass {\"project_id\":\"${proj}\",\"kind\":\"email\",\"value\":\"<value>\"} using an allowed kind.")
+    }
+    if val.trim().is_empty() {
+        return .Some("missing identity value for kind \"${k}\": value cannot be empty. Fix: pass {\"project_id\":\"${proj}\",\"kind\":\"${k}\",\"value\":\"<non-empty value>\"}.")
+    }
+    .None
+}
+
+priv fn crm_enrich_input_err(proj: str, msg: str) -> str {
+    if msg == "at least one identity or full_name is required" {
+        return "at least one identity or full_name is required: provide full_name or one of email, phone, whatsapp_id, ig_handle, stripe_customer_id, lastlink_customer_id. Fix: pass {\"project_id\":\"${proj}\",\"full_name\":\"Ada\",\"email\":\"ada@example.com\"}."
+    }
+    if msg.starts_with("unsupported identity kind:") {
+        return "${msg}. Allowed kind values: ${CRM_VALID_IDENTITY_KINDS}. Fix: pass kind as one of ${CRM_VALID_IDENTITY_KINDS}."
+    }
+    if msg.starts_with("unsupported channel:") {
+        return "${msg}. Allowed channels: ${CRM_VALID_CHANNELS}. Fix: pass channel as one of ${CRM_VALID_CHANNELS}."
+    }
+    if msg.starts_with("invalid consent status:") {
+        return "${msg}. Allowed statuses: ${CRM_VALID_CONSENT_STATUSES}. Fix: pass status as one of ${CRM_VALID_CONSENT_STATUSES}."
+    }
+    msg.clone()
 }
 
 priv enum CrmHttpProj {
@@ -170,13 +228,22 @@ priv fn handle_crm_contact_get(
             return http_json(200u16, "OK", std.json.encode(CrmContactResp { ok: true, contact: get_contact(mut crm_db, proj, cid2)? }))
         }
         if !kind.is_empty() {
+            if !crm_is_supported_identity_kind(kind) {
+                return http_error(400u16, "unsupported identity kind \"${kind}\": must be one of ${CRM_VALID_IDENTITY_KINDS}. Fix: GET /api/crm/contacts?project_id=${proj}&kind=email&value=user@example.com")
+            }
+            if val.is_empty() {
+                return http_error(400u16, "missing value query parameter for kind \"${kind}\". Fix: GET /api/crm/contacts?project_id=${proj}&kind=${kind}&value=<non-empty value>")
+            }
             return match resolve_contact_by_identity(mut crm_db, proj, kind, val)? {
                 .Some(ct) => http_json(200u16, "OK", std.json.encode(CrmContactResp { ok: true, contact: ct }))
                 .None => http_error(404u16, "contact not found for identity")
             }
         }
-        http_error(400u16, "id/contact_id or kind+value query parameters required")
-    } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") }
+        if crm_detect_shorthand_query(query) is .Some((field, mapped)) {
+            return http_error(400u16, "invalid lookup query: got shorthand param \"${field}\" instead of kind+value. Allowed kind values: ${CRM_VALID_IDENTITY_KINDS}. Fix: GET /api/crm/contacts?project_id=${proj}&kind=${mapped}&value=<value>")
+        }
+        http_error(400u16, "missing lookup key: pass id/contact_id or kind+value query parameters. Allowed kind values: ${CRM_VALID_IDENTITY_KINDS}. Fix: GET /api/crm/contacts?project_id=${proj}&kind=email&value=user@example.com")
+    } catch { CrmError { message, code } => http_error(code, crm_enrich_input_err(proj, message)), e => http_error(500u16, "${e}") }
 }
 
 priv fn route_crm_contacts(
@@ -188,7 +255,7 @@ priv fn route_crm_contacts(
             return .Some(try {
                 let ct = upsert_contact(mut crm_db, crm_contact_input_from_cursor(proj, c), now_s)?
                 http_json(200u16, "OK", std.json.encode(CrmContactResp { ok: true, contact: ct }))
-            } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+            } catch { CrmError { message, code } => http_error(code, crm_enrich_input_err(proj, message)), e => http_error(500u16, "${e}") })
         }
     }
     if req.method == "POST" && req.path == "/api/crm/contacts/stage" {
@@ -207,7 +274,7 @@ priv fn route_crm_contacts(
         return .Some(try {
             let cn = record_consent(mut crm_db, proj, d_str(c, "contact_id", ""), d_str(c, "channel", ""), d_str(c, "status", ""), d_str(c, "source", ""), d_str(c, "proof_hash", ""), now_s)?
             http_json(200u16, "OK", std.json.encode(cn))
-        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+        } catch { CrmError { message, code } => http_error(code, crm_enrich_input_err(proj, message)), e => http_error(500u16, "${e}") })
     }
     if req.method == "GET" && req.path == "/api/crm/consents/check" {
         return .Some(try {
@@ -428,7 +495,15 @@ pub fn route_crm_api(
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
     if !req.path.starts_with("/api/crm/") { return .None }
     let now_s = now_ms_val / 1000i64
-    let c = crm_cursor(req.body)
+    let c: Option<std.json.Cursor> = if req.method == "POST" {
+        match crm_parse_http_body(req.body) {
+            .Empty => .None
+            .Obj(cur) => .Some(cur)
+            .Invalid => return .Some(http_json(400u16, "Bad Request", CRM_HTTP_INVALID_JSON))
+        }
+    } else {
+        .None
+    }
     let explicit_proj = match crm_resolve_http_project(req.project_header, req.query, c) {
         .Conflict => return .Some(http_error(403u16, "Forbidden: cross-project access denied"))
         .Explicit(p) => p
@@ -451,34 +526,34 @@ pub fn route_crm_api(
 // ---------------------------------------------------------------------------
 
 pub fn push_tools_crm(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    add_mcp_tool(mut tools, "freewill.crm_upsert_contact", "Upsert a customer contact and sync normalized identities in isolated crm.db", r#"{"type":"object","properties":{"project_id":{"type":"string"},"canonical_person_id":{"type":"string"},"full_name":{"type":"string"},"email":{"type":"string"},"phone":{"type":"string"},"whatsapp_id":{"type":"string"},"ig_handle":{"type":"string"},"stripe_customer_id":{"type":"string"},"lastlink_customer_id":{"type":"string"},"tags_csv":{"type":"string"},"enrichment_json":{"type":"string"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_lookup_contact", "Resolve a customer contact by id or O(1) indexed identity (email/phone/whatsapp/ig/stripe/lastlink)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"kind":{"type":"string"},"value":{"type":"string"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_record_consent", "Record channel opt-in/opt-out/revoked consent with SHA-256 proof and auto-suppression", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"channel":{"type":"string"},"status":{"type":"string"},"source":{"type":"string"},"proof_hash":{"type":"string"}},"required":["project_id","contact_id","channel","status"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_ingest_message", "Ingest inbound or outbound channel message, update 24h thread window, and append timeline", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"channel":{"type":"string"},"direction":{"type":"string"},"body_text":{"type":"string"},"external_thread_id":{"type":"string"},"external_id":{"type":"string"}},"required":["project_id","contact_id","channel","direction","body_text"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_eval_segment", "Evaluate a saved or ad-hoc customer segment with parameterized SQL respecting consents and suppressions", r#"{"type":"object","properties":{"project_id":{"type":"string"},"segment_id":{"type":"string"},"stage_filter":{"type":"string"},"tag_filter":{"type":"string"},"channel_filter":{"type":"string"},"min_ltv_cents":{"type":"integer"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_queue_campaign", "Queue a campaign send with Four-Stops approval gate for bulk (>1) or cold outbound broadcasts", r#"{"type":"object","properties":{"project_id":{"type":"string"},"campaign_id":{"type":"string"},"is_cold_outbound":{"type":"boolean"}},"required":["project_id","campaign_id"]}"#, true)
-    add_mcp_tool(mut tools, "freewill.crm_record_revenue", "Record an idempotent Stripe or Lastlink revenue event and atomically update contact LTV", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"provider":{"type":"string"},"external_event_id":{"type":"string"},"amount_cents":{"type":"integer"},"currency":{"type":"string"},"status":{"type":"string"}},"required":["project_id","contact_id","provider","external_event_id","amount_cents"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_gdpr_export", "Export a complete portable GDPR/LGPD JSON bundle for a contact with SHA-256 audit receipt; over the 4 MiB cap it fails with per-section totals, then page with section/offset/limit", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"section":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["project_id","contact_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_gdpr_forget", "Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_top_feedback", "Rank customer feature requests by summed voter LTV cents", r#"{"type":"object","properties":{"project_id":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_upsert_contact", "Upsert a customer contact and sync normalized identities in isolated crm.db", r#"{"type":"object","properties":{"project_id":{"type":"string"},"canonical_person_id":{"type":"string"},"full_name":{"type":"string"},"email":{"type":"string"},"phone":{"type":"string"},"whatsapp_id":{"type":"string"},"ig_handle":{"type":"string"},"stripe_customer_id":{"type":"string"},"lastlink_customer_id":{"type":"string"},"tags_csv":{"type":"string"},"enrichment_json":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_lookup_contact", "Resolve a customer contact by id or O(1) indexed identity (email/phone/whatsapp/ig/stripe/lastlink)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"kind":{"type":"string","enum":["email","phone","whatsapp","ig","stripe","lastlink"]},"value":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_record_consent", "Record channel opt-in/opt-out/revoked consent with SHA-256 proof and auto-suppression", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"channel":{"type":"string","enum":["email","whatsapp","ig_dm","sms","in_app"]},"status":{"type":"string","enum":["opted_in","opted_out","revoked","pending"]},"source":{"type":"string"},"proof_hash":{"type":"string"}},"required":["project_id","contact_id","channel","status"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_ingest_message", "Ingest inbound or outbound channel message, update 24h thread window, and append timeline", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"channel":{"type":"string","enum":["email","whatsapp","ig_dm","sms","in_app"]},"direction":{"type":"string","enum":["inbound","outbound"]},"body_text":{"type":"string"},"external_thread_id":{"type":"string"},"external_id":{"type":"string"}},"required":["project_id","contact_id","channel","direction","body_text"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_eval_segment", "Evaluate a saved or ad-hoc customer segment with parameterized SQL respecting consents and suppressions", r#"{"type":"object","properties":{"project_id":{"type":"string"},"segment_id":{"type":"string"},"stage_filter":{"type":"string"},"tag_filter":{"type":"string"},"channel_filter":{"type":"string"},"min_ltv_cents":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_queue_campaign", "Queue a campaign send with Four-Stops approval gate for bulk (>1) or cold outbound broadcasts", r#"{"type":"object","properties":{"project_id":{"type":"string"},"campaign_id":{"type":"string"},"is_cold_outbound":{"type":"boolean"}},"required":["project_id","campaign_id"]}"#, true)
+    add_mcp_tool(mut tools, "freewill_crm_record_revenue", "Record an idempotent Stripe or Lastlink revenue event and atomically update contact LTV", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"provider":{"type":"string"},"external_event_id":{"type":"string"},"amount_cents":{"type":"integer"},"currency":{"type":"string"},"status":{"type":"string"}},"required":["project_id","contact_id","provider","external_event_id","amount_cents"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_gdpr_export", "Export a complete portable GDPR/LGPD JSON bundle for a contact with SHA-256 audit receipt; over the 4 MiB cap it fails with per-section totals, then page with section/offset/limit", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"section":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["project_id","contact_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_gdpr_forget", "Atomically erase all PII for a contact across crm.db tables and emit a PII-free SHA-256 audit receipt", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_top_feedback", "Rank customer feature requests by summed voter LTV cents", r#"{"type":"object","properties":{"project_id":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
     push_tools_crm_accounts(mut tools)
     push_tools_crm_sales(mut tools)
     push_tools_crm_support(mut tools)
     push_tools_crm_kb(mut tools)
     push_tools_crm_scoring(mut tools)
     push_tools_crm_webhooks(mut tools)
-    add_mcp_tool(mut tools, "freewill.crm_queue_content", "Queue outbound channel content into pending_approval with Four-Stops gate", r#"{"type":"object","properties":{"project_id":{"type":"string"},"channel":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"scheduled_s":{"type":"integer"}},"required":["project_id","channel","title"]}"#, true)
+    add_mcp_tool(mut tools, "freewill_crm_queue_content", "Queue outbound channel content into pending_approval with Four-Stops gate", r#"{"type":"object","properties":{"project_id":{"type":"string"},"channel":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"scheduled_s":{"type":"integer"}},"required":["project_id","channel","title"]}"#, true)
 }
 
 priv fn mcp_crm_core_is_write(name: str) -> bool {
     match name {
-        "freewill.crm_upsert_contact"
-        | "freewill.crm_record_consent"
-        | "freewill.crm_ingest_message"
-        | "freewill.crm_queue_campaign"
-        | "freewill.crm_record_revenue"
-        | "freewill.crm_gdpr_forget"
-        | "freewill.crm_queue_content" => true
+        "freewill_crm_upsert_contact"
+        | "freewill_crm_record_consent"
+        | "freewill_crm_ingest_message"
+        | "freewill_crm_queue_campaign"
+        | "freewill_crm_record_revenue"
+        | "freewill_crm_gdpr_forget"
+        | "freewill_crm_queue_content" => true
         _ => false
     }
 }
@@ -486,24 +561,27 @@ priv fn mcp_crm_core_is_write(name: str) -> bool {
 priv fn mcp_crm_contacts_call(
     mut crm_db: bsqlite.Database, name: str, proj: str, args: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
-    if name == "freewill.crm_upsert_contact" {
+    if name == "freewill_crm_upsert_contact" {
         return .Some(std.json.encode(upsert_contact(mut crm_db, crm_contact_input_from_cursor(proj, args), now_s)?))
     }
-    if name == "freewill.crm_lookup_contact" {
+    if name == "freewill_crm_lookup_contact" {
         let cid = d_str2(args, "contact_id", "id", "")
         if !cid.trim().is_empty() { return .Some(std.json.encode(get_contact(mut crm_db, proj, cid)?)) }
-        return match resolve_contact_by_identity(mut crm_db, proj, d_str(args, "kind", ""), d_str(args, "value", ""))? {
+        let kind = d_str(args, "kind", "")
+        let val = d_str(args, "value", "")
+        if crm_lookup_mcp_error(proj, kind, val, args) is .Some(msg) { fail crm_err(msg) }
+        return match resolve_contact_by_identity(mut crm_db, proj, kind, val)? {
             .Some(ct) => .Some(std.json.encode(ct))
             .None => fail crm_err("contact not found")
         }
     }
-    if name == "freewill.crm_record_consent" {
+    if name == "freewill_crm_record_consent" {
         return .Some(std.json.encode(record_consent(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "channel", ""), d_str(args, "status", ""), d_str(args, "source", ""), d_str(args, "proof_hash", ""), now_s)?))
     }
-    if name == "freewill.crm_ingest_message" {
+    if name == "freewill_crm_ingest_message" {
         return .Some(std.json.encode(ingest_channel_message(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "channel", ""), d_str(args, "direction", "inbound"), d_str2(args, "body_text", "body", ""), d_str(args, "external_thread_id", ""), d_str(args, "external_id", ""), now_s)?))
     }
-    if name == "freewill.crm_eval_segment" {
+    if name == "freewill_crm_eval_segment" {
         let sid = d_str(args, "segment_id", "")
         let rows = if !sid.trim().is_empty() {
             evaluate_segment(mut crm_db, proj, sid)?
@@ -518,20 +596,20 @@ priv fn mcp_crm_contacts_call(
 priv fn mcp_crm_growth_call(
     mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, proj: str, args: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
-    if name == "freewill.crm_queue_campaign" {
+    if name == "freewill_crm_queue_campaign" {
         return .Some(std.json.encode(queue_campaign_send(mut ops_db, mut crm_db, proj, d_str2(args, "campaign_id", "id", ""), d_bool(args, "is_cold_outbound", false), now_s)?))
     }
-    if name == "freewill.crm_record_revenue" {
+    if name == "freewill_crm_record_revenue" {
         return .Some(std.json.encode(record_revenue_event(mut crm_db, proj, d_str(args, "contact_id", ""), d_str(args, "provider", "stripe"), d_str(args, "external_event_id", ""), d_i64(args, "amount_cents", 0i64), d_str(args, "currency", "USD"), d_str(args, "status", "paid"), now_s)?))
     }
-    if name == "freewill.crm_gdpr_forget" {
+    if name == "freewill_crm_gdpr_forget" {
         return .Some(std.json.encode(forget_contact(mut crm_db, proj, d_str2(args, "contact_id", "id", ""), now_s)?))
     }
-    if name == "freewill.crm_top_feedback" {
+    if name == "freewill_crm_top_feedback" {
         let items = top_feedback_by_ltv(mut crm_db, proj, d_i64(args, "limit", 20i64))?
         return .Some(std.json.encode(CrmFeedbackTopResp { ok: true, items: items }))
     }
-    if name == "freewill.crm_queue_content" {
+    if name == "freewill_crm_queue_content" {
         return .Some(std.json.encode(queue_content(mut ops_db, mut crm_db, proj, d_str(args, "channel", ""), d_str(args, "title", ""), d_str(args, "body", ""), d_i64(args, "scheduled_s", now_s), now_s)?))
     }
     .None
@@ -547,23 +625,23 @@ priv fn dispatch_mcp_crm_core(
     let explicit_proj = crm_mcp_explicit_project(args)
     if mcp_crm_core_is_write(name) && explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
     let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
-    if name == "freewill.crm_gdpr_export" { return .Some(mcp_gdpr_export(mut crm_db, proj, args, now_s)) }
+    if name == "freewill_crm_gdpr_export" { return .Some(mcp_gdpr_export(mut crm_db, proj, args, now_s)) }
     try {
         if mcp_crm_contacts_call(mut crm_db, name, proj.clone(), args, now_s)? is .Some(body) { return .Some((true, body)) }
-        match mcp_crm_growth_call(mut ops_db, mut crm_db, name, proj, args, now_s)? {
+        match mcp_crm_growth_call(mut ops_db, mut crm_db, name, proj.clone(), args, now_s)? {
             .Some(body) => .Some((true, body))
             .None => .None
         }
-    } catch { CrmError { message, .. } => .Some((false, message)), e => .Some((false, "${e}")) }
+    } catch { CrmError { message, .. } => .Some((false, crm_enrich_input_err(proj, message))), e => .Some((false, "${e}")) }
 }
 
 priv fn dispatch_mcp_crm_leads(
     mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if name == "freewill.crm_lead_score" || name == "freewill.crm_lead_assign" {
+    if name == "freewill_crm_lead_score" || name == "freewill_crm_lead_assign" {
         return dispatch_mcp_crm_scoring(mut ops_db, mut crm_db, name, args, now_s)
     }
-    if name.starts_with("freewill.crm_lead") {
+    if name.starts_with("freewill_crm_lead") {
         return dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s)
     }
     dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s)
@@ -576,19 +654,20 @@ pub fn dispatch_mcp_crm(
     args: Option<std.json.Cursor>,
     ts_ms: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    if !name.starts_with("freewill.crm_") || name.len() <= 13u64 { return .None }
+    let canon = canonical_mcp_tool_name(name)
+    if !canon.starts_with("freewill_crm_") || canon.len() <= 13u64 { return .None }
     let now_s = ts_ms / 1000i64
-    match name.byte(13u64) {
-        'a' | 'o' => dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, name, args, now_s)
-        'd' | 'p' => dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s)
-        'f' => if name == "freewill.crm_forecast" { dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, name, args, now_s) }
-        'k' => dispatch_mcp_crm_kb(mut ops_db, mut crm_db, name, args, now_s)
-        'l' => dispatch_mcp_crm_leads(mut ops_db, mut crm_db, name, args, now_s)
-        'm' => dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s)
-        's' => dispatch_mcp_crm_scoring(mut ops_db, mut crm_db, name, args, now_s)
-        't' => if name.starts_with("freewill.crm_ticket") { dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s) }
-        'w' => dispatch_mcp_crm_webhooks(mut crm_db, name, args, now_s)
-        _ => dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s)
+    match canon.byte(13u64) {
+        'a' | 'o' => dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, canon, args, now_s)
+        'd' | 'p' => dispatch_mcp_crm_sales(mut ops_db, mut crm_db, canon, args, now_s)
+        'f' => if canon == "freewill_crm_forecast" { dispatch_mcp_crm_sales(mut ops_db, mut crm_db, canon, args, now_s) } else { dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, canon, args, now_s) }
+        'k' => dispatch_mcp_crm_kb(mut ops_db, mut crm_db, canon, args, now_s)
+        'l' => dispatch_mcp_crm_leads(mut ops_db, mut crm_db, canon, args, now_s)
+        'm' => dispatch_mcp_crm_support(mut ops_db, mut crm_db, canon, args, now_s)
+        's' => dispatch_mcp_crm_scoring(mut ops_db, mut crm_db, canon, args, now_s)
+        't' => if canon.starts_with("freewill_crm_ticket") { dispatch_mcp_crm_support(mut ops_db, mut crm_db, canon, args, now_s) } else { dispatch_mcp_crm_core(mut ops_db, mut crm_db, canon, args, now_s) }
+        'w' => dispatch_mcp_crm_webhooks(mut crm_db, canon, args, now_s)
+        _ => dispatch_mcp_crm_core(mut ops_db, mut crm_db, canon, args, now_s)
     }
 }
 

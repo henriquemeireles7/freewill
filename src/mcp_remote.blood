@@ -26,10 +26,6 @@ pub const MCP_SCOPE_OPS_WRITE: u64 = 8u64
 // Pillar tools are classed by what their code does: any tool that can write (pipeline_list seeds a default
 // pipeline, ticket_sla_scan marks breaches, ticket_csat records a rating) is crm:write. Money-gated pillar
 // tools follow the crm_queue_* precedent: mapped, with the Four-Stops lock kept inside the tool.
-const MCP_TOOLS_CRM_READ: str = "freewill.crm_lookup_contact,freewill.crm_eval_segment,freewill.crm_gdpr_export,freewill.crm_top_feedback,freewill.crm_account_get,freewill.crm_owner_list,freewill.crm_deal_list,freewill.crm_lead_inbox,freewill.crm_forecast,freewill.crm_ticket_list,freewill.crm_kb_search,freewill.crm_webhook_list,freewill.crm_webhook_deliveries"
-const MCP_TOOLS_CRM_WRITE: str = "freewill.crm_upsert_contact,freewill.crm_record_consent,freewill.crm_ingest_message,freewill.crm_record_revenue,freewill.crm_gdpr_forget,freewill.crm_queue_campaign,freewill.crm_queue_content,freewill.crm_account_upsert,freewill.crm_account_link,freewill.crm_owner_assign,freewill.crm_field_define,freewill.crm_field_set,freewill.crm_pipeline_list,freewill.crm_deal_create,freewill.crm_deal_move,freewill.crm_deal_update,freewill.crm_lead_convert,freewill.crm_ticket_open,freewill.crm_ticket_update,freewill.crm_ticket_reply,freewill.crm_ticket_sla_scan,freewill.crm_macro_apply,freewill.crm_ticket_csat,freewill.crm_ticket_feedback,freewill.crm_kb_upsert,freewill.crm_kb_draft_answer,freewill.crm_score_rule_upsert,freewill.crm_lead_score,freewill.crm_lead_assign,freewill.crm_webhook_register,freewill.crm_webhook_replay"
-const MCP_TOOLS_OPS_READ: str = "workflow_list,board_task_list,board_locks_list,otel_rollups,otel_errors,axiom_list,approvals_list,health_incidents_list,freewill.decisions_feed"
-const MCP_TOOLS_OPS_WRITE: str = "board_task_create,experiment_create,axiom_create,gen3_report_finding,freewill.ask_decision"
 
 @derive(Eq, Show)
 pub struct McpTokenError {
@@ -84,7 +80,7 @@ pub struct McpRemoteState {
     pub allowed_origins: str = ""
     pub rate_per_min: u64 = MCP_RATE_DEFAULT_PER_MIN
     priv windows: Map<str, McpRateWindow> = Map.new()
-    priv servers: Map<u64, bloodkit.mcp.McpServer> = Map.new()
+    priv tools_list_cache: Map<u64, str> = Map.new()
 }
 
 pub fn mcp_remote_state_from_env() -> McpRemoteState needs { std.sys.Env } {
@@ -141,13 +137,43 @@ pub fn mcp_tool_never_remote(tool: str) -> bool {
     tool == "freewill.decide" || tool.ends_with("_decide") || tool.contains("approve")
 }
 
+priv fn mcp_crm_tool_scope(canon: str) -> u64 {
+    match canon {
+        "freewill_crm_lookup_contact" | "freewill_crm_eval_segment" | "freewill_crm_gdpr_export"
+        | "freewill_crm_top_feedback" | "freewill_crm_account_get" | "freewill_crm_owner_list"
+        | "freewill_crm_deal_list" | "freewill_crm_lead_inbox" | "freewill_crm_forecast"
+        | "freewill_crm_ticket_list" | "freewill_crm_kb_search"
+        | "freewill_crm_webhook_list" | "freewill_crm_webhook_deliveries" => MCP_SCOPE_CRM_READ
+        "freewill_crm_upsert_contact" | "freewill_crm_record_consent" | "freewill_crm_ingest_message"
+        | "freewill_crm_record_revenue" | "freewill_crm_gdpr_forget" | "freewill_crm_queue_campaign"
+        | "freewill_crm_queue_content" | "freewill_crm_account_upsert" | "freewill_crm_account_link"
+        | "freewill_crm_owner_assign" | "freewill_crm_field_define" | "freewill_crm_field_set"
+        | "freewill_crm_pipeline_list" | "freewill_crm_deal_create" | "freewill_crm_deal_move"
+        | "freewill_crm_deal_update" | "freewill_crm_lead_convert" | "freewill_crm_ticket_open"
+        | "freewill_crm_ticket_update" | "freewill_crm_ticket_reply" | "freewill_crm_ticket_sla_scan"
+        | "freewill_crm_macro_apply" | "freewill_crm_ticket_csat" | "freewill_crm_ticket_feedback"
+        | "freewill_crm_kb_upsert" | "freewill_crm_kb_draft_answer" | "freewill_crm_score_rule_upsert"
+        | "freewill_crm_lead_score" | "freewill_crm_lead_assign"
+        | "freewill_crm_webhook_register" | "freewill_crm_webhook_replay" => MCP_SCOPE_CRM_WRITE
+        _ => 0u64
+    }
+}
+
+priv fn mcp_tool_scope_canon(canon: str) -> u64 {
+    if canon.starts_with("freewill_crm_") { return mcp_crm_tool_scope(canon) }
+    match canon {
+        "workflow_list" | "board_task_list" | "board_locks_list" | "otel_rollups" | "otel_errors"
+        | "axiom_list" | "approvals_list" | "health_incidents_list" | "freewill_decisions_feed" => MCP_SCOPE_OPS_READ
+        "board_task_create" | "experiment_create" | "axiom_create" | "gen3_report_finding"
+        | "freewill_ask_decision" => MCP_SCOPE_OPS_WRITE
+        _ => 0u64
+    }
+}
+
 /// Required scope bit for a tool, or 0 when the tool is not exposed remotely.
 pub fn mcp_tool_scope(tool: str) -> u64 {
-    if csv_contains_exact(MCP_TOOLS_CRM_READ, tool) { return MCP_SCOPE_CRM_READ }
-    if csv_contains_exact(MCP_TOOLS_CRM_WRITE, tool) { return MCP_SCOPE_CRM_WRITE }
-    if csv_contains_exact(MCP_TOOLS_OPS_READ, tool) { return MCP_SCOPE_OPS_READ }
-    if csv_contains_exact(MCP_TOOLS_OPS_WRITE, tool) { return MCP_SCOPE_OPS_WRITE }
-    0u64
+    if !is_legacy_dotted_mcp_tool(tool) { return mcp_tool_scope_canon(tool) }
+    mcp_tool_scope_canon(canonical_mcp_tool_name(tool))
 }
 
 /// Empty when the token may call the tool, else the fixed JSON-RPC denial message.
@@ -170,6 +196,9 @@ pub fn mcp_tool_permitted(tool: str, mask: u64) -> bool {
 pub fn mcp_project_permitted(projects_csv: str, args_json: str) -> bool {
     let args = mcp_args_cursor(args_json)
     if !csv_contains_exact(projects_csv, d_str(args, "project_id", "")) { return false }
+    if !args_json.contains("app") && !args_json.contains("default_project_id") && !args_json.contains("\\u") {
+        return true
+    }
     for key in ["app", "app_id", "default_project_id"] {
         let v = d_str(args, key, "")
         if !v.is_empty() && !csv_contains_exact(projects_csv, v) { return false }
@@ -316,17 +345,22 @@ priv fn mcp_audit(mut db: bsqlite.Database, token_id: str, tool: str, ok: bool, 
 }
 
 priv fn mcp_audit_label(tool: str, need: u64) -> str {
-    if need != 0u64 || tool == "approval_decide" || tool == "freewill.decide" { tool.clone() } else { "unlisted" }
+    if need != 0u64 || tool == "approval_decide" || tool == "freewill_decide" || tool == "freewill.decide" { tool.clone() } else { "unlisted" }
 }
 
 priv fn ensure_mcp_server(mut st: McpRemoteState, mask: u64) {
-    if st.servers.contains(mask) { return }
+    if st.tools_list_cache.contains(mask) { return }
     let full = build_freewill_mcp_server()
     let tools: Vec<bloodkit.mcp.McpTool> = []
     for t in full.tools {
         if mcp_tool_permitted(t.name, mask) { tools.push(t.clone()) }
     }
-    st.servers.insert(mask, bloodkit.mcp.new_mcp_server(full.info.clone(), tools))
+    let srv = bloodkit.mcp.new_mcp_server(full.info.clone(), tools)
+    let list_raw = match bloodkit.mcp.dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"tools/list\"}", |_, _| bloodkit.mcp.mcp_tool_err("noop")) {
+        .Some(resp) => try { std.text.from_utf8_lossy(std.json.Cursor.new(resp).field("result")?.raw()?) } catch { std.json.Bad { .. } => "{\"tools\":[]}" }
+        .None => "{\"tools\":[]}"
+    }
+    st.tools_list_cache.insert(mask, list_raw)
 }
 
 // ---------------------------------------------------------------------------
@@ -374,9 +408,10 @@ priv fn mcp_remote_tool_call(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, auth: McpAuth, rpc: bloodkit.mcp.McpRequest, now: i64,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let started = now_ms()
-    let need = mcp_tool_scope(rpc.tool_name)
-    let label = mcp_audit_label(rpc.tool_name, need)
-    let tool_denial = mcp_scoped_denial(rpc.tool_name, need, auth.scope_mask)
+    let canon = canonical_mcp_tool_name(rpc.tool_name)
+    let need = mcp_tool_scope_canon(canon)
+    let label = mcp_audit_label(canon, need)
+    let tool_denial = mcp_scoped_denial(canon, need, auth.scope_mask)
     let denial = if !tool_denial.is_empty() {
         tool_denial
     } else if !mcp_project_permitted(auth.projects_csv, rpc.args_json) {
@@ -388,7 +423,7 @@ priv fn mcp_remote_tool_call(
         mcp_audit(mut db, auth.token_id, label, false, MCP_FORBIDDEN_CODE, now_ms() - started, now / 1000i64)
         return mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_error(rpc.id_raw, MCP_FORBIDDEN_CODE, denial))
     }
-    let (reply, ok) = mcp_tool_call_reply(mut db, mut crm_db, rpc.id_raw, rpc.tool_name, rpc.args_json)
+    let (reply, ok) = mcp_tool_call_reply(mut db, mut crm_db, rpc.id_raw, canon, rpc.args_json)
     mcp_audit(mut db, auth.token_id, label, ok, 0i64, now_ms() - started, now / 1000i64)
     mcp_reply(200u16, reply)
 }
@@ -412,15 +447,18 @@ priv fn mcp_remote_rpc(
     if rpc.method == "initialize" {
         return mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_result(rpc.id_raw, mcp_initialize_result(body)))
     }
+    if rpc.method == "ping" {
+        return mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_result(rpc.id_raw, "{}"))
+    }
+    if rpc.method == "tools/list" {
+        ensure_mcp_server(mut st, auth.scope_mask)
+        let .Some(cached) = st.tools_list_cache.get_view(auth.scope_mask) else { return http_error(500u16, "MCP server unavailable") }
+        return mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_result(rpc.id_raw, cached))
+    }
     if rpc.method == "tools/call" {
         return mcp_remote_tool_call(mut db, mut crm_db, auth, rpc, now)
     }
-    ensure_mcp_server(mut st, auth.scope_mask)
-    let .Some(server) = st.servers.get_view(auth.scope_mask) else { return http_error(500u16, "MCP server unavailable") }
-    match handle_mcp_line_with_crm(mut db, mut crm_db, server, body) {
-        .Some(reply) => mcp_reply(200u16, reply)
-        .None => HttpResponse { status: 202u16, status_text: "Accepted", body: "" }
-    }
+    mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_error(rpc.id_raw, -32601i64, "Method not found: ${rpc.method}"))
 }
 
 pub fn route_mcp_remote(

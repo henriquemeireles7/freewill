@@ -264,6 +264,7 @@ test "sec-27: tools/list shows only the tools the token may call" {
         let all_res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok_all, mcp_rpc_req(2i64, "tools/list")), now)
         let all_tools = mcp_listed_tools(all_res.body)
         assert !all_tools.contains("approval_decide")
+        assert !all_tools.contains("freewill_decide")
         assert !all_tools.contains("freewill.decide")
         assert !all_tools.contains("workflow_kill_switch")
         let catalog = build_freewill_mcp_server()
@@ -375,7 +376,7 @@ test "sec-31: an allowed CRM read matches stdio byte-for-byte and the audit row 
         let now = now_ms()
         let mine = upsert_contact(mut crm_db, CrmContactInput { project_id: "eddy", full_name: "Fake Customer", email: "customer@example.com" }, crm_now_s())?
         let (info, tok) = create_mcp_token(mut db, "t", "crm:read", "eddy", 30i64, now / 1000i64)?
-        let body = mcp_call_req(12i64, "freewill.crm_lookup_contact", "{\"project_id\":\"eddy\",\"contact_id\":\"${mine.id}\"}")
+        let body = mcp_call_req(12i64, "freewill_crm_lookup_contact", "{\"project_id\":\"eddy\",\"contact_id\":\"${mine.id}\"}")
         let res = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, body), now)
         assert res.status == 200u16
         let (ok, text) = mcp_extract_result(res.body)
@@ -386,7 +387,7 @@ test "sec-31: an allowed CRM read matches stdio byte-for-byte and the audit row 
         let rs = db.query("SELECT token_id, tool, ok, code, ms, ts_s FROM fw_mcp_audit")?
         assert rs.rows.len() == 1u64
         assert row_str(rs.rows[0u64], 0u64) == info.id
-        assert row_str(rs.rows[0u64], 1u64) == "freewill.crm_lookup_contact"
+        assert row_str(rs.rows[0u64], 1u64) == "freewill_crm_lookup_contact"
         assert row_i64(rs.rows[0u64], 2u64) == 1i64
         let dump = db.query("SELECT group_concat(token_id || tool || ok || code || ms || ts_s, '|') FROM fw_mcp_audit")?
         let joined = row_str(dump.rows[0u64], 0u64)
@@ -435,7 +436,7 @@ test "sec-33: a v5 ops store upgrades to v7 with the token and audit tables, ide
 // CRM Pillar Tools (Accounts, Sales, Support) over Remote MCP (SEC-34 .. SEC-38)
 // ---------------------------------------------------------------------------
 
-const PILLAR_TOOLS: str = "freewill.crm_account_upsert,freewill.crm_account_get,freewill.crm_account_link,freewill.crm_owner_assign,freewill.crm_owner_list,freewill.crm_field_define,freewill.crm_field_set,freewill.crm_pipeline_list,freewill.crm_deal_create,freewill.crm_deal_move,freewill.crm_deal_update,freewill.crm_deal_list,freewill.crm_lead_inbox,freewill.crm_lead_convert,freewill.crm_forecast,freewill.crm_ticket_open,freewill.crm_ticket_list,freewill.crm_ticket_update,freewill.crm_ticket_reply,freewill.crm_ticket_sla_scan,freewill.crm_macro_apply,freewill.crm_ticket_csat,freewill.crm_ticket_feedback"
+const PILLAR_TOOLS: str = "freewill_crm_account_upsert,freewill_crm_account_get,freewill_crm_account_link,freewill_crm_owner_assign,freewill_crm_owner_list,freewill_crm_field_define,freewill_crm_field_set,freewill_crm_pipeline_list,freewill_crm_deal_create,freewill_crm_deal_move,freewill_crm_deal_update,freewill_crm_deal_list,freewill_crm_lead_inbox,freewill_crm_lead_convert,freewill_crm_forecast,freewill_crm_ticket_open,freewill_crm_ticket_list,freewill_crm_ticket_update,freewill_crm_ticket_reply,freewill_crm_ticket_sla_scan,freewill_crm_macro_apply,freewill_crm_ticket_csat,freewill_crm_ticket_feedback"
 
 priv fn pillar_contact(mut crm_db: bsqlite.Database, proj: str, email: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
     upsert_contact(mut crm_db, CrmContactInput { project_id: proj.clone(), full_name: "Fake Pillar", email: email.clone() }, crm_now_s())?.id

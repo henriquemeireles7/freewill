@@ -170,22 +170,22 @@ pub fn route_crm_scoring(
 // ---------------------------------------------------------------------------
 
 pub fn push_tools_crm_scoring(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    add_mcp_tool(mut tools, "freewill.crm_score_rule_upsert", "Create or update a deterministic lead scoring rule (field: stage|tag|source|ltv_cents|has_account|custom:<key>, op: eq|contains|gte|exists, points: -100..100)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"field":{"type":"string"},"op":{"type":"string","enum":["eq","contains","gte","exists"]},"value":{"type":"string"},"points":{"type":"integer"},"active":{"type":"boolean"}},"required":["project_id","name","field","op","points"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_lead_score", "Compute and persist deterministic lead score and breakdown for one contact_id or batch-score leads in a project", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"stage":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_lead_assign", "Atomically round-robin assign a contact/lead to the next active owner in a project pool", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"pool_key":{"type":"string"},"owner_ids":{"type":"array","items":{"type":"string"}},"owners_csv":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_score_rule_upsert", "Create or update a deterministic lead scoring rule (field: stage|tag|source|ltv_cents|has_account|custom:<key>, op: eq|contains|gte|exists, points: -100..100)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"field":{"type":"string"},"op":{"type":"string","enum":["eq","contains","gte","exists"]},"value":{"type":"string"},"points":{"type":"integer"},"active":{"type":"boolean"}},"required":["project_id","name","field","op","points"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_lead_score", "Compute and persist deterministic lead score and breakdown for one contact_id or batch-score leads in a project", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"stage":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_lead_assign", "Atomically round-robin assign a contact/lead to the next active owner in a project pool", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"pool_key":{"type":"string"},"owner_ids":{"type":"array","items":{"type":"string"}},"owners_csv":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
 }
 
 priv fn mcp_scoring_call(
     mut db: bsqlite.Database, name: str, proj: str, args: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
-    if name == "freewill.crm_score_rule_upsert" {
+    if name == "freewill_crm_score_rule_upsert" {
         let rule = crm_score_rule_upsert(mut db, score_rule_input_from(proj, args), now_s)?
         return .Some(std.json.encode(CrmScoreRuleResp { ok: true, rule: rule }))
     }
-    if name == "freewill.crm_lead_score" {
+    if name == "freewill_crm_lead_score" {
         return .Some(lead_score_json(mut db, proj, args, now_s)?)
     }
-    if name == "freewill.crm_lead_assign" {
+    if name == "freewill_crm_lead_assign" {
         let owners = owner_ids_from_cursor(args)
         let res = crm_lead_assign_round_robin(
             mut db, proj, d_str2(args, "contact_id", "id", ""), d_str(args, "pool_key", "default"), owners.view_of(), now_s,
@@ -198,12 +198,13 @@ priv fn mcp_scoring_call(
 pub fn dispatch_mcp_crm_scoring(
     mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let mine = name == "freewill.crm_score_rule_upsert" || name == "freewill.crm_lead_score" || name == "freewill.crm_lead_assign"
+    let canon = canonical_mcp_tool_name(name)
+    let mine = canon == "freewill_crm_score_rule_upsert" || canon == "freewill_crm_lead_score" || canon == "freewill_crm_lead_assign"
     if !mine { return .None }
     let explicit_proj = crm_mcp_explicit_project(args)
     if explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
     try {
-        match mcp_scoring_call(mut crm_db, name, explicit_proj, args, now_s)? {
+        match mcp_scoring_call(mut crm_db, canon, explicit_proj, args, now_s)? {
             .Some(body) => .Some((true, body))
             .None => .None
         }

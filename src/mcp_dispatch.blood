@@ -513,8 +513,19 @@ priv fn dispatch_mcp_gen3_health(mut db: bsqlite.Database, name: str, args: Opti
     if name == "health_probe_register" { return .Some(tool_health_register(mut db, args)) }
     if name == "health_probe_run" { return .Some(tool_health_run(mut db, args, ts)) }
     if name == "health_incidents_list" { return .Some(tool_health_incidents(mut db, args)) }
-    if name == "freewill.support.ingest" { return .Some(tool_support_ingest(mut db, args, ts)) }
+    if name == "freewill_support_ingest" { return .Some(tool_support_ingest(mut db, args, ts)) }
     .None
+}
+
+// Legacy dotted tool aliases (freewill.*) accepted for one release (cl-eac0).
+pub fn is_legacy_dotted_mcp_tool(name: str) -> bool {
+    let bs: [u8] = name
+    bs.len > 9u64 && bs[8u64] == '.' && std.bytes.eq(bs[0u64..8u64], "freewill")
+}
+
+pub fn canonical_mcp_tool_name(name: str) -> str {
+    if !is_legacy_dotted_mcp_tool(name) { return name.clone() }
+    name.replace(".", "_")
 }
 
 pub fn dispatch_mcp_tool_with_crm(
@@ -523,10 +534,11 @@ pub fn dispatch_mcp_tool_with_crm(
     tool_name: str,
     args: Option<std.json.Cursor>,
 ) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
-    if tool_name.starts_with("freewill.crm_") {
-        if dispatch_mcp_crm(mut db, mut crm_db, tool_name, args, now_ms()) is .Some(r) { return r }
+    let canon = canonical_mcp_tool_name(tool_name)
+    if canon.starts_with("freewill_crm_") {
+        if dispatch_mcp_crm(mut db, mut crm_db, canon, args, now_ms()) is .Some(r) { return r }
     }
-    dispatch_mcp_tool(mut db, tool_name, args)
+    dispatch_mcp_tool_canon(mut db, canon, tool_name, args)
 }
 
 pub fn dispatch_mcp_tool_resp_with_crm(
@@ -539,20 +551,29 @@ pub fn dispatch_mcp_tool_resp_with_crm(
     if ok { bloodkit.mcp.mcp_ok(text) } else { bloodkit.mcp.mcp_tool_err(text) }
 }
 
+priv fn dispatch_mcp_tool_canon(
+    mut db: bsqlite.Database,
+    canon: str,
+    raw_name: str,
+    args: Option<std.json.Cursor>,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    if canon == "experiment_bucket" { return tool_exp_bucket(args) }
+    let ts = now_ms()
+    if canon == "freewill_pulse" { return tool_pulse(mut db, ts) }
+    if dispatch_mcp_loops(mut db, canon, args, ts) is .Some(r) { return r }
+    if dispatch_mcp_board_otel(mut db, canon, args, ts) is .Some(r) { return r }
+    if dispatch_mcp_exp(mut db, canon, args, ts) is .Some(r) { return r }
+    if dispatch_mcp_gen3_health(mut db, canon, args, ts) is .Some(r) { return r }
+    if dispatch_mcp_decisions(mut db, canon, args, ts) is .Some(r) { return r }
+    (false, "unknown tool: ${raw_name}")
+}
+
 pub fn dispatch_mcp_tool(
     mut db: bsqlite.Database,
     tool_name: str,
     args: Option<std.json.Cursor>,
 ) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
-    if tool_name == "experiment_bucket" { return tool_exp_bucket(args) }
-    let ts = now_ms()
-    if tool_name == "freewill_pulse" { return tool_pulse(mut db, ts) }
-    if dispatch_mcp_loops(mut db, tool_name, args, ts) is .Some(r) { return r }
-    if dispatch_mcp_board_otel(mut db, tool_name, args, ts) is .Some(r) { return r }
-    if dispatch_mcp_exp(mut db, tool_name, args, ts) is .Some(r) { return r }
-    if dispatch_mcp_gen3_health(mut db, tool_name, args, ts) is .Some(r) { return r }
-    if dispatch_mcp_decisions(mut db, tool_name, args, ts) is .Some(r) { return r }
-    (false, "unknown tool: ${tool_name}")
+    dispatch_mcp_tool_canon(mut db, canonical_mcp_tool_name(tool_name), tool_name, args)
 }
 
 pub fn dispatch_mcp_tool_resp(

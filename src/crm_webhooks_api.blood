@@ -145,14 +145,14 @@ pub fn route_crm_webhooks(
 // ---------------------------------------------------------------------------
 
 pub fn push_tools_crm_webhooks(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    add_mcp_tool(mut tools, "freewill.crm_webhook_register", "Register a signed outbound CRM webhook endpoint with SSRF validation and PII-redacted default payloads", r#"{"type":"object","properties":{"project_id":{"type":"string"},"url":{"type":"string"},"event_types":{"type":"array","items":{"type":"string"}},"secret":{"type":"string"},"include_pii":{"type":"boolean"}},"required":["project_id","url"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_webhook_list", "List registered CRM webhook endpoints for a project with signing secrets redacted", r#"{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_webhook_deliveries", "List CRM webhook deliveries optionally filtered by status (pending|retry_wait|delivered|dead_letter)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"status":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
-    add_mcp_tool(mut tools, "freewill.crm_webhook_replay", "Replay a dead-letter or failed CRM webhook delivery preserving its exact idempotency_key", r#"{"type":"object","properties":{"project_id":{"type":"string"},"delivery_id":{"type":"string"}},"required":["project_id","delivery_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_webhook_register", "Register a signed outbound CRM webhook endpoint with SSRF validation and PII-redacted default payloads", r#"{"type":"object","properties":{"project_id":{"type":"string"},"url":{"type":"string"},"event_types":{"type":"array","items":{"type":"string"}},"secret":{"type":"string"},"include_pii":{"type":"boolean"}},"required":["project_id","url"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_webhook_list", "List registered CRM webhook endpoints for a project with signing secrets redacted", r#"{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_webhook_deliveries", "List CRM webhook deliveries optionally filtered by status (pending|retry_wait|delivered|dead_letter)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"status":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill_crm_webhook_replay", "Replay a dead-letter or failed CRM webhook delivery preserving its exact idempotency_key", r#"{"type":"object","properties":{"project_id":{"type":"string"},"delivery_id":{"type":"string"}},"required":["project_id","delivery_id"]}"#, false)
 }
 
 priv fn webhooks_mcp_is_write(name: str) -> bool {
-    name == "freewill.crm_webhook_register" || name == "freewill.crm_webhook_replay"
+    name == "freewill_crm_webhook_register" || name == "freewill_crm_webhook_replay"
 }
 
 pub fn dispatch_mcp_crm_webhooks(
@@ -161,13 +161,14 @@ pub fn dispatch_mcp_crm_webhooks(
     args: Option<std.json.Cursor>,
     now_s: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    if !name.starts_with("freewill.crm_webhook_") { return .None }
+    let canon = canonical_mcp_tool_name(name)
+    if !canon.starts_with("freewill_crm_webhook_") { return .None }
     let explicit_proj = crm_mcp_explicit_project(args)
-    if webhooks_mcp_is_write(name) && explicit_proj.is_empty() {
+    if webhooks_mcp_is_write(canon) && explicit_proj.is_empty() {
         return .Some(crm_mcp_project_required())
     }
     let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
-    if name == "freewill.crm_webhook_register" {
+    if canon == "freewill_crm_webhook_register" {
         return .Some(try {
             let evs = parse_event_types_arg(args)
             let sec = d_str2(args, "secret", "secret_hmac", "")
@@ -175,21 +176,21 @@ pub fn dispatch_mcp_crm_webhooks(
             (true, std.json.encode(res))
         } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
     }
-    if name == "freewill.crm_webhook_list" {
+    if canon == "freewill_crm_webhook_list" {
         return .Some(try {
             let eps = crm_webhook_list(mut crm_db, proj)?
             let cnt = eps.len().to_i64()
             (true, std.json.encode(CrmWebhookListResp { ok: true, endpoints: eps, count: cnt }))
         } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
     }
-    if name == "freewill.crm_webhook_deliveries" {
+    if canon == "freewill_crm_webhook_deliveries" {
         return .Some(try {
             let rows = crm_webhook_list_deliveries(mut crm_db, proj, d_str(args, "status", ""), d_i64(args, "limit", 50i64))?
             let cnt = rows.len().to_i64()
             (true, std.json.encode(CrmWebhookDeliveriesResp { ok: true, deliveries: rows, count: cnt }))
         } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
     }
-    if name == "freewill.crm_webhook_replay" {
+    if canon == "freewill_crm_webhook_replay" {
         return .Some(try {
             let del = crm_webhook_replay(mut crm_db, proj, d_str2(args, "delivery_id", "id", ""), now_s)?
             (true, std.json.encode(CrmWebhookReplayResp { ok: true, delivery: del }))

@@ -60,11 +60,11 @@ priv fn push_tools_health_support(mut tools: Vec<bloodkit.mcp.McpTool>) {
     add_mcp_tool(mut tools, "health_probe_register", "Register an HTTP or process health probe with SLO budget", r#"{"type":"object","properties":{"project_id":{"type":"string"},"name":{"type":"string"},"kind":{"type":"string"},"target":{"type":"string"},"slo_latency_ms":{"type":"integer"},"fail_threshold":{"type":"integer"},"money_gated":{"type":"boolean"},"rollback_cmd":{"type":"string"}},"required":["name","target"]}"#, false)
     add_mcp_tool(mut tools, "health_probe_run", "Execute a health probe, update hysteresis, and trigger non-money rollback", r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#, false)
     add_mcp_tool(mut tools, "health_incidents_list", "List open or resolved health incidents", r#"{"type":"object","properties":{"project_id":{"type":"string"},"status":{"type":"string"},"only_open":{"type":"boolean"}}}"#, false)
-    add_mcp_tool(mut tools, "freewill.support.ingest", "Ingest a getzeny.support ticket enforcing Four-Stops billing lock and Work Board tracking", r#"{"type":"object","properties":{"id":{"type":"string"},"project_id":{"type":"string"},"category":{"type":"string"},"severity":{},"summary":{"type":"string"},"created_ms":{"type":"integer"},"money_gated":{"type":"boolean"},"auto_heal_allowed":{"type":"boolean"}},"required":["project_id","summary"]}"#, true)
+    add_mcp_tool(mut tools, "freewill_support_ingest", "Ingest a getzeny.support ticket enforcing Four-Stops billing lock and Work Board tracking", r#"{"type":"object","properties":{"id":{"type":"string"},"project_id":{"type":"string"},"category":{"type":"string"},"severity":{},"summary":{"type":"string"},"created_ms":{"type":"integer"},"money_gated":{"type":"boolean"},"auto_heal_allowed":{"type":"boolean"}},"required":["project_id","summary"]}"#, true)
 }
 
 pub fn build_freewill_mcp_server() -> bloodkit.mcp.McpServer {
-    let tools: Vec<bloodkit.mcp.McpTool> = Vec.with_capacity(56u64)
+    let tools: Vec<bloodkit.mcp.McpTool> = Vec.with_capacity(96u64)
     push_tools_core_loops(mut tools)
     push_tools_board_otel(mut tools)
     push_tools_exp_gen3(mut tools)
@@ -110,6 +110,13 @@ priv enum McpLineAction {
 
 priv fn mcp_decode_line(server: bloodkit.mcp.McpServer, line: str) -> McpLineAction {
     if line.trim().is_empty() { return .Ignore }
+    // Fast path: lines that cannot name method "tools/call" dispatch in one parse via bloodkit.mcp.
+    if !line.contains("\"tools/call\"") && !line.contains("\\/") && !line.contains("\\u") {
+        return match bloodkit.mcp.dispatch_rpc_line(server, line, noop_mcp_handler) {
+            .Some(s) => .Reply(s)
+            .None => .Ignore
+        }
+    }
     // Detailed parse keeps the request id on params errors so the reply echoes it,
     // and a bad notification gets no reply (JSON-RPC 2.0 section 5).
     let req = match bloodkit.mcp.parse_rpc_line_detailed(line) {

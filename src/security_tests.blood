@@ -259,8 +259,8 @@ test "sec-06: bloodkit and clot.lib adoption invariants across http, mcp, otel, 
         }
         assert list_resp.contains("\"money_gated\":true")
         assert list_resp.contains("\"auto_heal_allowed\":false")
-        assert list_resp.contains("\"freewill.propose_decision\"")
-        assert list_resp.contains("\"freewill.crm_queue_campaign\"")
+        assert list_resp.contains("\"freewill_propose_decision\"")
+        assert list_resp.contains("\"freewill_crm_queue_campaign\"")
 
         // 2. Redaction catches Slack xoxa-/xoxe-/xoxs-, bearer tokens, emails, and Luhn cards without false positives.
         assert contains_sensitive_data("xoxa-123456-abcdef")

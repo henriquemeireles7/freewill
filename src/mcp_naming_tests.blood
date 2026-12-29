@@ -1,0 +1,320 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// cl-eac0 & cl-5dff: Dot-Free MCP Tool Names, 1-Release Dotted Aliases,
+// Identity Kind Schema Enum, and What/Why/Fix CRM Input Errors
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_mcp_tool_name(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.len == 0u64 || bs.len > 64u64 { return false }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "cl-eac0: tools/list emits zero dotted names and all 83 tools match ^[a-zA-Z0-9_-]{1,64}$" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let server = build_freewill_mcp_server()
+
+        let .Some(list_resp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        let tools_arr = std.json.Cursor.new(list_resp).field("result")?.field("tools")?
+        let seen = Set.new<str>()
+        let count: u64 = 0u64
+        while try { let _ = tools_arr.index(count)?; true } catch { std.json.Bad { .. } => false } {
+            let name = tools_arr.index(count)?.str_or("name", "")?
+            assert is_valid_mcp_tool_name(name.clone())
+            assert !name.contains(".")
+            assert seen.insert(name)
+            count += 1u64
+        }
+        assert count == server.tools.len()
+        assert count >= 83u64
+        assert seen.contains("freewill_crm_lookup_contact")
+        assert seen.contains("freewill_crm_upsert_contact")
+        assert seen.contains("freewill_decide")
+        assert seen.contains("freewill_propose_decision")
+        assert seen.contains("freewill_support_ingest")
+        assert seen.contains("freewill_pulse")
+    }
+}
+
+test "cl-eac0: canonical underscore and 1-release legacy dotted aliases behave identically on stdio and remote /mcp" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let server = build_freewill_mcp_server()
+        let cache = ServerCache {}
+        let now = now_ms()
+
+        // Stdio: freewill_pulse and legacy freewill.pulse both succeed
+        let .Some(p_new) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(1i64, "freewill_pulse", "{}")) else { assert false; return }
+        let .Some(p_old) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(1i64, "freewill.pulse", "{}")) else { assert false; return }
+        let (ok_pn, txt_pn) = mcp_extract_result(p_new)
+        let (ok_po, txt_po) = mcp_extract_result(p_old)
+        assert ok_pn && ok_po && json_get_bool(txt_pn, "ok", false) && json_get_bool(txt_po, "ok", false)
+
+        // Stdio: freewill_support_ingest and legacy freewill.support.ingest both enforce Four-Stops
+        let .Some(s_new) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(2i64, "freewill_support_ingest", "{\"id\":\"sup-n1\",\"project_id\":\"eddy\",\"category\":\"billing\",\"summary\":\"Refund request\"}")) else { assert false; return }
+        let .Some(s_old) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(3i64, "freewill.support.ingest", "{\"id\":\"sup-o1\",\"project_id\":\"eddy\",\"category\":\"billing\",\"summary\":\"Refund request\"}")) else { assert false; return }
+        let (ok_sn, txt_sn) = mcp_extract_result(s_new)
+        let (ok_so, txt_so) = mcp_extract_result(s_old)
+        assert ok_sn && ok_so && json_get_bool(txt_sn, "money_gated", false) && json_get_bool(txt_so, "money_gated", false)
+
+        // Upsert via canonical, lookup via both canonical and legacy dotted on stdio AND remote /mcp
+        let .Some(up) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(4i64, "freewill_crm_upsert_contact", "{\"project_id\":\"eddy\",\"full_name\":\"Ada Lovelace\",\"email\":\"ada@example.com\"}")) else { assert false; return }
+        let (ok_up, txt_up) = mcp_extract_result(up)
+        assert ok_up
+        let cid = json_get_str(txt_up, "id", "")
+        assert cid.starts_with("cnt_")
+
+        let args = "{\"project_id\":\"eddy\",\"kind\":\"email\",\"value\":\"ada@example.com\"}"
+        let .Some(lk_new) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(5i64, "freewill_crm_lookup_contact", args)) else { assert false; return }
+        let .Some(lk_old) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(5i64, "freewill.crm_lookup_contact", args)) else { assert false; return }
+        assert lk_new == lk_old
+        let (ok_lk, txt_lk) = mcp_extract_result(lk_new)
+        assert ok_lk && json_get_str(txt_lk, "id", "") == cid
+
+        // Remote POST /mcp: both canonical and legacy dotted lookup succeed and return byte-identical JSON
+        let (_info, tok) = create_mcp_token(mut ops, "compat", "crm:read,crm:write,ops:read,ops:write", "eddy", 30i64, now / 1000i64)?
+        let r_new = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+            auth_header: "Bearer ${tok}", content_type: "application/json",
+            body: mcp_call_req(5i64, "freewill_crm_lookup_contact", args),
+        }, now)
+        let r_old = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+            auth_header: "Bearer ${tok}", content_type: "application/json",
+            body: mcp_call_req(5i64, "freewill.crm_lookup_contact", args),
+        }, now)
+        assert r_new.status == 200u16 && r_old.status == 200u16
+        assert r_new.body == lk_new && r_old.body == lk_new
+
+        // Remote POST /mcp: BOTH freewill_decide AND legacy freewill.decide are blocked as human-only (P-04)
+        for blocked in ["freewill_decide", "freewill.decide", "approval_decide", "freewill_self_approve", "freewill.self_approve"] {
+            let r_blk = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+                method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+                auth_header: "Bearer ${tok}", content_type: "application/json",
+                body: mcp_call_req(9i64, blocked, "{\"project_id\":\"eddy\",\"id\":\"dec_1\",\"decision\":\"approve\"}"),
+            }, now)
+            assert r_blk.status == 200u16 && r_blk.body.contains("-32003") && r_blk.body.contains(MCP_DENY_HUMAN_ONLY)
+        }
+
+        // Remote tools/list also emits zero dotted names
+        let r_list = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+            auth_header: "Bearer ${tok}", content_type: "application/json",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}",
+        }, now)
+        assert r_list.status == 200u16
+        let r_tools = std.json.Cursor.new(r_list.body).field("result")?.field("tools")?
+        let idx: u64 = 0u64
+        while try { let _ = r_tools.index(idx)?; true } catch { std.json.Bad { .. } => false } {
+            let nm = r_tools.index(idx)?.str_or("name", "")?
+            assert is_valid_mcp_tool_name(nm.clone()) && !nm.contains(".")
+            idx += 1u64
+        }
+        assert idx == 58u64
+    }
+}
+
+test "cl-5dff: crm_lookup_contact schema exposes identity kind enum and CRM inputs return what/why/fix errors" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let server = build_freewill_mcp_server()
+        let cache = ServerCache {}
+        let now = now_ms()
+
+        // 1. tools/list schema for freewill_crm_lookup_contact includes the exact 6 identity kinds enum
+        let .Some(list_resp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        let tools_arr = std.json.Cursor.new(list_resp).field("result")?.field("tools")?
+        let found_enum = false
+        let idx: u64 = 0u64
+        while try { let _ = tools_arr.index(idx)?; true } catch { std.json.Bad { .. } => false } {
+            let item = tools_arr.index(idx)?
+            if item.str_or("name", "")? == "freewill_crm_lookup_contact" {
+                let kind_enum = item.field("inputSchema")?.field("properties")?.field("kind")?.field("enum")?
+                assert kind_enum.index(0u64)?.as_str()? == "email"
+                assert kind_enum.index(1u64)?.as_str()? == "phone"
+                assert kind_enum.index(2u64)?.as_str()? == "whatsapp"
+                assert kind_enum.index(3u64)?.as_str()? == "ig"
+                assert kind_enum.index(4u64)?.as_str()? == "stripe"
+                assert kind_enum.index(5u64)?.as_str()? == "lastlink"
+                found_enum = true
+                break
+            }
+            idx += 1u64
+        }
+        assert found_enum
+
+        // 2. Repro F4: shorthand {project_id, email} returns what/why/fix error listing allowed kinds
+        let .Some(r_short) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(2i64, "freewill_crm_lookup_contact", "{\"project_id\":\"demo\",\"email\":\"t@example.com\"}")) else { assert false; return }
+        let (ok_s, txt_s) = mcp_extract_result(r_short)
+        assert !ok_s
+        assert txt_s.contains("email") && txt_s.contains("phone") && txt_s.contains("whatsapp") && txt_s.contains("ig") && txt_s.contains("stripe") && txt_s.contains("lastlink")
+        assert txt_s.contains("Fix:") && txt_s.contains("\"kind\":\"email\"")
+
+        // 3. Invalid kind names allowed values + fix
+        let .Some(r_badk) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(3i64, "freewill_crm_lookup_contact", "{\"project_id\":\"demo\",\"kind\":\"twitter\",\"value\":\"@ada\"}")) else { assert false; return }
+        let (ok_bk, txt_bk) = mcp_extract_result(r_badk)
+        assert !ok_bk && txt_bk.contains("twitter") && txt_bk.contains("lastlink") && txt_bk.contains("Fix:")
+
+        // 4. Missing value with valid kind returns clear fix (not "contact not found")
+        let .Some(r_noval) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(4i64, "freewill_crm_lookup_contact", "{\"project_id\":\"demo\",\"kind\":\"email\"}")) else { assert false; return }
+        let (ok_nv, txt_nv) = mcp_extract_result(r_noval)
+        assert !ok_nv && txt_nv.contains("value") && txt_nv.contains("Fix:")
+
+        // 5. Repro F4 HTTP: POST /api/crm/contacts with body 'garbage' returns 400 invalid_json (NOT 'at least one identity or full_name is required')
+        for bad_body in ["garbage", "{broken", "[1,2,3]", "{} trailing"] {
+            let res = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+                method: "POST", path: "/api/crm/contacts", query: "", project_header: "demo", body: bad_body.clone(),
+            }, now)
+            assert res.status == 400u16
+            assert json_get_str(res.body, "error_code", "") == "invalid_json"
+            assert res.body.contains("invalid JSON")
+            assert !res.body.contains("at least one identity")
+        }
+
+        // 6. Valid JSON object missing identities returns what/why/fix error listing fields
+        let r_empty = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/contacts", query: "", body: "{\"project_id\":\"demo\"}",
+        }, now)
+        assert r_empty.status == 400u16
+        assert r_empty.body.contains("at least one identity or full_name is required")
+        assert r_empty.body.contains("email") && r_empty.body.contains("Fix:")
+
+        // 7. GET /api/crm/contacts with shorthand email param or invalid kind returns what/why/fix error
+        let r_get_short = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "GET", path: "/api/crm/contacts", query: "project_id=demo&email=t@example.com", body: "",
+        }, now)
+        assert r_get_short.status == 400u16 && r_get_short.body.contains("lastlink") && r_get_short.body.contains("Fix:")
+        let r_get_badk = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "GET", path: "/api/crm/contacts", query: "project_id=demo&kind=twitter&value=x", body: "",
+        }, now)
+        assert r_get_badk.status == 400u16 && r_get_badk.body.contains("twitter") && r_get_badk.body.contains("lastlink")
+    }
+}
+
+priv fn mcp_name_bench_median(mut xs: Vec<f64>) -> f64 {
+    for i in 1u64..xs.len() {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            let t = xs[j]
+            xs[j] = xs[j - 1u64]
+            xs[j - 1u64] = t
+            j -= 1u64
+        }
+    }
+    xs[xs.len() / 2u64]
+}
+
+@tag("bench")
+test "cl-eac0 bench: 7-run medians for tools/list size+latency and canonical/alias tools/call dispatch" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cache = ServerCache { mcp: McpRemoteState { rate_per_min: 1_000_000u64 } }
+        let now = now_ms()
+        let ct = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Bench Contact", email: "bench@example.com" }, now / 1000i64)?
+        let (_info, tok) = create_mcp_token(mut ops, "bench", "crm:read,crm:write,ops:read,ops:write", "eddy", 30i64, now / 1000i64)?
+        let server = build_freewill_mcp_server()
+        let list_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+        let call_canon = mcp_call_req(2i64, "freewill_crm_lookup_contact", "{\"project_id\":\"eddy\",\"contact_id\":\"${ct.id}\"}")
+        let call_alias = mcp_call_req(2i64, "freewill.crm_lookup_contact", "{\"project_id\":\"eddy\",\"contact_id\":\"${ct.id}\"}")
+
+        let .Some(sample_list) = handle_mcp_line_with_crm(mut ops, mut crm, server, list_req) else { assert false; return }
+        let list_bytes = sample_list.len()
+
+        let build_list_runs: Vec<f64> = []
+        let stdio_list_runs: Vec<f64> = []
+        let remote_list_runs: Vec<f64> = []
+        let scope_canon_runs: Vec<f64> = []
+        let scope_alias_runs: Vec<f64> = []
+        let stdio_canon_runs: Vec<f64> = []
+        let stdio_alias_runs: Vec<f64> = []
+        let remote_canon_runs: Vec<f64> = []
+        let remote_alias_runs: Vec<f64> = []
+
+        for _ in 0i64..7i64 {
+            let tb = std.sys.Clock.wall().ns
+            for _ in 0i64..50i64 { let _ = build_freewill_mcp_server() }
+            build_list_runs.push((std.sys.Clock.wall().ns - tb).to_f64() / 50_000.0)
+
+            let t0 = std.sys.Clock.wall().ns
+            for _ in 0i64..2000i64 { let _ = handle_mcp_line_with_crm(mut ops, mut crm, server, list_req) }
+            stdio_list_runs.push((std.sys.Clock.wall().ns - t0).to_f64() / 2_000_000.0)
+
+            let t1 = std.sys.Clock.wall().ns
+            for _ in 0i64..500i64 {
+                let _ = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+                    method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+                    auth_header: "Bearer ${tok}", content_type: "application/json", body: list_req.clone(),
+                }, now)
+            }
+            remote_list_runs.push((std.sys.Clock.wall().ns - t1).to_f64() / 500_000.0)
+
+            let ts0 = std.sys.Clock.wall().ns
+            let acc_c: u64 = 0u64
+            for _ in 0i64..20000i64 { acc_c += mcp_tool_scope("freewill_crm_webhook_replay") }
+            assert acc_c > 0u64
+            scope_canon_runs.push((std.sys.Clock.wall().ns - ts0).to_f64() / 20_000.0)
+
+            let ts1 = std.sys.Clock.wall().ns
+            let acc_a: u64 = 0u64
+            for _ in 0i64..20000i64 { acc_a += mcp_tool_scope("freewill.crm_webhook_replay") }
+            assert acc_a > 0u64
+            scope_alias_runs.push((std.sys.Clock.wall().ns - ts1).to_f64() / 20_000.0)
+
+            let t2 = std.sys.Clock.wall().ns
+            for _ in 0i64..500i64 { let _ = handle_mcp_line_with_crm(mut ops, mut crm, server, call_canon) }
+            stdio_canon_runs.push((std.sys.Clock.wall().ns - t2).to_f64() / 500_000.0)
+
+            let t3 = std.sys.Clock.wall().ns
+            for _ in 0i64..500i64 { let _ = handle_mcp_line_with_crm(mut ops, mut crm, server, call_alias) }
+            stdio_alias_runs.push((std.sys.Clock.wall().ns - t3).to_f64() / 500_000.0)
+
+            let t4 = std.sys.Clock.wall().ns
+            for _ in 0i64..500i64 {
+                let _ = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+                    method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+                    auth_header: "Bearer ${tok}", content_type: "application/json", body: call_canon.clone(),
+                }, now)
+            }
+            remote_canon_runs.push((std.sys.Clock.wall().ns - t4).to_f64() / 500_000.0)
+
+            let t5 = std.sys.Clock.wall().ns
+            for _ in 0i64..500i64 {
+                let _ = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+                    method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+                    auth_header: "Bearer ${tok}", content_type: "application/json", body: call_alias.clone(),
+                }, now)
+            }
+            remote_alias_runs.push((std.sys.Clock.wall().ns - t5).to_f64() / 500_000.0)
+        }
+
+        std.sys.Stdio.eprintln("BENCH_MCP list_bytes=${list_bytes} build_list_us=${round4(mcp_name_bench_median(mut build_list_runs))} stdio_list_us=${round4(mcp_name_bench_median(mut stdio_list_runs))} remote_list_us=${round4(mcp_name_bench_median(mut remote_list_runs))} scope_canon_ns=${round4(mcp_name_bench_median(mut scope_canon_runs))} scope_alias_ns=${round4(mcp_name_bench_median(mut scope_alias_runs))} stdio_canon_us=${round4(mcp_name_bench_median(mut stdio_canon_runs))} stdio_alias_us=${round4(mcp_name_bench_median(mut stdio_alias_runs))} remote_canon_us=${round4(mcp_name_bench_median(mut remote_canon_runs))} remote_alias_us=${round4(mcp_name_bench_median(mut remote_alias_runs))}")
+        assert list_bytes > 0u64
+    }
+}

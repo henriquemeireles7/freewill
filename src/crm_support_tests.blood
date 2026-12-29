@@ -337,18 +337,18 @@ test "support http routes, mcp tools, exact tool count, header isolation and gdp
         assert tools.len() == 8u64
         let gated: Vec<str> = []
         for tl in tools {
-            assert tl.name.starts_with("freewill.crm_ticket") || tl.name.starts_with("freewill.crm_macro")
+            assert tl.name.starts_with("freewill_crm_ticket") || tl.name.starts_with("freewill_crm_macro")
             assert tl.auto_heal_allowed == !tl.money_gated
             if tl.money_gated { gated.push(tl.name.clone()) }
         }
-        assert gated.len() == 3u64 && gated[0u64] == "freewill.crm_ticket_open" && gated[1u64] == "freewill.crm_ticket_update" && gated[2u64] == "freewill.crm_macro_apply"
+        assert gated.len() == 3u64 && gated[0u64] == "freewill_crm_ticket_open" && gated[1u64] == "freewill_crm_ticket_update" && gated[2u64] == "freewill_crm_macro_apply"
         let served_gated: Vec<str> = []
         for st in server.tools {
-            if (st.name.starts_with("freewill.crm_ticket") || st.name.starts_with("freewill.crm_macro")) && st.money_gated { served_gated.push(st.name.clone()) }
+            if (st.name.starts_with("freewill_crm_ticket") || st.name.starts_with("freewill_crm_macro")) && st.money_gated { served_gated.push(st.name.clone()) }
         }
         assert served_gated == gated
         let .Some(list_resp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else { assert false; return }
-        assert list_resp.contains("\"freewill.crm_ticket_sla_scan\"") && list_resp.contains("\"freewill.crm_ticket_feedback\"")
+        assert list_resp.contains("\"freewill_crm_ticket_sla_scan\"") && list_resp.contains("\"freewill_crm_ticket_feedback\"")
 
         let ana = sup_contact(mut crm, "eddy", "Ana Silva", "ana@example.com", now_s)?
         let cache = ServerCache {}

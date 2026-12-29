@@ -333,7 +333,7 @@ test "crm accounts http routes and stdio mcp tools round-trip with project heade
         assert tools.len() == 7u64
         for t in tools {
             assert !t.money_gated
-            assert t.name.starts_with("freewill.crm_account_") || t.name.starts_with("freewill.crm_owner_") || t.name.starts_with("freewill.crm_field_")
+            assert t.name.starts_with("freewill_crm_account_") || t.name.starts_with("freewill_crm_owner_") || t.name.starts_with("freewill_crm_field_")
         }
 
         let up = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
@@ -391,7 +391,7 @@ test "crm accounts http routes and stdio mcp tools round-trip with project heade
 
         // MCP: list exposes the 7 tools; calls round-trip through dispatch_mcp_crm
         let .Some(list_resp) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else { assert false; return }
-        assert list_resp.contains("\"freewill.crm_account_upsert\"") && list_resp.contains("\"freewill.crm_field_set\"")
+        assert list_resp.contains("\"freewill_crm_account_upsert\"") && list_resp.contains("\"freewill_crm_field_set\"")
         let .Some(r1) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(2i64, "freewill.crm_field_set", "{\"project_id\":\"eddy\",\"record_kind\":\"account\",\"record_id\":\"${aid}\",\"key\":\"tier\",\"value\":\"gold\"}")) else { assert false; return }
         let (ok1, txt1) = mcp_extract_result(r1)
         assert ok1 && txt1.contains("gold")

@@ -369,14 +369,14 @@ test "decisions mcp stdio json-rpc 2.0 exposes and executes all 8 decision tools
         defer bsqlite.Database.close(move db)
 
         let .Some(list_resp) = handle_mcp_line(mut db, "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/list\"}") else { assert false; return }
-        assert list_resp.contains("\"freewill.propose_decision\"")
-        assert list_resp.contains("\"freewill.decisions_feed\"")
-        assert list_resp.contains("\"freewill.decide\"")
-        assert list_resp.contains("\"freewill.vote_decision\"")
-        assert list_resp.contains("\"freewill.skip_decision\"")
-        assert list_resp.contains("\"freewill.ask_decision\"")
-        assert list_resp.contains("\"freewill.decision_lineage\"")
-        assert list_resp.contains("\"freewill.record_commit_receipt\"")
+        assert list_resp.contains("\"freewill_propose_decision\"")
+        assert list_resp.contains("\"freewill_decisions_feed\"")
+        assert list_resp.contains("\"freewill_decide\"")
+        assert list_resp.contains("\"freewill_vote_decision\"")
+        assert list_resp.contains("\"freewill_skip_decision\"")
+        assert list_resp.contains("\"freewill_ask_decision\"")
+        assert list_resp.contains("\"freewill_decision_lineage\"")
+        assert list_resp.contains("\"freewill_record_commit_receipt\"")
 
         let prop_args = "{\"project_id\":\"stucky\",\"format\":\"CHOICE\",\"bucket\":\"QUALITY\",\"title\":\"MCP Polish\",\"context\":\"Found on audit\",\"recommended_option_id\":\"A\",\"expected_impact\":0.8,\"options\":[{\"label\":\"A\",\"title\":\"Fix layout\",\"summary\":\"Clean grid\"},{\"label\":\"B\",\"title\":\"Leave as-is\",\"summary\":\"No change\"}]}"
         let .Some(r1) = handle_mcp_line(mut db, mcp_call_req(101i64, "freewill.propose_decision", prop_args)) else { assert false; return }
