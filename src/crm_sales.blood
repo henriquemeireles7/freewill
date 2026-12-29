@@ -759,14 +759,10 @@ pub fn export_contact_deals_page(
 
 pub fn forget_contact_deals(mut db: bsqlite.Database, project_id: str, contact_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
-    let rs = db.query_params("SELECT id FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-    let n = 0i64
-    for r in rs.rows {
-        let up: Vec<bsqlite.OwnedVal> = [sql_text(row_str(r, 0u64)), sql_text(FORGOTTEN_TEXT)]
-        n += db.exec_params(
-            "UPDATE fw_deals SET title = ?2, next_step = '', lost_reason = CASE WHEN lost_reason = '' THEN '' ELSE ?2 END, contact_id = '' WHERE id = ?1",
-            up.view_of(),
-        )?
-    }
-    n
+    let rs = db.query_params("SELECT rowid, id FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    gdpr_exec_rowid_id_val_rows(
+        mut db,
+        "UPDATE fw_deals SET title = ?3, next_step = '', lost_reason = CASE WHEN lost_reason = '' THEN '' ELSE ?3 END, contact_id = '' WHERE rowid = ?1 AND id = ?2",
+        rs.rows.view_of(), FORGOTTEN_TEXT,
+    )?
 }

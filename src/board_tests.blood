@@ -282,6 +282,6 @@ test "v4 upgrade adds project-recent gen3 and metrics indexes and lands on v7 id
         let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_fw_gen3_proj_recent','idx_fw_metrics_proj_recent')")?
         assert row_i64(rs.rows[0u64], 0u64) == 2i64
         let uv = db.query("PRAGMA user_version")?
-        assert row_i64(uv.rows[0u64], 0u64) == 8i64
+        assert row_i64(uv.rows[0u64], 0u64) == 9i64
     }
 }

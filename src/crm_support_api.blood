@@ -480,19 +480,18 @@ pub fn export_contact_tickets(
     tickets_query(mut db, "SELECT ${ticket_cols()} FROM fw_tickets WHERE project_id = ?1 AND contact_id = ?2 ORDER BY created_s ASC, id ASC", p.view_of())?
 }
 
-pub fn scrub_contact_tickets(
-    mut db: bsqlite.Database,
-    project_id: str,
-    contact_id: str,
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn scrub_contact_tickets(mut db: bsqlite.Database, project_id: str, contact_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
-    let rs = db.query_params("SELECT id FROM fw_tickets WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-    let n = 0i64
+    let rs = db.query_params("SELECT rowid, id, external_ref FROM fw_tickets WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    if rs.rows.is_empty() { return 0i64 }
+    let no_ext: Vec<(i64, str)> = []
+    let has_ext: Vec<(i64, str)> = []
     for r in rs.rows {
-        let up: Vec<bsqlite.OwnedVal> = [sql_text(row_str(r, 0u64))]
-        n += db.exec_params("UPDATE fw_tickets SET subject = '', csat_comment = '', external_ref = '' WHERE id = ?1", up.view_of())?
+        let item = (row_i64(r, 0u64), row_str(r, 1u64))
+        if row_str(r, 2u64).is_empty() { no_ext.push(item) } else { has_ext.push(item) }
     }
-    n
+    let n = gdpr_exec_rowid_id_pairs(mut db, "UPDATE fw_tickets SET subject = '', csat_comment = '' WHERE rowid = ?1 AND id = ?2", no_ext.view_of())?
+    n + gdpr_exec_rowid_id_pairs(mut db, "UPDATE fw_tickets SET subject = '', csat_comment = '', external_ref = '' WHERE rowid = ?1 AND id = ?2", has_ext.view_of())?
 }
 
 // ---------------------------------------------------------------------------

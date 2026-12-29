@@ -231,18 +231,18 @@ test "10wh r13: kb_render_markdown O(N) inline scan parity on unmatched/unsafe/n
     assert out.ends_with("[[[[</p>")
 }
 
-test "10wh r13: ops store user_version=8 gates four-stops/calibration DDL cleanly" {
+test "10wh r13: ops store user_version=9 gates four-stops/calibration DDL cleanly" {
     provide { std.sys.Host } {
         let db = open_store(":memory:")?
         defer bsqlite.Database.close(move db)
         let uv = db.query("PRAGMA user_version")?
-        assert row_i64(uv.rows[0u64], 0u64) == 8i64
+        assert row_i64(uv.rows[0u64], 0u64) == 9i64
         // Repeat init_schema is a pure read no-op
         init_schema(mut db)?
         let uv2 = db.query("PRAGMA user_version")?
-        assert row_i64(uv2.rows[0u64], 0u64) == 8i64
-        let objs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_decision_calib_tally','idx_fw_dec_calib_outcome','idx_fw_dec_review_range','idx_fw_dec_superseded','idx_fw_dec_supersedes')")?
-        assert row_i64(objs.rows[0u64], 0u64) == 5i64
+        assert row_i64(uv2.rows[0u64], 0u64) == 9i64
+        let objs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_decision_calib_tally','idx_fw_dec_calib_outcome','idx_fw_dec_review_range','idx_fw_dec_review_proj','idx_fw_dec_superseded','idx_fw_dec_supersedes')")?
+        assert row_i64(objs.rows[0u64], 0u64) == 6i64
     }
 }
 
@@ -343,5 +343,133 @@ test "10wh r13: lead scoring indexes, scoped eval cache, rowid upsert (new+exist
 
         let high_scores = crm_lead_scores_list(mut crm, "eddy", .Some(50i64), 10i64)?
         assert high_scores.len() == 2u64 && high_scores[0u64].contact_id == "cnt_orphan" && high_scores[1u64].contact_id == c2.id
+    }
+}
+
+test "10wh r14: kb split seeks, rowid vote, loose published projects scan, drafts order and legacy indexes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_760_000_000i64
+
+        // Legacy upgrade recreates both additive KB indexes idempotently
+        let _ = crm.exec("DROP INDEX idx_crm_kb_drafts_proj_created; DROP INDEX idx_crm_kb_articles_status_proj;")?
+        init_crm_kb_schema(mut crm)?
+        init_crm_kb_schema(mut crm)?
+        let idx = crm.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_crm_kb_drafts_proj_created','idx_crm_kb_articles_status_proj')")?
+        assert row_i64(idx.rows[0u64], 0u64) == 2i64
+
+        // Empty DB -> empty published projects list
+        assert kb_list_published_projects(mut crm)?.is_empty()
+
+        let a1 = kb_upsert_article(mut crm, CrmKbArticleInput { project_id: "zeta", slug: "z-guide", title: "Z", body_md: "Body Z", status: "published" }, t0)?
+        let _a2 = kb_upsert_article(mut crm, CrmKbArticleInput { project_id: "eddy", slug: "e-guide", title: "E1", body_md: "Body E1", status: "published" }, t0 + 1i64)?
+        let _a3 = kb_upsert_article(mut crm, CrmKbArticleInput { project_id: "eddy", slug: "e-guide-2", title: "E2", body_md: "Body E2", status: "published" }, t0 + 2i64)?
+        let draft = kb_upsert_article(mut crm, CrmKbArticleInput { project_id: "alpha", slug: "a-draft", title: "A", body_md: "Draft", status: "draft" }, t0 + 3i64)?
+
+        // Loose index scan returns deduplicated sorted published projects only (excludes draft-only "alpha")
+        let projs = kb_list_published_projects(mut crm)?
+        assert projs.len() == 2u64 && projs[0u64] == "eddy" && projs[1u64] == "zeta"
+
+        // Split get_article parity: exact ID hit, case-insensitive slug hit, cross-project 404
+        assert kb_get_article(mut crm, "zeta", a1.id.clone())?.slug == "z-guide"
+        assert kb_get_article(mut crm, "zeta", "Z-GUIDE")?.id == a1.id
+        let miss = try { let _ = kb_get_article(mut crm, "eddy", a1.id.clone())?; false } catch { CrmError { code, .. } => code == 404u16, _ => false }
+        assert miss
+
+        // Rowid-targeted vote by ID and slug; draft returns 404
+        let v1 = kb_vote_article(mut crm, "zeta", a1.id.clone(), true)?
+        assert v1.helpful_count == 1i64 && v1.unhelpful_count == 0i64
+        let v2 = kb_vote_article(mut crm, "zeta", "Z-GUIDE", false)?
+        assert v2.helpful_count == 1i64 && v2.unhelpful_count == 1i64
+        let v_draft = try { let _ = kb_vote_article(mut crm, "alpha", draft.slug.clone(), true)?; false } catch { CrmError { code, .. } => code == 404u16, _ => false }
+        assert v_draft
+
+        // Drafts filtered and unfiltered preserve exact (created_at DESC, id ASC) tie-break
+        let _ = crm.exec("""
+            INSERT INTO fw_kb_drafts (id, project_id, ticket_id, created_at) VALUES
+                ('kbd_b', 'eddy', 't1', 200), ('kbd_a', 'eddy', 't1', 200),
+                ('kbd_c', 'eddy', 't2', 300), ('kbd_d', 'eddy', 't1', 100),
+                ('kbd_other', 'zeta', 't1', 400);
+        """)?
+        let filt = kb_list_drafts(mut crm, "eddy", "t1", 10i64)?
+        assert filt.len() == 3u64 && filt[0u64].id == "kbd_a" && filt[1u64].id == "kbd_b" && filt[2u64].id == "kbd_d"
+        let all = kb_list_drafts(mut crm, "eddy", "", 3i64)?
+        assert all.len() == 3u64 && all[0u64].id == "kbd_c" && all[1u64].id == "kbd_a" && all[2u64].id == "kbd_b"
+    }
+}
+
+test "10wh r14: gdpr forget rowid-guarded multi-row, suppression collision, external_ref & sparse parity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let now_s: i64 = 1_767_800_000i64
+        let _ = crm.exec("INSERT INTO fw_accounts (id, project_id, name, domain_norm, created_s, updated_s) VALUES ('a1','eddy','A1','a1.io',1,1),('a2','eddy','A2','a2.io',1,1)")?
+        let _ = crm.exec("""
+            INSERT INTO fw_contacts (id, project_id, full_name, email_norm, phone_e164, ltv_cents, created_s, updated_s) VALUES
+                ('c_rich', 'eddy', 'Rich', 'rich@ex.com', '+15551111', 5000, 1, 1),
+                ('c_sparse', 'eddy', 'Sparse', 'sparse@ex.com', '', 0, 1, 1);
+            INSERT INTO fw_identities (project_id, kind, value_norm, contact_id) VALUES
+                ('eddy', 'email', 'rich@ex.com', 'c_rich'), ('eddy', 'phone', '+15551111', 'c_rich');
+            INSERT INTO fw_suppressions (project_id, channel, address_norm, reason) VALUES
+                ('eddy', 'email', 'rich@ex.com', 'bounce'),
+                ('eddy', 'phone', '+15551111', 'optout');
+            INSERT INTO fw_contact_accounts (project_id, contact_id, account_id, role, is_primary, created_s) VALUES
+                ('eddy', 'c_rich', 'a1', 'owner', 1, 1), ('eddy', 'c_rich', 'a2', 'member', 0, 2);
+            INSERT INTO fw_tickets (id, project_id, contact_id, subject, external_ref) VALUES
+                ('tk_no_ext', 'eddy', 'c_rich', 'Sub1', ''), ('tk_with_ext', 'eddy', 'c_rich', 'Sub2', 'ext_99');
+            INSERT INTO fw_deals (id, project_id, pipeline_id, stage_key, status, contact_id, title, lost_reason) VALUES
+                ('dl_1', 'eddy', 'pipe', 'new', 'open', 'c_rich', 'D1', ''), ('dl_2', 'eddy', 'pipe', 'lost', 'lost', 'c_rich', 'D2', 'price');
+            INSERT INTO fw_lead_scores (project_id, contact_id, score, breakdown_json, computed_at) VALUES ('eddy', 'c_rich', 75, '[]', 1);
+            INSERT INTO fw_record_owners (project_id, record_kind, record_id, owner_id, assigned_s) VALUES ('eddy', 'contact', 'c_rich', 'rep1', 1);
+            INSERT INTO fw_custom_field_values (project_id, record_kind, record_id, key, value_text) VALUES
+                ('eddy', 'contact', 'c_rich', 'k1', 'v1'), ('eddy', 'contact', 'c_rich', 'k2', 'v2');
+        """)?
+        // Pre-seed hashed email suppression so UPDATE OR IGNORE hits conflict and falls back to rowid DELETE
+        let hp: Vec<bsqlite.OwnedVal> = [sql_text("sha256:${sha256_hex("rich@ex.com")}")]
+        let _ = crm.exec_params("INSERT INTO fw_suppressions (project_id, channel, address_norm, reason) VALUES ('eddy', 'email', ?1, 'prior')", hp.view_of())?
+
+        let rc_rich = forget_contact(mut crm, "eddy", "c_rich", now_s)?
+        let rc_sparse = forget_contact(mut crm, "eddy", "c_sparse", now_s)?
+        assert gdpr_counts_proof_input(rc_rich.sections.clone()).contains("|identities=2|")
+        assert gdpr_counts_proof_input(rc_rich.sections.clone()).contains("|suppressions=2|")
+        assert gdpr_counts_proof_input(rc_rich.sections.clone()).contains("|account_links=2|record_owners=1|custom_fields=2|tickets=2|deals=2|contact=1")
+        assert gdpr_counts_proof_input(rc_sparse.sections.clone()).ends_with("|tickets=0|deals=0|contact=1")
+        assert row_i64(crm.query("SELECT COUNT(*) FROM fw_tickets WHERE id = 'tk_with_ext' AND external_ref = '' AND subject = ''")?.rows[0u64], 0u64) == 1i64
+        assert row_i64(crm.query("SELECT COUNT(*) FROM fw_lead_scores WHERE contact_id = 'c_rich'")?.rows[0u64], 0u64) == 0i64
+        assert row_str(crm.query("PRAGMA integrity_check")?.rows[0u64], 0u64) == "ok"
+        assert !crm_feedback_tally_drifted(mut crm)?
+    }
+}
+
+test "10wh r14: v8->v9 upgrade adds idx_fw_dec_review_proj and preserves project+global due-review parity" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DROP INDEX idx_fw_dec_review_proj; PRAGMA user_version = 8")?
+        init_schema(mut db)?
+        init_schema(mut db)?
+        assert row_i64(db.query("PRAGMA user_version")?.rows[0u64], 0u64) == 9i64
+        let idx = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_fw_dec_review_proj','idx_fw_dec_review_range')")?
+        assert row_i64(idx.rows[0u64], 0u64) == 2i64
+
+        // Tied review_at must tie-break by decided_at ASC in both project-scoped and global queries
+        let _ = db.exec("""
+            INSERT INTO fw_decisions (id, project_id, app_id, title, status, decided_at, review_at, outcome) VALUES
+                ('d_e2', 'eddy', 'eddy', 'E2', 'decided', 200, '2026-12-01T00:00:00Z', ''),
+                ('d_e1', 'eddy', 'eddy', 'E1', 'auto_decided', 100, '2026-12-01T00:00:00Z', ''),
+                ('d_e3', 'eddy', 'eddy', 'E3', 'decided', 50, '2026-12-02T00:00:00Z', ''),
+                ('d_e_fut', 'eddy', 'eddy', 'EF', 'decided', 10, '2026-12-20T00:00:00Z', ''),
+                ('d_p1', 'other', 'other', 'O1', 'decided', 90, '2026-12-01T00:00:00Z', '');
+        """)?
+        let now: i64 = 1_797_292_800_000i64
+        let cp = get_decisions_calibration(mut db, "eddy", 10i64, now)?
+        let cg = get_decisions_calibration(mut db, "", 10i64, now)?
+        assert cp.due_for_review_count == 3i64 && cg.due_for_review_count == 4i64
+
+        let dp = list_due_review_decisions(mut db, "eddy", "2026-12-15T00:00:00Z", 10i64, now)?
+        assert dp.total == 3i64 && dp.decisions[0u64].id == "d_e1" && dp.decisions[1u64].id == "d_e2" && dp.decisions[2u64].id == "d_e3"
+        let dg = list_due_review_decisions(mut db, "", "2026-12-15T00:00:00Z", 10i64, now)?
+        assert dg.total == 4i64 && dg.decisions[0u64].id == "d_p1" && dg.decisions[1u64].id == "d_e1"
     }
 }

@@ -245,7 +245,7 @@ test "ramp-5: legacy v7 fw_decisions table without Ramp guard columns migrates i
         init_schema(mut db)?
 
         let uv = db.query("PRAGMA user_version")?
-        assert row_i64(uv.rows[0u64], 0u64) == 8i64
+        assert row_i64(uv.rows[0u64], 0u64) == 9i64
         let leg = fetch_decision(mut db, "dec_legacy_v7")?
         assert leg.title == "Legacy payout"
         assert leg.locked_amount_cents == 0i64
