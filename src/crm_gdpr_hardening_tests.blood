@@ -248,13 +248,13 @@ priv fn hd_page_ids(body: str, n: i64) -> Vec<str> {
     out
 }
 
-priv fn hd_get(mut ops: bsqlite.Database, mut crm: bsqlite.Database, query: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+priv fn hd_get(mut ops: bsqlite.Database, mut crm: bsqlite.Database, query: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     let cache = ServerCache {}
     route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/gdpr/export", query: query.clone(), body: "" }, now_ms())
 }
 
 // Walks one section page by page; returns (rows seen, pages, every page fit).
-priv fn hd_walk(mut ops: bsqlite.Database, mut crm: bsqlite.Database, base: str, section: str, extra: str, cap: u64, mut ids: Vec<str>) -> (i64, i64, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+priv fn hd_walk(mut ops: bsqlite.Database, mut crm: bsqlite.Database, base: str, section: str, extra: str, cap: u64, mut ids: Vec<str>) -> (i64, i64, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     let off: i64 = 0i64
     let seen: i64 = 0i64
     let pages: i64 = 0i64

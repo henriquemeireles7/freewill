@@ -565,6 +565,10 @@ priv fn apply_deal_move(
         }
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
+    if to_st == .Won {
+        let meta = "{\"deal_id\":\"${next.id}\",\"contact_id\":\"${next.contact_id}\",\"stage\":\"${next.stage_key}\",\"status\":\"won\",\"amount_cents\":${next.amount_cents},\"currency\":\"${next.currency}\"}"
+        let _ = crm_webhook_enqueue_event(mut db, next.project_id.clone(), "deal.won", next.id.clone(), "deal.won:${next.id}:${next.won_s}", meta, now_s)?
+    }
     next
 }
 

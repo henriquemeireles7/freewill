@@ -38,7 +38,7 @@ priv fn hct_drain_eof(c: std.os.Fd, mut got: std.bytes.Bytes, max_ms: i64) -> bo
 priv fn hct_until_eof(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, listener: std.os.Fd, client: std.os.Fd, mut got: std.bytes.Bytes, max_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let deadline = now_ms() + max_ms
     while now_ms() < deadline {
         let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000_000u64)
@@ -55,7 +55,7 @@ priv fn hct_until_eof(
 priv fn hct_until_reply(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, listener: std.os.Fd, client: std.os.Fd, mut got: std.bytes.Bytes, max_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let deadline = now_ms() + max_ms
     while now_ms() < deadline {
         let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000_000u64)
@@ -71,7 +71,7 @@ priv fn hct_until_reply(
 priv fn hct_pump_until_empty(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, listener: std.os.Fd, max_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let deadline = now_ms() + max_ms
     while now_ms() < deadline {
         let _ = poll_step(mut db, mut crm_db, mut cache, cfg, mut srv, listener, 2_000_000u64)

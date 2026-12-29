@@ -599,7 +599,7 @@ pub fn route_http_cached_with_crm(
     mut cache: ServerCache,
     req: HttpRequest,
     now: i64,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     if req.path == MCP_REMOTE_PATH { return route_mcp_remote(mut db, mut crm_db, mut cache.mcp, req, now) }
     if req.method == "GET" && (req.path == "/help" || req.path.starts_with("/help/")) {
         return route_crm_kb_help(mut crm_db, req)

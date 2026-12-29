@@ -107,7 +107,7 @@ priv fn extract_db_flags(args: [str]) -> (str, str, Vec<str>) needs { std.sys.En
     (resolved_db, resolved_crm, rest)
 }
 
-priv fn run_serve_command(rest: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+priv fn run_serve_command(rest: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     let (db_path, crm_db_path, clean_rest) = extract_db_flags(rest)
     let (host, port) = try {
         parse_serve_args(clean_rest.view_of())?
@@ -151,7 +151,7 @@ priv fn run_crm_attached_command(
 /// Runs a store-backed command; `.None` means no dispatcher knows `cmd`.
 pub fn dispatch_db_command(
     mut db: bsqlite.Database, cmd: str, clean_rest: [str], crm_db_path: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Poll } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     if run_crm_attached_command(mut db, cmd.clone(), crm_db_path) is .Some(res) { return .Some(res) }
     if cmd == "pulse" {
         return .Some(try { std.json.encode(build_pulse(mut db, now_ms())?) } catch { e => std.json.encode(ErrorPayload { ok: false, error: "${e}" }) })
@@ -164,7 +164,7 @@ pub fn dispatch_db_command(
     dispatch_otel_exp_gen3(mut db, cmd, clean_rest)
 }
 
-priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Poll } {
+priv fn run_db_command(cmd: str, rest: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let (db_path, crm_db_path, clean_rest) = extract_db_flags(rest)
     match move try open_store_retry(db_path) {
         .Ok(db) => {

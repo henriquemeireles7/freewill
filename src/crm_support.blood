@@ -592,6 +592,9 @@ pub fn open_ticket(
         .Ok(()) => { let _ = db.exec("COMMIT")? }
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
+    let mg_s = if t.money_gated { "true" } else { "false" }
+    let wh_meta = "{\"ticket_id\":\"${t.id}\",\"contact_id\":\"${t.contact_id}\",\"status\":\"${t.status}\",\"priority\":\"${t.priority}\",\"category\":\"${t.category}\",\"money_gated\":${mg_s}}"
+    let _ = crm_webhook_enqueue_event(mut db, proj, "ticket.opened", t.id.clone(), "ticket.opened:${t.id}", wh_meta, now_s)?
     t
 }
 

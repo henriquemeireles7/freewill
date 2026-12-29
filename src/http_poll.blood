@@ -331,7 +331,7 @@ priv fn flush_out(mut srv: PollServer, move c: HttpConn) needs { std.sys.Net, st
 priv fn serve_ready(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, move c: HttpConn, move step: ReadStep,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let result: Result<Option<HttpRequest>, HttpResponse> = match move step {
         .NeedMore => {
             keep_conn(mut srv, move c, false)
@@ -357,7 +357,7 @@ priv fn serve_ready(
 priv fn serve_conn_event(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, raw: i32,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let idx = conn_index(srv.conns.view_of(), raw)
     if idx is .None { return }
     let taken: Option<HttpConn> = try { .Some(srv.conns.remove(idx ?? 0u64)?) } catch { std.NotFound { .. } => .None }
@@ -385,7 +385,7 @@ priv fn evict_one(mut srv: PollServer) -> bool needs { std.sys.Net, std.sys.Poll
 priv fn admit_conn(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, move conn: std.os.Fd,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     if srv.conns.len() >= srv.lim.max_conns && !evict_one(mut srv) {
         let _ = try send_http_response(conn, http_error(503u16, "Server at connection limit"), false)
         try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
@@ -401,7 +401,7 @@ priv fn admit_conn(
 priv fn accept_burst(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, listener: std.os.Fd,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let tries: u32 = 0u32
     while tries < ACCEPT_BURST_CAP {
         tries += 1u32
@@ -492,7 +492,7 @@ priv fn poll_server_close(move srv: PollServer) needs { std.sys.Net, std.sys.Pol
 priv fn poll_step(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig,
     mut srv: PollServer, listener: std.os.Fd, max_wait_ns: u64,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let now = mono_ms()
     resume_accept(mut srv, listener, now)
     let cap_ms = LOOP_TICK_INTERVAL_MS - (now_ms() - cache.last_tick_ms)
@@ -515,7 +515,7 @@ priv fn poll_step(
 
 priv fn serve_poll_loop(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, listener: std.os.Fd, lim: HttpConnLimits,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     match move poll_server_open(listener, lim) {
         .None => false
         .Some(srv) => {
@@ -575,7 +575,7 @@ priv fn read_http_request_opt(fd: std.os.Fd, cfg: HttpServerConfig) -> Result<Op
 
 priv fn handle_http_conn_close(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut cache: ServerCache, cfg: HttpServerConfig, move conn: std.os.Fd,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     defer std.sys.Net.close_quiet(move conn)
     let res = match move read_http_request_opt(conn, cfg) {
         .Ok(.None) => return
@@ -588,7 +588,7 @@ priv fn handle_http_conn_close(
 
 pub fn serve_http_loop_with_crm(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, listener: std.os.Fd, cfg: HttpServerConfig,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     let cache = ServerCache { last_tick_ms: now_ms(), mcp: mcp_remote_state_from_env() }
     warm_gzip_asset_cache(mut cache.gzip_assets)
     let lim = http_conn_limits_from_env()

@@ -103,7 +103,11 @@ pub fn crm_is_http_write_path(path: str) -> bool {
         | "/api/crm/sla/scan"
         | "/api/crm/kb/articles"
         | "/api/crm/kb/vote"
-        | "/api/crm/kb/draft" => true
+        | "/api/crm/kb/draft"
+        | "/api/crm/webhooks"
+        | "/api/crm/webhooks/enabled"
+        | "/api/crm/webhooks/deliver"
+        | "/api/crm/webhooks/replay" => true
         _ => false
     }
 }
@@ -382,7 +386,7 @@ priv fn crm_dispatch_http(
     c: Option<std.json.Cursor>,
     now_ms_val: i64,
     now_s: i64,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
     let p = req.path
     if p.len() <= 9u64 { return .None }
     match p.byte(9u64) {
@@ -411,6 +415,7 @@ priv fn crm_dispatch_http(
         'r' => if p == "/api/crm/revenue" { route_crm_attr_gdpr(mut crm_db, proj, req, c, now_s) } else { route_crm_feedback_ref_content(mut ops_db, mut crm_db, proj, req, c, now_s) }
         's' => if p.starts_with("/api/crm/sla") { route_crm_support(mut ops_db, mut crm_db, proj, req, c, now_s) } else { route_crm_inbox_segments(mut crm_db, proj, req, c, now_s) }
         't' => if p.starts_with("/api/crm/tickets") { route_crm_support(mut ops_db, mut crm_db, proj, req, c, now_s) } else { route_crm_inbox_segments(mut crm_db, proj, req, c, now_s) }
+        'w' => route_crm_webhooks(mut crm_db, proj, req, c, now_s)
         _ => .None
     }
 }
@@ -420,7 +425,7 @@ pub fn route_crm_api(
     mut crm_db: bsqlite.Database,
     req: HttpRequest,
     now_ms_val: i64,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
     if !req.path.starts_with("/api/crm/") { return .None }
     let now_s = now_ms_val / 1000i64
     let c = crm_cursor(req.body)
@@ -461,6 +466,7 @@ pub fn push_tools_crm(mut tools: Vec<bloodkit.mcp.McpTool>) {
     push_tools_crm_support(mut tools)
     push_tools_crm_kb(mut tools)
     push_tools_crm_scoring(mut tools)
+    push_tools_crm_webhooks(mut tools)
     add_mcp_tool(mut tools, "freewill.crm_queue_content", "Queue outbound channel content into pending_approval with Four-Stops gate", r#"{"type":"object","properties":{"project_id":{"type":"string"},"channel":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"scheduled_s":{"type":"integer"}},"required":["project_id","channel","title"]}"#, true)
 }
 
@@ -569,7 +575,7 @@ pub fn dispatch_mcp_crm(
     name: str,
     args: Option<std.json.Cursor>,
     ts_ms: i64,
-) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if !name.starts_with("freewill.crm_") || name.len() <= 13u64 { return .None }
     let now_s = ts_ms / 1000i64
     match name.byte(13u64) {
@@ -581,6 +587,7 @@ pub fn dispatch_mcp_crm(
         'm' => dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s)
         's' => dispatch_mcp_crm_scoring(mut ops_db, mut crm_db, name, args, now_s)
         't' => if name.starts_with("freewill.crm_ticket") { dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s) }
+        'w' => dispatch_mcp_crm_webhooks(mut crm_db, name, args, now_s)
         _ => dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s)
     }
 }

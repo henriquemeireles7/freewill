@@ -1,0 +1,199 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 9 (n8n): CRM Webhooks HTTP Routes & Stdio/Remote MCP Tools
+// Strict P-02 enforcement: every write requires explicit project_id (400 project_required)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+priv struct CrmWebhookListResp {
+    pub ok: bool = true
+    pub endpoints: Vec<CrmWebhookEndpoint>
+    pub count: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CrmWebhookDeliveriesResp {
+    pub ok: bool = true
+    pub deliveries: Vec<CrmWebhookDelivery>
+    pub count: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CrmWebhookReplayResp {
+    pub ok: bool = true
+    pub delivery: CrmWebhookDelivery
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CrmWebhookEndpointResp {
+    pub ok: bool = true
+    pub endpoint: CrmWebhookEndpoint
+}
+
+priv fn parse_event_types_arg(c: Option<std.json.Cursor>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(root) = c else { return out }
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("event_types")? } catch { std.json.Bad { .. } => .None }
+    if arr_opt is .Some(arr) {
+        let idx: u64 = 0u64
+        while idx < 32u64 {
+            let item_opt: Option<str> = try { .Some(arr.index(idx)?.as_str()?) } catch { std.json.Bad { .. } => .None }
+            let .Some(ev) = item_opt else { break }
+            out.push(ev)
+            idx += 1u64
+        }
+        if !out.is_empty() { return out }
+    }
+    let csv = d_str2(c, "event_types", "events", "")
+    for part in csv.split(",") {
+        let p = part.trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Routes: /api/crm/webhooks*
+// ---------------------------------------------------------------------------
+
+priv fn route_crm_webhooks_get(
+    mut crm_db: bsqlite.Database,
+    proj: str,
+    req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs } {
+    if req.path == "/api/crm/webhooks" {
+        return .Some(try {
+            let eps = crm_webhook_list(mut crm_db, proj)?
+            let cnt = eps.len().to_i64()
+            http_json(200u16, "OK", std.json.encode(CrmWebhookListResp { ok: true, endpoints: eps, count: cnt }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/webhooks/deliveries" {
+        return .Some(try {
+            let status = query_param(req.query, "status")
+            let limit = query_i64(req.query, "limit", 50i64)
+            let rows = crm_webhook_list_deliveries(mut crm_db, proj, status, limit)?
+            let cnt = rows.len().to_i64()
+            http_json(200u16, "OK", std.json.encode(CrmWebhookDeliveriesResp { ok: true, deliveries: rows, count: cnt }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+priv fn route_crm_webhooks_post(
+    mut crm_db: bsqlite.Database,
+    proj: str,
+    req: HttpRequest,
+    c: Option<std.json.Cursor>,
+    now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if req.path == "/api/crm/webhooks" {
+        return .Some(try {
+            let evs = parse_event_types_arg(c)
+            let secret = d_str2(c, "secret", "secret_hmac", "")
+            let res = crm_webhook_register(mut crm_db, proj, d_str(c, "url", ""), evs.view_of(), secret, d_bool(c, "include_pii", false), now_s)?
+            http_json(200u16, "OK", std.json.encode(res))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/webhooks/enabled" {
+        return .Some(try {
+            let ep = crm_webhook_set_enabled(mut crm_db, proj, d_str2(c, "endpoint_id", "id", ""), d_bool(c, "enabled", true), now_s)?
+            http_json(200u16, "OK", std.json.encode(CrmWebhookEndpointResp { ok: true, endpoint: ep }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/webhooks/deliver" {
+        return .Some(try {
+            let lim = d_i64(c, "limit", 50i64)
+            let dry = d_bool(c, "dry_run", false)
+            let force = d_bool(c, "force_retry", false)
+            let res = if force {
+                crm_webhook_deliver_due_with(mut crm_db, proj, lim, dry, true, webhook_allow_local_env(), now_s)?
+            } else {
+                crm_webhook_deliver_due(mut crm_db, proj, lim, dry, now_s)?
+            }
+            http_json(200u16, "OK", std.json.encode(res))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    if req.path == "/api/crm/webhooks/replay" {
+        return .Some(try {
+            let del = crm_webhook_replay(mut crm_db, proj, d_str2(c, "delivery_id", "id", ""), now_s)?
+            http_json(200u16, "OK", std.json.encode(CrmWebhookReplayResp { ok: true, delivery: del }))
+        } catch { CrmError { message, code } => http_error(code, message), e => http_error(500u16, "${e}") })
+    }
+    .None
+}
+
+pub fn route_crm_webhooks(
+    mut crm_db: bsqlite.Database,
+    proj: str,
+    req: HttpRequest,
+    c: Option<std.json.Cursor>,
+    now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !req.path.starts_with("/api/crm/webhooks") { return .None }
+    if req.method == "POST" && proj.trim().is_empty() && crm_is_http_write_path(req.path) {
+        return .Some(crm_http_project_required())
+    }
+    if req.method == "GET" { return route_crm_webhooks_get(mut crm_db, proj, req) }
+    if req.method == "POST" { return route_crm_webhooks_post(mut crm_db, proj, req, c, now_s) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Stdio & Remote MCP Tools (crm:read / crm:write)
+// ---------------------------------------------------------------------------
+
+pub fn push_tools_crm_webhooks(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    add_mcp_tool(mut tools, "freewill.crm_webhook_register", "Register a signed outbound CRM webhook endpoint with SSRF validation and PII-redacted default payloads", r#"{"type":"object","properties":{"project_id":{"type":"string"},"url":{"type":"string"},"event_types":{"type":"array","items":{"type":"string"}},"secret":{"type":"string"},"include_pii":{"type":"boolean"}},"required":["project_id","url"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_webhook_list", "List registered CRM webhook endpoints for a project with signing secrets redacted", r#"{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_webhook_deliveries", "List CRM webhook deliveries optionally filtered by status (pending|retry_wait|delivered|dead_letter)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"status":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_webhook_replay", "Replay a dead-letter or failed CRM webhook delivery preserving its exact idempotency_key", r#"{"type":"object","properties":{"project_id":{"type":"string"},"delivery_id":{"type":"string"}},"required":["project_id","delivery_id"]}"#, false)
+}
+
+priv fn webhooks_mcp_is_write(name: str) -> bool {
+    name == "freewill.crm_webhook_register" || name == "freewill.crm_webhook_replay"
+}
+
+pub fn dispatch_mcp_crm_webhooks(
+    mut crm_db: bsqlite.Database,
+    name: str,
+    args: Option<std.json.Cursor>,
+    now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if !name.starts_with("freewill.crm_webhook_") { return .None }
+    let explicit_proj = crm_mcp_explicit_project(args)
+    if webhooks_mcp_is_write(name) && explicit_proj.is_empty() {
+        return .Some(crm_mcp_project_required())
+    }
+    let proj = if explicit_proj.is_empty() { "freewill" } else { explicit_proj }
+    if name == "freewill.crm_webhook_register" {
+        return .Some(try {
+            let evs = parse_event_types_arg(args)
+            let sec = d_str2(args, "secret", "secret_hmac", "")
+            let res = crm_webhook_register(mut crm_db, proj, d_str(args, "url", ""), evs.view_of(), sec, d_bool(args, "include_pii", false), now_s)?
+            (true, std.json.encode(res))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_webhook_list" {
+        return .Some(try {
+            let eps = crm_webhook_list(mut crm_db, proj)?
+            let cnt = eps.len().to_i64()
+            (true, std.json.encode(CrmWebhookListResp { ok: true, endpoints: eps, count: cnt }))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_webhook_deliveries" {
+        return .Some(try {
+            let rows = crm_webhook_list_deliveries(mut crm_db, proj, d_str(args, "status", ""), d_i64(args, "limit", 50i64))?
+            let cnt = rows.len().to_i64()
+            (true, std.json.encode(CrmWebhookDeliveriesResp { ok: true, deliveries: rows, count: cnt }))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    if name == "freewill.crm_webhook_replay" {
+        return .Some(try {
+            let del = crm_webhook_replay(mut crm_db, proj, d_str2(args, "delivery_id", "id", ""), now_s)?
+            (true, std.json.encode(CrmWebhookReplayResp { ok: true, delivery: del }))
+        } catch { CrmError { message, .. } => (false, message), e => (false, "${e}") })
+    }
+    .None
+}

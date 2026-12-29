@@ -379,28 +379,36 @@ priv fn mark_sla_breaches(mut db: bsqlite.Database, proj: str, now_s: i64) -> i6
         now_s,
     )?
     let res_ids = sla_breach_ids_for_statuses(
-        mut db, proj, res_st.view_of(),
+        mut db, proj.clone(), res_st.view_of(),
         "SELECT id FROM fw_tickets WHERE project_id = ?1 AND status = ?2 AND sla_res_breached = 0 AND resolution_due_s < ?3",
         now_s,
     )?
     if fr_ids.is_empty() && res_ids.is_empty() { return 0i64 }
+    let fr_marked: Vec<str> = []
+    let res_marked: Vec<str> = []
     let _ = db.exec("BEGIN IMMEDIATE")?
     let marked: Result<i64, bsqlite.Error> = try {
         let n = 0i64
         for id in fr_ids {
-            let p: Vec<bsqlite.OwnedVal> = [sql_text(id), sql_int(now_s)]
-            n += db.exec_params("UPDATE fw_tickets SET sla_fr_breached = 1 WHERE id = ?1 AND status IN ('new','open','pending','on_hold') AND first_responded_s = 0 AND sla_fr_breached = 0 AND first_response_due_s < ?2", p.view_of())?
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(id.clone()), sql_int(now_s)]
+            let c = db.exec_params("UPDATE fw_tickets SET sla_fr_breached = 1 WHERE id = ?1 AND status IN ('new','open','pending','on_hold') AND first_responded_s = 0 AND sla_fr_breached = 0 AND first_response_due_s < ?2", p.view_of())?
+            if c > 0i64 { fr_marked.push(id.clone()) }
+            n += c
         }
         for id in res_ids {
-            let p: Vec<bsqlite.OwnedVal> = [sql_text(id), sql_int(now_s)]
-            n += db.exec_params("UPDATE fw_tickets SET sla_res_breached = 1 WHERE id = ?1 AND status IN ('new','open') AND sla_res_breached = 0 AND resolution_due_s < ?2", p.view_of())?
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(id.clone()), sql_int(now_s)]
+            let c = db.exec_params("UPDATE fw_tickets SET sla_res_breached = 1 WHERE id = ?1 AND status IN ('new','open') AND sla_res_breached = 0 AND resolution_due_s < ?2", p.view_of())?
+            if c > 0i64 { res_marked.push(id.clone()) }
+            n += c
         }
         .Ok(n)
     } catch { e => .Err(e) }
-    match marked {
+    let total = match marked {
         .Ok(n) => { let _ = db.exec("COMMIT")?; n }
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
+    crm_webhook_emit_sla_breaches(mut db, proj, fr_marked.view_of(), res_marked.view_of(), now_s)?
+    total
 }
 
 priv fn append_unique_tickets(mut out: Vec<CrmTicket>, mut seen: Set<str>, rows: [bsqlite.OutRow]) {

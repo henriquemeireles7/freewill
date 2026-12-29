@@ -155,6 +155,7 @@ pub fn init_crm_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
     init_crm_support_schema(mut db)?
     init_crm_kb_schema(mut db)?
     init_crm_scoring_schema(mut db)?
+    init_crm_webhooks_schema(mut db)?
     upgrade_crm_gdpr_indexes(mut db)?
 }
 

@@ -1,0 +1,716 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 9 (n8n): CRM Event Subscriptions & Signed Outbound Webhooks
+// Isolated in crm.db; PII-redacted by default; SSRF-fenced; retry + DLQ + replay
+// ---------------------------------------------------------------------------
+
+pub const WEBHOOK_SECRET_MASK: str = "whsec_***"
+pub const WEBHOOK_DEFAULT_MAX_ATTEMPTS: i64 = 3i64
+const WEBHOOK_HTTP_TIMEOUT_MS: i64 = 3_000i64
+const WEBHOOK_MAX_RESP_BYTES: u64 = 65_536u64
+const WEBHOOK_BACKOFF_BASE_S: i64 = 5i64
+const WEBHOOK_BACKOFF_MAX_S: i64 = 3_600i64
+
+const WH_EP_COLS: str = "id, project_id, url, event_types_json, include_pii, enabled, created_at, updated_at"
+const WH_DEL_COLS: str = "id, project_id, endpoint_id, event_type, idempotency_key, payload_json, signature, status, attempts, max_attempts, next_attempt_at, last_status_code, last_error, created_at, updated_at"
+const WH_DEL_INSERT_SQL: str = "INSERT OR IGNORE INTO fw_webhook_deliveries (id, project_id, endpoint_id, event_type, idempotency_key, payload_json, signature, status, attempts, max_attempts, next_attempt_at, last_status_code, last_error, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"
+
+@derive(std.Json, Eq, Show)
+pub struct CrmWebhookEndpoint {
+    pub id: str
+    pub project_id: str
+    pub url: str
+    pub event_types_json: str = "[\"*\"]"
+    pub secret_preview: str = "whsec_***"
+    pub include_pii: bool = false
+    pub enabled: bool = true
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmWebhookRegisterResult {
+    pub ok: bool = true
+    pub endpoint: CrmWebhookEndpoint
+    pub secret: str = ""
+    pub note: str = "Store this signing secret now; it is masked in all subsequent reads."
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmWebhookDelivery {
+    pub id: str
+    pub project_id: str
+    pub endpoint_id: str
+    pub event_type: str
+    pub idempotency_key: str
+    pub payload_json: str = "{}"
+    pub signature: str = ""
+    pub status: str = "pending"
+    pub attempts: i64 = 0i64
+    pub max_attempts: i64 = 3i64
+    pub next_attempt_at: i64 = 0i64
+    pub last_status_code: i64 = 0i64
+    pub last_error: str = ""
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmWebhookDeliveryOutcome {
+    pub delivery_id: str
+    pub endpoint_id: str
+    pub event_type: str
+    pub idempotency_key: str
+    pub status: str
+    pub attempts: i64 = 0i64
+    pub status_code: i64 = 0i64
+    pub signature_valid: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmWebhookDeliverResult {
+    pub ok: bool = true
+    pub project_id: str
+    pub dry_run: bool = false
+    pub processed: i64 = 0i64
+    pub delivered: i64 = 0i64
+    pub retry_wait: i64 = 0i64
+    pub dead_lettered: i64 = 0i64
+    pub outcomes: Vec<CrmWebhookDeliveryOutcome>
+}
+
+// ---------------------------------------------------------------------------
+// Schema (crm.db)
+// ---------------------------------------------------------------------------
+
+pub fn init_crm_webhooks_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_webhook_endpoints','fw_webhook_deliveries')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 2i64 {
+        return
+    }
+    let ddl = """
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS fw_webhook_endpoints (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            url TEXT NOT NULL,
+            event_types_json TEXT NOT NULL DEFAULT '["*"]',
+            secret_hmac TEXT NOT NULL,
+            include_pii INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_wh_ep_proj ON fw_webhook_endpoints(project_id, enabled);
+
+        CREATE TABLE IF NOT EXISTS fw_webhook_deliveries (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            endpoint_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            signature TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
+            next_attempt_at INTEGER NOT NULL DEFAULT 0,
+            last_status_code INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (endpoint_id, idempotency_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_wh_del_due ON fw_webhook_deliveries(project_id, status, next_attempt_at);
+        COMMIT;
+    """
+    let _ = db.exec(ddl)?
+}
+
+// ---------------------------------------------------------------------------
+// URL SSRF Guard, Event Subscriptions & HMAC-SHA256 Signing
+// ---------------------------------------------------------------------------
+
+pub fn webhook_allow_local_env() -> bool needs { std.sys.Env } {
+    let raw = ascii_lower((std.sys.Env.var("FREEWILL_WEBHOOK_ALLOW_LOCAL") ?? "").trim())
+    raw == "1" || raw == "true" || raw == "yes"
+}
+
+pub fn validate_webhook_url_with(raw_url: str, allow_local: bool) -> str fails { CrmError } {
+    let u = raw_url.trim()
+    if u.is_empty() || u.len() > 2048u64 {
+        fail crm_err("webhook url must be 1..2048 characters")
+    }
+    let .Some(parsed_ng) = clot.lib.netguard.parse_url(u.clone()) else {
+        fail crm_err("invalid webhook url")
+    }
+    if parsed_ng.has_userinfo {
+        fail crm_err("webhook url must not contain userinfo")
+    }
+    if parsed_ng.scheme != "https" && !(allow_local && parsed_ng.scheme == "http") {
+        fail crm_err("webhook url must use https:// (or loopback http:// only when FREEWILL_WEBHOOK_ALLOW_LOCAL=1)")
+    }
+    if parsed_ng.scheme == "http" && !clot.lib.netguard.is_loopback_host(parsed_ng.host) {
+        fail crm_err("plain http:// webhook url is only allowed for loopback hosts when FREEWILL_WEBHOOK_ALLOW_LOCAL=1")
+    }
+    if !allow_local && !clot.lib.netguard.is_safe_http_url(u.clone()) {
+        fail crm_err("webhook url blocked by SSRF policy")
+    }
+    if bloodkit.http.parse_client_url_parts(u.clone(), allow_local) is .Err(msg) {
+        fail crm_err("webhook url blocked by SSRF policy: ${msg}")
+    }
+    u
+}
+
+priv fn is_valid_event_pattern(s: str) -> bool {
+    if s == "*" { return true }
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn push_event_pattern(mut out: Vec<str>, raw: str) fails { CrmError } {
+    let p = ascii_lower(raw.trim())
+    if p.is_empty() { return }
+    if !is_valid_event_pattern(p.clone()) {
+        fail crm_err("invalid webhook event_type: ${raw}")
+    }
+    if !out.contains(p.clone()) { out.push(p) }
+}
+
+pub fn normalize_webhook_events(raw_events: [str]) -> str fails { CrmError } {
+    let out: Vec<str> = []
+    for ev in raw_events { push_event_pattern(mut out, ev)? }
+    if out.is_empty() { return "[\"*\"]" }
+    std.json.encode(out)
+}
+
+pub fn webhook_events_match(event_types_json: str, event_type: str) -> bool {
+    if event_types_json == "[\"*\"]" || event_types_json.contains("\"*\"") { return true }
+    event_types_json.contains("\"${event_type}\"")
+}
+
+pub fn crm_webhook_sign_parts(secret: str, ts_s: i64, payload_json: str) -> (str, str) {
+    let mac = hmac_sha256_hex(secret, "${ts_s}.${payload_json}")
+    ("t=${ts_s},v1=${mac}", mac)
+}
+
+pub fn crm_webhook_verify_signature(secret: str, sig_header: str, payload_json: str) -> bool {
+    let raw = sig_header.trim()
+    if !raw.starts_with("t=") { return false }
+    let comma = try { raw.find(",v1=")? } catch { std.NotFound { .. } => return false }
+    let ts_str = raw[2u64..comma].clone()
+    let got_hex = raw[(comma + 4u64)..raw.len()].clone()
+    if ts_str.is_empty() || got_hex.len() != 64u64 { return false }
+    let ts_s = try { std.num.parse_i64(ts_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let expected = hmac_sha256_hex(secret, "${ts_s}.${payload_json}")
+    ct_eq(got_hex, expected)
+}
+
+priv fn generate_webhook_secret() -> str needs { std.sys.Clock, std.sys.Random } {
+    let raw = try {
+        let bs = std.sys.Random.bytes(32u64)?
+        bytes_to_hex(bs.view_of())
+    } catch {
+        std.os.Errno { .. } => sha256_hex("${std.sys.Clock.wall().ns}|whsec")
+    }
+    "whsec_${raw}"
+}
+
+priv fn validate_webhook_secret(raw: str) -> str needs { std.sys.Clock, std.sys.Random } fails { CrmError } {
+    let s = raw.trim()
+    if s.is_empty() { return generate_webhook_secret() }
+    if s.len() < 8u64 || s.len() > 256u64 {
+        fail crm_err("webhook secret must be 8..256 characters")
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b >= 127u8 { fail crm_err("webhook secret must contain printable non-space ASCII") }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// PII-Free Default Payload Builder & Secret Redaction
+// ---------------------------------------------------------------------------
+
+priv fn fast_clean_str(s: str, max_len: u64) -> str {
+    let n = s.len()
+    if n == 0u64 { return "" }
+    if n <= max_len {
+        let bs: [u8] = s
+        let clean = true
+        let i: u64 = 0u64
+        while i < n {
+            let b = bs[i]
+            if b < 32u8 || b >= 127u8 { clean = false; break }
+            i += 1u64
+        }
+        if clean && bs[0u64] > 32u8 && bs[n - 1u64] > 32u8 { return s.clone() }
+    }
+    crm_clean_text(s, max_len)
+}
+
+priv fn redact_webhook_text(s: str, include_pii: bool) -> str {
+    if s.is_empty() { return "" }
+    if include_pii {
+        if !clot.lib.redact.has_secret(s) { return s.clone() }
+        return clot.lib.redact.redact(s)
+    }
+    if !contains_sensitive_data(s) { return s.clone() }
+    bloodkit.vault.redact_secrets(clot.lib.redact.redact(s))
+}
+
+priv fn write_safe_meta_field(mut w: std.json.Writer, c: std.json.Cursor, key: str) {
+    let f_opt: Option<std.json.Cursor> = try { c.get_field(key.clone())? } catch { std.json.Bad { .. } => .None }
+    let .Some(f) = f_opt else { return }
+    let s_opt: Option<str> = try { .Some(f.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if s_opt is .Some(s) {
+        w.field_str(key, fast_clean_str(s, 256u64))
+        return
+    }
+    let n_opt: Option<i64> = try { .Some(f.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    if n_opt is .Some(n) {
+        w.field_i64(key, n)
+        return
+    }
+    let b_opt: Option<bool> = try { .Some(f.as_bool()?) } catch { std.json.Bad { .. } => .None }
+    if b_opt is .Some(b) {
+        w.field_bool(key, b)
+    }
+}
+
+priv fn filter_non_pii_meta(meta_json: str) -> str {
+    let trimmed = meta_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" { return "{}" }
+    let c = std.json.Cursor.new(trimmed)
+    let w = std.json.Writer.with_capacity(trimmed.len() + 16u64)
+    w.begin_object()
+    let keys: [str; 19] = [
+        "deal_id", "ticket_id", "contact_id", "stage", "status", "amount_cents",
+        "currency", "priority", "category", "from_stage", "to_stage", "breach_kind",
+        "money_gated", "account_id", "owner_id", "pipeline_id",
+        "first_response_due_s", "resolution_due_s", "win_probability_pct",
+    ]
+    for k in keys {
+        if trimmed.contains(k) { write_safe_meta_field(mut w, c, k) }
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_webhook_payload(
+    project_id: str,
+    event_type: str,
+    entity_id: str,
+    idempotency_key: str,
+    occurred_at: i64,
+    meta_json: str,
+    include_pii: bool,
+) -> str {
+    let safe_meta = if include_pii {
+        let trimmed = meta_json.trim()
+        if trimmed.is_empty() { "{}" } else { fast_clean_str(trimmed, 4096u64) }
+    } else {
+        filter_non_pii_meta(meta_json)
+    }
+    let w = std.json.Writer.with_capacity(safe_meta.len() + 192u64)
+    w.begin_object()
+    w.field_str("event_type", event_type)
+    w.field_str("project_id", project_id)
+    w.field_str("entity_id", entity_id)
+    w.field_str("idempotency_key", idempotency_key)
+    w.field_i64("occurred_at", occurred_at)
+    w.end_object()
+    let head = w.finish()
+    let raw = "${head[0u64..(head.len() - 1u64)]},\"meta\":${safe_meta}}"
+    redact_webhook_text(raw, include_pii)
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint CRUD (Secrets Always Masked Outside Register)
+// ---------------------------------------------------------------------------
+
+priv fn webhook_endpoint_from_row(r: bsqlite.OutRow) -> CrmWebhookEndpoint {
+    CrmWebhookEndpoint {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), url: row_str(r, 2u64),
+        event_types_json: row_str(r, 3u64), secret_preview: WEBHOOK_SECRET_MASK,
+        include_pii: row_i64(r, 4u64) != 0i64, enabled: row_i64(r, 5u64) != 0i64,
+        created_at: row_i64(r, 6u64), updated_at: row_i64(r, 7u64),
+    }
+}
+
+priv fn webhook_delivery_from_row(r: bsqlite.OutRow) -> CrmWebhookDelivery {
+    CrmWebhookDelivery {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), endpoint_id: row_str(r, 2u64),
+        event_type: row_str(r, 3u64), idempotency_key: row_str(r, 4u64),
+        payload_json: row_str(r, 5u64), signature: row_str(r, 6u64),
+        status: row_str(r, 7u64), attempts: row_i64(r, 8u64), max_attempts: row_i64(r, 9u64),
+        next_attempt_at: row_i64(r, 10u64), last_status_code: row_i64(r, 11u64),
+        last_error: row_str(r, 12u64), created_at: row_i64(r, 13u64), updated_at: row_i64(r, 14u64),
+    }
+}
+
+pub fn crm_webhook_register_with(
+    mut db: bsqlite.Database,
+    project_id: str,
+    url: str,
+    event_types: [str],
+    secret_in: str,
+    include_pii: bool,
+    allow_local: bool,
+    now_s: i64,
+) -> CrmWebhookRegisterResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let clean_url = validate_webhook_url_with(url, allow_local)?
+    let ev_json = normalize_webhook_events(event_types)?
+    let secret = validate_webhook_secret(secret_in)?
+    let ep = CrmWebhookEndpoint {
+        id: make_id("whe"), project_id: proj.clone(), url: clean_url.clone(),
+        event_types_json: ev_json.clone(), secret_preview: WEBHOOK_SECRET_MASK,
+        include_pii: include_pii, enabled: true, created_at: now_s, updated_at: now_s,
+    }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(ep.id.clone()), sql_text(proj), sql_text(clean_url), sql_text(ev_json),
+        sql_text(secret.clone()), sql_int(if include_pii { 1i64 } else { 0i64 }),
+        sql_int(1i64), sql_int(now_s), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_webhook_endpoints (id, project_id, url, event_types_json, secret_hmac, include_pii, enabled, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        p.view_of(),
+    )?
+    CrmWebhookRegisterResult { ok: true, endpoint: ep, secret: secret }
+}
+
+pub fn crm_webhook_register(
+    mut db: bsqlite.Database,
+    project_id: str,
+    url: str,
+    event_types: [str],
+    secret_in: str,
+    include_pii: bool,
+    now_s: i64,
+) -> CrmWebhookRegisterResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    crm_webhook_register_with(mut db, project_id, url, event_types, secret_in, include_pii, webhook_allow_local_env(), now_s)?
+}
+
+pub fn crm_webhook_list(
+    mut db: bsqlite.Database,
+    project_id: str,
+) -> Vec<CrmWebhookEndpoint> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
+    let rs = db.query_params("SELECT ${WH_EP_COLS} FROM fw_webhook_endpoints WHERE project_id = ?1 ORDER BY created_at DESC, id ASC LIMIT 200", p.view_of())?
+    let out: Vec<CrmWebhookEndpoint> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(webhook_endpoint_from_row(r)) }
+    out
+}
+
+pub fn crm_webhook_set_enabled(
+    mut db: bsqlite.Database,
+    project_id: str,
+    endpoint_id: str,
+    enabled: bool,
+    now_s: i64,
+) -> CrmWebhookEndpoint needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let eid = endpoint_id.trim()
+    if eid.is_empty() { fail crm_err("endpoint_id is required") }
+    let up: Vec<bsqlite.OwnedVal> = [sql_int(if enabled { 1i64 } else { 0i64 }), sql_int(now_s), sql_text(proj.clone()), sql_text(eid.clone())]
+    let n = db.exec_params("UPDATE fw_webhook_endpoints SET enabled = ?1, updated_at = ?2 WHERE project_id = ?3 AND id = ?4", up.view_of())?
+    if n == 0i64 { fail crm_err_code(404u16, "webhook endpoint not found for project") }
+    let qp: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(eid)]
+    let rs = db.query_params("SELECT ${WH_EP_COLS} FROM fw_webhook_endpoints WHERE project_id = ?1 AND id = ?2 LIMIT 1", qp.view_of())?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "webhook endpoint not found for project") }
+    webhook_endpoint_from_row(rs.rows[0u64])
+}
+
+// ---------------------------------------------------------------------------
+// Event Enqueue (Zero-Network, Idempotent via UNIQUE(endpoint_id, idempotency_key))
+// ---------------------------------------------------------------------------
+
+priv fn enqueue_one_endpoint(
+    mut db: bsqlite.Database,
+    proj: str,
+    ep_id: str,
+    secret_hmac: str,
+    ev: str,
+    idem: str,
+    payload: str,
+    now_s: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (sig, mac) = crm_webhook_sign_parts(secret_hmac, now_s, payload.clone())
+    let del_id = "whd_${mac[0u64..16u64]}"
+    let ip: Vec<bsqlite.OwnedVal> = [
+        sql_text(del_id), sql_text(proj), sql_text(ep_id), sql_text(ev),
+        sql_text(idem), sql_text(payload), sql_text(sig),
+        sql_text("pending"), sql_int(0i64), sql_int(WEBHOOK_DEFAULT_MAX_ATTEMPTS),
+        sql_int(now_s), sql_int(0i64), sql_text(""), sql_int(now_s), sql_int(now_s),
+    ]
+    db.exec_params(WH_DEL_INSERT_SQL, ip.view_of())?
+}
+
+pub fn crm_webhook_enqueue_event(
+    mut db: bsqlite.Database,
+    project_id: str,
+    event_type: str,
+    entity_id: str,
+    idempotency_key: str,
+    meta_json: str,
+    now_s: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let proj = project_id.trim()
+    if proj.is_empty() || event_type.trim().is_empty() || idempotency_key.trim().is_empty() { return 0i64 }
+    let qp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone())]
+    let rs = db.query_params(
+        "SELECT id, event_types_json, secret_hmac, include_pii FROM fw_webhook_endpoints WHERE project_id = ?1 AND enabled = 1",
+        qp.view_of(),
+    )?
+    if rs.rows.is_empty() { return 0i64 }
+    let ev = ascii_lower(event_type.trim())
+    let idem = fast_clean_str(idempotency_key, 192u64)
+    let ent = fast_clean_str(entity_id, 128u64)
+    let cached_safe = ""
+    let cached_pii = ""
+    let enqueued: i64 = 0i64
+    for r in rs.rows {
+        if !webhook_events_match(row_str(r, 1u64), ev.clone()) { continue }
+        let inc_pii = row_i64(r, 3u64) != 0i64
+        let payload = if inc_pii {
+            if cached_pii.is_empty() { cached_pii = build_webhook_payload(proj.clone(), ev.clone(), ent.clone(), idem.clone(), now_s, meta_json.clone(), true) }
+            cached_pii.clone()
+        } else {
+            if cached_safe.is_empty() { cached_safe = build_webhook_payload(proj.clone(), ev.clone(), ent.clone(), idem.clone(), now_s, meta_json.clone(), false) }
+            cached_safe.clone()
+        }
+        enqueued += enqueue_one_endpoint(mut db, proj.clone(), row_str(r, 0u64), row_str(r, 2u64), ev.clone(), idem.clone(), payload, now_s)?
+    }
+    enqueued
+}
+
+pub fn crm_webhook_emit_sla_breaches(
+    mut db: bsqlite.Database, proj: str, fr_ids: [str], res_ids: [str], now_s: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for id in fr_ids {
+        let meta = "{\"ticket_id\":\"${id}\",\"breach_kind\":\"first_response\"}"
+        let _ = crm_webhook_enqueue_event(mut db, proj.clone(), "ticket.sla_breached", id.clone(), "ticket.sla_breached:${id}:first_response", meta, now_s)?
+    }
+    for id in res_ids {
+        let meta = "{\"ticket_id\":\"${id}\",\"breach_kind\":\"resolution\"}"
+        let _ = crm_webhook_enqueue_event(mut db, proj.clone(), "ticket.sla_breached", id.clone(), "ticket.sla_breached:${id}:resolution", meta, now_s)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delivery, Retry Backoff, Dead-Letter Queue & Idempotent Replay
+// ---------------------------------------------------------------------------
+
+priv fn webhook_backoff_s(attempts: i64) -> i64 {
+    let shift = if attempts <= 1i64 { 0i64 } else if attempts > 10i64 { 9i64 } else { attempts - 1i64 }
+    let raw = WEBHOOK_BACKOFF_BASE_S << shift
+    if raw > WEBHOOK_BACKOFF_MAX_S { WEBHOOK_BACKOFF_MAX_S } else { raw }
+}
+
+priv fn validate_delivery_status_filter(raw: str) -> str fails { CrmError } {
+    let s = ascii_lower(raw.trim())
+    if s.is_empty() || s == "pending" || s == "retry_wait" || s == "delivered" || s == "dead_letter" {
+        return s
+    }
+    fail crm_err("invalid delivery status filter (expected pending|retry_wait|delivered|dead_letter)")
+}
+
+pub fn crm_webhook_list_deliveries(
+    mut db: bsqlite.Database,
+    project_id: str,
+    status_filter: str,
+    limit: i64,
+) -> Vec<CrmWebhookDelivery> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let st = validate_delivery_status_filter(status_filter)?
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let rs = if st.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(lim)]
+        db.query_params("SELECT ${WH_DEL_COLS} FROM fw_webhook_deliveries WHERE project_id = ?1 ORDER BY created_at DESC, id ASC LIMIT ?2", p.view_of())?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(st), sql_int(lim)]
+        db.query_params("SELECT ${WH_DEL_COLS} FROM fw_webhook_deliveries WHERE project_id = ?1 AND status = ?2 ORDER BY created_at DESC, id ASC LIMIT ?3", p.view_of())?
+    }
+    let out: Vec<CrmWebhookDelivery> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(webhook_delivery_from_row(r)) }
+    out
+}
+
+priv fn send_webhook_http(
+    url: str,
+    d: CrmWebhookDelivery,
+    allow_local: bool,
+) -> (i64, str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if (try validate_webhook_url_with(url.clone(), allow_local)) is .Err(CrmError { message, .. }) {
+        return (0i64, message)
+    }
+    let hdrs: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json; charset=utf-8" },
+        bloodkit.http.HttpHeader { name: "X-Freewill-Signature", value: d.signature.clone() },
+        bloodkit.http.HttpHeader { name: "X-Freewill-Event", value: d.event_type.clone() },
+        bloodkit.http.HttpHeader { name: "X-Freewill-Idempotency-Key", value: d.idempotency_key.clone() },
+        bloodkit.http.HttpHeader { name: "X-Freewill-Delivery-Id", value: d.id.clone() },
+        bloodkit.http.HttpHeader { name: "X-Freewill-Project", value: d.project_id.clone() },
+    ]
+    let opts = bloodkit.http.ClientOptions {
+        allow_loopback: allow_local,
+        timeout_ms: WEBHOOK_HTTP_TIMEOUT_MS,
+        max_response_bytes: WEBHOOK_MAX_RESP_BYTES,
+        max_redirects: 0u64,
+        follow_redirects: false,
+        headers: hdrs,
+        raw_bytes_only: true,
+    }
+    match bloodkit.http.http_request_safe("POST", url, d.payload_json, opts) {
+        .Ok(resp) => {
+            let code = resp.status.to_i64()
+            if code >= 200i64 && code < 300i64 { (code, "") } else { (code, "http ${code} ${resp.status_text}") }
+        }
+        .Err(msg) => (0i64, sanitize_text(msg, 240u64))
+    }
+}
+
+priv fn record_delivery_attempt(
+    mut db: bsqlite.Database,
+    d: CrmWebhookDelivery,
+    status_code: i64,
+    err_msg: str,
+    now_s: i64,
+) -> (str, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let next_attempts = d.attempts + 1i64
+    let ok = status_code >= 200i64 && status_code < 300i64 && err_msg.is_empty()
+    let is_dlq = !ok && next_attempts >= d.max_attempts
+    let next_status = if ok { "delivered" } else if is_dlq { "dead_letter" } else { "retry_wait" }
+    let next_at = if !ok && !is_dlq { now_s + webhook_backoff_s(next_attempts) } else { 0i64 }
+    let clean_err = if ok { "" } else { sanitize_text(err_msg, 240u64) }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(next_status.clone()), sql_int(next_attempts), sql_int(next_at),
+        sql_int(status_code), sql_text(clean_err), sql_int(now_s),
+        sql_text(d.project_id.clone()), sql_text(d.id.clone()),
+    ]
+    let _ = db.exec_params(
+        "UPDATE fw_webhook_deliveries SET status = ?1, attempts = ?2, next_attempt_at = ?3, last_status_code = ?4, last_error = ?5, updated_at = ?6 WHERE project_id = ?7 AND id = ?8",
+        p.view_of(),
+    )?
+    (next_status, next_attempts)
+}
+
+priv fn due_deliveries_rows(
+    mut db: bsqlite.Database,
+    proj: str,
+    limit: i64,
+    force_retry: bool,
+    now_s: i64,
+) -> Vec<(CrmWebhookDelivery, str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = if force_retry {
+        "SELECT d.id, d.project_id, d.endpoint_id, d.event_type, d.idempotency_key, d.payload_json, d.signature, d.status, d.attempts, d.max_attempts, d.next_attempt_at, d.last_status_code, d.last_error, d.created_at, d.updated_at, e.url, e.secret_hmac FROM fw_webhook_deliveries d JOIN fw_webhook_endpoints e ON e.id = d.endpoint_id AND e.project_id = d.project_id WHERE d.project_id = ?1 AND e.enabled = 1 AND d.status IN ('pending','retry_wait') ORDER BY d.created_at ASC, d.id ASC LIMIT ?2"
+    } else {
+        "SELECT d.id, d.project_id, d.endpoint_id, d.event_type, d.idempotency_key, d.payload_json, d.signature, d.status, d.attempts, d.max_attempts, d.next_attempt_at, d.last_status_code, d.last_error, d.created_at, d.updated_at, e.url, e.secret_hmac FROM fw_webhook_deliveries d JOIN fw_webhook_endpoints e ON e.id = d.endpoint_id AND e.project_id = d.project_id WHERE d.project_id = ?1 AND e.enabled = 1 AND (d.status = 'pending' OR (d.status = 'retry_wait' AND d.next_attempt_at <= ?3)) ORDER BY d.created_at ASC, d.id ASC LIMIT ?2"
+    }
+    let rs = if force_retry {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(limit)]
+        db.query_params(sql, p.view_of())?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(limit), sql_int(now_s)]
+        db.query_params(sql, p.view_of())?
+    }
+    let out: Vec<(CrmWebhookDelivery, str, str)> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push((webhook_delivery_from_row(r), row_str(r, 15u64), row_str(r, 16u64)))
+    }
+    out
+}
+
+pub fn crm_webhook_deliver_due_with(
+    mut db: bsqlite.Database,
+    project_id: str,
+    limit: i64,
+    dry_run: bool,
+    force_retry: bool,
+    allow_local: bool,
+    now_s: i64,
+) -> CrmWebhookDeliverResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let due = due_deliveries_rows(mut db, proj.clone(), lim, force_retry, now_s)?
+    let res = CrmWebhookDeliverResult { ok: true, project_id: proj, dry_run: dry_run, outcomes: Vec.with_capacity(due.len()) }
+    for (d, url, secret) in due {
+        let sig_ok = crm_webhook_verify_signature(secret, d.signature, d.payload_json)
+        res.processed += 1i64
+        if dry_run {
+            res.outcomes.push(CrmWebhookDeliveryOutcome {
+                delivery_id: d.id, endpoint_id: d.endpoint_id, event_type: d.event_type,
+                idempotency_key: d.idempotency_key, status: "dry_run", attempts: d.attempts,
+                status_code: 0i64, signature_valid: sig_ok, error: "",
+            })
+            continue
+        }
+        let (code, err) = send_webhook_http(url, d.clone(), allow_local)
+        let (st, att) = record_delivery_attempt(mut db, d.clone(), code, err.clone(), now_s)?
+        if st == "delivered" { res.delivered += 1i64 }
+        else if st == "dead_letter" { res.dead_lettered += 1i64 }
+        else { res.retry_wait += 1i64 }
+        res.outcomes.push(CrmWebhookDeliveryOutcome {
+            delivery_id: d.id, endpoint_id: d.endpoint_id, event_type: d.event_type,
+            idempotency_key: d.idempotency_key, status: st, attempts: att,
+            status_code: code, signature_valid: sig_ok, error: err,
+        })
+    }
+    res
+}
+
+pub fn crm_webhook_deliver_due(
+    mut db: bsqlite.Database,
+    project_id: str,
+    limit: i64,
+    dry_run: bool,
+    now_s: i64,
+) -> CrmWebhookDeliverResult needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bsqlite.Error, CrmError } {
+    crm_webhook_deliver_due_with(mut db, project_id, limit, dry_run, false, webhook_allow_local_env(), now_s)?
+}
+
+pub fn crm_webhook_replay(
+    mut db: bsqlite.Database,
+    project_id: str,
+    delivery_id: str,
+    now_s: i64,
+) -> CrmWebhookDelivery needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let did = delivery_id.trim()
+    if did.is_empty() { fail crm_err("delivery_id is required") }
+    let qp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(did.clone())]
+    let rs = db.query_params("SELECT ${WH_DEL_COLS} FROM fw_webhook_deliveries WHERE project_id = ?1 AND id = ?2 LIMIT 1", qp.view_of())?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "webhook delivery not found for project") }
+    let cur = webhook_delivery_from_row(rs.rows[0u64])
+    if cur.status == "delivered" {
+        fail crm_err_code(409u16, "webhook delivery already delivered; replay is for dead_letter or failed deliveries")
+    }
+    let up: Vec<bsqlite.OwnedVal> = [sql_int(now_s), sql_text(proj), sql_text(did)]
+    let _ = db.exec_params(
+        "UPDATE fw_webhook_deliveries SET status = 'pending', attempts = 0, next_attempt_at = ?1, last_error = '', updated_at = ?1 WHERE project_id = ?2 AND id = ?3",
+        up.view_of(),
+    )?
+    let next = cur.clone()
+    next.status = "pending"
+    next.attempts = 0i64
+    next.next_attempt_at = now_s
+    next.last_error = ""
+    next.updated_at = now_s
+    next
+}

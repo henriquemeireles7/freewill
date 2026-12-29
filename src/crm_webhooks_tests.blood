@@ -1,0 +1,344 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 9 (n8n): CRM Webhooks Unit, Security, Lifecycle & MCP Scope Tests
+// ---------------------------------------------------------------------------
+
+priv fn wh_test_setup_contact(mut crm: bsqlite.Database, proj: str, now_s: i64) -> CrmContact needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    upsert_contact(mut crm, CrmContactInput {
+        project_id: proj.clone(),
+        full_name: "Ana Silva",
+        email: "ana@example.com",
+        phone: "+5511999990000",
+    }, now_s)?
+}
+
+test "crm webhooks: registration, secret masking, enable/disable, and SSRF URL blocking" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0 = 1_760_000_000i64
+
+        // Blocked SSRF & unsafe schemes by default (allow_local = false)
+        let blocked_default: Vec<str> = [
+            "file:///etc/passwd",
+            "ftp://hooks.example.com/wh",
+            "http://hooks.example.com/wh",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/hook",
+            "https://172.16.0.5/hook",
+            "https://192.168.1.10/hook",
+            "http://127.0.0.1:9999/hook",
+            "https://127.0.0.1:9999/hook",
+            "https://localhost/hook",
+            "https://user:pass@hooks.example.com/wh",
+            "https://[::1]/hook",
+        ]
+        for bad in blocked_default {
+            assert (try validate_webhook_url_with(bad, false)) is .Err(_)
+        }
+
+        // Even with allow_local = true, metadata IP, RFC1918, file://, and non-loopback http:// remain blocked
+        let blocked_local: Vec<str> = [
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/hook",
+            "https://192.168.1.10/hook",
+            "http://hooks.example.com/wh",
+        ]
+        for bad in blocked_local {
+            assert (try validate_webhook_url_with(bad, true)) is .Err(_)
+        }
+        assert (try validate_webhook_url_with("http://127.0.0.1:9999/hook", true)) is .Ok(_)
+        assert (try validate_webhook_url_with("https://hooks.example.com/crm", false)) is .Ok(_)
+
+        // Register with auto-generated secret and verify secret returned once, masked on list/update
+        let evs: Vec<str> = ["deal.won", "ticket.opened"]
+        let reg = crm_webhook_register_with(mut crm, "eddy", "https://hooks.example.com/crm", evs.view_of(), "", false, false, t0)?
+        assert reg.ok
+        assert reg.secret.starts_with("whsec_")
+        assert reg.secret.len() > 20u64
+        assert reg.endpoint.secret_preview == WEBHOOK_SECRET_MASK
+        assert !reg.endpoint.include_pii
+        assert reg.endpoint.enabled
+        assert reg.endpoint.event_types_json == "[\"deal.won\",\"ticket.opened\"]"
+
+        let listed = crm_webhook_list(mut crm, "eddy")?
+        assert listed.len() == 1u64
+        let list_json = std.json.encode(listed)
+        assert list_json.contains(WEBHOOK_SECRET_MASK)
+        assert !list_json.contains(reg.secret)
+
+        // Tenant isolation: another project sees 0 endpoints and cannot toggle eddy's endpoint
+        assert crm_webhook_list(mut crm, "stucky")?.is_empty()
+        let cross_res: Option<CrmWebhookEndpoint> = try crm_webhook_set_enabled(mut crm, "stucky", reg.endpoint.id.clone(), false, t0 + 1i64)
+        assert cross_res is .None
+
+        let disabled = crm_webhook_set_enabled(mut crm, "eddy", reg.endpoint.id.clone(), false, t0 + 2i64)?
+        assert !disabled.enabled
+        assert disabled.secret_preview == WEBHOOK_SECRET_MASK
+    }
+}
+
+test "crm webhooks: auto-enqueue on contact.stage_changed, deal.won, ticket.opened, ticket.sla_breached + PII-free + HMAC" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0 = 1_760_000_000i64
+
+        let all_evs: Vec<str> = ["*"]
+        let reg_all = crm_webhook_register_with(mut crm, "eddy", "https://hooks.example.com/all", all_evs.view_of(), "whsec_test_secret_001", false, false, t0)?
+        let won_only: Vec<str> = ["deal.won"]
+        let reg_won = crm_webhook_register_with(mut crm, "eddy", "https://hooks.example.com/won", won_only.view_of(), "whsec_test_secret_002", false, false, t0)?
+
+        // 1. contact.stage_changed
+        let ct = wh_test_setup_contact(mut crm, "eddy", t0)?
+        let _ct2 = set_lifecycle_stage(mut crm, "eddy", ct.id.clone(), "trial", t0 + 10i64)?
+
+        // 2. deal.won
+        let deal = create_deal(mut crm, CrmDealInput {
+            project_id: "eddy", contact_id: ct.id.clone(), title: "Enterprise Annual",
+            amount_cents: 99000i64, currency: "USD",
+        }, t0 + 20i64)?
+        let _won = close_deal(mut crm, "eddy", deal.id.clone(), "won", "", t0 + 30i64)?
+
+        // 3. ticket.opened (subject contains PII + secret; must NEVER leak in default payload!)
+        let tkt = open_ticket(mut crm, CrmTicketInput {
+            project_id: "eddy", contact_id: ct.id.clone(), channel: "email",
+            body_text: "Help Ana Silva ana@example.com token sk_live_abc123456789012345",
+            subject: "Urgent login issue for ana@example.com",
+            category: "technical", priority: "urgent",
+        }, t0 + 40i64)?
+
+        // 4. ticket.sla_breached (urgent first_response_mins = 30m = 1800s)
+        let scan = scan_sla(mut crm, "eddy", t0 + 40i64 + 3600i64, 3600i64, 50i64)?
+        assert scan.newly_breached >= 1i64
+
+        // Verify deliveries: reg_all got all 4 event types; reg_won got ONLY deal.won!
+        let dels = crm_webhook_list_deliveries(mut crm, "eddy", "pending", 50i64)?
+        let seen_stage = false
+        let seen_won_all = false
+        let seen_won_only = false
+        let seen_tkt_open = false
+        let seen_tkt_sla = false
+        let won_ep_count: i64 = 0i64
+        for d in dels {
+            if d.endpoint_id == reg_won.endpoint.id {
+                won_ep_count += 1i64
+                if d.event_type == "deal.won" { seen_won_only = true }
+            }
+            if d.endpoint_id == reg_all.endpoint.id {
+                assert crm_webhook_verify_signature("whsec_test_secret_001", d.signature, d.payload_json)
+                assert !crm_webhook_verify_signature("wrong_secret_12345", d.signature, d.payload_json)
+                assert !crm_webhook_verify_signature("whsec_test_secret_001", d.signature, "${d.payload_json} ")
+                if d.event_type == "contact.stage_changed" { seen_stage = true }
+                if d.event_type == "deal.won" { seen_won_all = true }
+                if d.event_type == "ticket.opened" { seen_tkt_open = true }
+                if d.event_type == "ticket.sla_breached" { seen_tkt_sla = true }
+            }
+            // PII-free default guarantee across ALL payloads!
+            assert !d.payload_json.contains("ana@example.com")
+            assert !d.payload_json.contains("Ana Silva")
+            assert !d.payload_json.contains("+5511999990000")
+            assert !d.payload_json.contains("sk_live_")
+            assert !d.payload_json.contains("Urgent login issue")
+        }
+        assert seen_stage && seen_won_all && seen_won_only && seen_tkt_open && seen_tkt_sla
+        assert won_ep_count == 1i64
+
+        // Idempotency dedup: re-enqueuing same event + idempotency_key inserts 0 duplicates
+        let dup = crm_webhook_enqueue_event(mut crm, "eddy", "ticket.opened", tkt.id.clone(), "ticket.opened:${tkt.id}", "{}", t0 + 50i64)?
+        assert dup == 0i64
+
+        // Dry-run delivery verifies signatures without mutating status
+        let dry = crm_webhook_deliver_due_with(mut crm, "eddy", 50i64, true, false, false, t0 + 5000i64)?
+        assert dry.dry_run
+        assert dry.processed == dels.len().to_i64()
+        assert dry.delivered == 0i64
+        for o in dry.outcomes {
+            assert o.status == "dry_run"
+            assert o.signature_valid
+        }
+        assert crm_webhook_list_deliveries(mut crm, "eddy", "pending", 50i64)?.len() == dels.len()
+    }
+}
+
+test "crm webhooks: PII filtering vs include_pii opt-in and secret redaction" {
+    let raw_meta = "{\"email\":\"vip@example.com\",\"full_name\":\"Jane Doe\",\"stage\":\"paid\",\"amount_cents\":5000,\"api_key\":\"sk_live_secret999999999999999\"}"
+    let safe_payload = build_webhook_payload("eddy", "deal.won", "deal_1", "k1", 100i64, raw_meta.clone(), false)
+    assert !safe_payload.contains("vip@example.com")
+    assert !safe_payload.contains("Jane Doe")
+    assert !safe_payload.contains("sk_live_")
+    assert safe_payload.contains("\"stage\":\"paid\"")
+    assert safe_payload.contains("\"amount_cents\":5000")
+
+    let pii_payload = build_webhook_payload("eddy", "deal.won", "deal_1", "k1", 100i64, raw_meta, true)
+    assert pii_payload.contains("vip@example.com")
+    assert !pii_payload.contains("sk_live_secret999999999999999")
+}
+
+test "crm webhooks: retry backoff -> dead_letter -> replay preserves exact idempotency_key" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0 = 1_760_000_000i64
+
+        // Use an unlistening loopback port (port 1 fails connection immediately with ECONNREFUSED)
+        let evs: Vec<str> = ["deal.won"]
+        let _reg = crm_webhook_register_with(mut crm, "eddy", "http://127.0.0.1:1/hook", evs.view_of(), "whsec_retry_test_1234", false, true, t0)?
+        let n = crm_webhook_enqueue_event(mut crm, "eddy", "deal.won", "deal_99", "deal.won:deal_99:1", "{\"deal_id\":\"deal_99\",\"amount_cents\":4200}", t0)?
+        assert n == 1i64
+
+        let before = crm_webhook_list_deliveries(mut crm, "eddy", "pending", 10i64)?
+        assert before.len() == 1u64
+        let orig_id = before[0u64].id.clone()
+        let orig_idem = before[0u64].idempotency_key.clone()
+        let orig_sig = before[0u64].signature.clone()
+
+        // Attempt 1 -> retry_wait
+        let r1 = crm_webhook_deliver_due_with(mut crm, "eddy", 10i64, false, false, true, t0 + 1i64)?
+        assert r1.processed == 1i64 && r1.retry_wait == 1i64 && r1.dead_lettered == 0i64
+
+        // Immediately afterwards (before backoff expires), 0 due
+        let skip = crm_webhook_deliver_due_with(mut crm, "eddy", 10i64, false, false, true, t0 + 2i64)?
+        assert skip.processed == 0i64
+
+        // Attempt 2 (after 5s backoff) -> retry_wait
+        let r2 = crm_webhook_deliver_due_with(mut crm, "eddy", 10i64, false, false, true, t0 + 20i64)?
+        assert r2.processed == 1i64 && r2.retry_wait == 1i64
+
+        // Attempt 3 (after 10s backoff) -> dead_letter
+        let r3 = crm_webhook_deliver_due_with(mut crm, "eddy", 10i64, false, false, true, t0 + 60i64)?
+        assert r3.processed == 1i64 && r3.dead_lettered == 1i64
+
+        let dlq = crm_webhook_list_deliveries(mut crm, "eddy", "dead_letter", 10i64)?
+        assert dlq.len() == 1u64
+        assert dlq[0u64].id == orig_id
+        assert dlq[0u64].attempts == 3i64
+
+        // Replay resets to pending preserving EXACT idempotency_key & signature
+        let replayed = crm_webhook_replay(mut crm, "eddy", orig_id.clone(), t0 + 100i64)?
+        assert replayed.status == "pending"
+        assert replayed.attempts == 0i64
+        assert replayed.idempotency_key == orig_idem
+        assert replayed.signature == orig_sig
+    }
+}
+
+test "crm webhooks: HTTP P-02 project_required, stdio MCP, and remote MCP crm:read / crm:write scopes" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cache = ServerCache {}
+        let now = now_ms()
+        let now_s = now / 1000i64
+
+        // HTTP write without project_id -> 400 project_required
+        let no_proj = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/webhooks", query: "",
+            body: "{\"url\":\"https://hooks.example.com/x\"}",
+        }, now)
+        assert no_proj.status == 400u16
+        assert json_get_str(no_proj.body, "error_code", "") == "project_required"
+
+        // HTTP register + list + deliveries + dry-run deliver
+        let reg = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/webhooks", query: "",
+            body: "{\"project_id\":\"eddy\",\"url\":\"https://hooks.example.com/ok\",\"event_types\":[\"deal.won\"]}",
+        }, now)
+        assert reg.status == 200u16
+        assert json_get_bool(reg.body, "ok", false)
+        let sec = json_get_str(reg.body, "secret", "")
+        assert sec.starts_with("whsec_")
+
+        let lst = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "GET", path: "/api/crm/webhooks", query: "project_id=eddy", body: "",
+        }, now)
+        assert lst.status == 200u16
+        assert lst.body.contains("whsec_***")
+        assert !lst.body.contains(sec)
+
+        // Remote MCP scopes: crm:read allows list & deliveries, denies register & replay; crm:write allows register & replay
+        let (_ri, tok_read) = create_mcp_token(mut ops, "wh-read", "crm:read", "eddy", 30i64, now_s)?
+        let (_wi, tok_write) = create_mcp_token(mut ops, "wh-write", "crm:write", "eddy", 30i64, now_s)?
+
+        let r_list = route_http_cached_with_crm(mut ops, mut crm, mut cache, mcp_http_req(tok_read.clone(), mcp_call_req(1i64, "freewill.crm_webhook_list", "{\"project_id\":\"eddy\"}")), now)
+        assert r_list.status == 200u16 && r_list.body.contains("hooks.example.com/ok")
+
+        let r_dels = route_http_cached_with_crm(mut ops, mut crm, mut cache, mcp_http_req(tok_read.clone(), mcp_call_req(2i64, "freewill.crm_webhook_deliveries", "{\"project_id\":\"eddy\"}")), now)
+        assert r_dels.status == 200u16 && !r_dels.body.contains("Forbidden")
+
+        let r_deny_reg = route_http_cached_with_crm(mut ops, mut crm, mut cache, mcp_http_req(tok_read.clone(), mcp_call_req(3i64, "freewill.crm_webhook_register", "{\"project_id\":\"eddy\",\"url\":\"https://hooks.example.com/z\"}")), now)
+        assert r_deny_reg.body.contains("Forbidden")
+
+        let r_deny_rep = route_http_cached_with_crm(mut ops, mut crm, mut cache, mcp_http_req(tok_read, mcp_call_req(4i64, "freewill.crm_webhook_replay", "{\"project_id\":\"eddy\",\"delivery_id\":\"whd_1\"}")), now)
+        assert r_deny_rep.body.contains("Forbidden")
+
+        let w_reg = route_http_cached_with_crm(mut ops, mut crm, mut cache, mcp_http_req(tok_write.clone(), mcp_call_req(5i64, "freewill.crm_webhook_register", "{\"project_id\":\"eddy\",\"url\":\"https://hooks.example.com/mcp\",\"event_types\":[\"ticket.opened\"]}")), now)
+        assert w_reg.status == 200u16 && w_reg.body.contains("hooks.example.com/mcp")
+
+        // Cross-project token denial
+        let w_cross = route_http_cached_with_crm(mut ops, mut crm, mut cache, mcp_http_req(tok_write, mcp_call_req(6i64, "freewill.crm_webhook_register", "{\"project_id\":\"stucky\",\"url\":\"https://hooks.example.com/x\"}")), now)
+        assert w_cross.body.contains("Forbidden")
+    }
+}
+
+priv fn wh_bench_median(mut xs: Vec<f64>) -> f64 {
+    for i in 1u64..xs.len() {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            let tmp = xs[j - 1u64]
+            xs[j - 1u64] = xs[j]
+            xs[j] = tmp
+            j -= 1u64
+        }
+    }
+    xs[xs.len() / 2u64]
+}
+
+test "crm webhooks: speed bench (zero-endpoint fast-path + 1000-event enqueue and signing)" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0 = 1_760_000_000i64
+        let meta = "{\"deal_id\":\"deal_b\",\"contact_id\":\"cnt_b\",\"stage\":\"won\",\"status\":\"won\",\"amount_cents\":9900,\"currency\":\"USD\"}"
+
+        // Bench A: 500 zero-endpoint enqueue checks (5 runs, median us/op)
+        let zero_runs: Vec<f64> = []
+        for _ in 0i64..5i64 {
+            let s0 = std.sys.Clock.wall().ns
+            for i in 0i64..500i64 {
+                let n = crm_webhook_enqueue_event(mut crm, "eddy", "deal.won", "deal_${i}", "k0:${i}", meta.clone(), t0)?
+                assert n == 0i64
+            }
+            let elapsed_ns = std.num.max(1i64, std.sys.Clock.wall().ns - s0)
+            zero_runs.push(elapsed_ns.to_f64() / 500_000.0)
+        }
+        let zero_med_us = round4(wh_bench_median(mut zero_runs))
+
+        // Bench B: 1,000 events enqueued + redacted + HMAC-SHA256 signed (5 runs, median total ms)
+        let all_evs: Vec<str> = ["*"]
+        let _ep = crm_webhook_register_with(mut crm, "eddy", "https://hooks.example.com/bench", all_evs.view_of(), "whsec_bench_secret_1234567890", false, false, t0)?
+        let enq_runs: Vec<f64> = []
+        for r in 0i64..5i64 {
+            let s1 = std.sys.Clock.wall().ns
+            for i in 0i64..1000i64 {
+                let n = crm_webhook_enqueue_event(mut crm, "eddy", "deal.won", "deal_${r}_${i}", "kb:${r}:${i}", meta.clone(), t0 + i)?
+                assert n == 1i64
+            }
+            let elapsed_ns = std.num.max(1i64, std.sys.Clock.wall().ns - s1)
+            enq_runs.push(elapsed_ns.to_f64() / 1_000_000.0)
+        }
+        let enq_med_ms = round4(wh_bench_median(mut enq_runs))
+        let ops_sec = ((1000.0 * 1000.0) / std.f64.max(0.001, enq_med_ms)).to_i64()
+        let line = "[WH-BENCH] zero_ep_med_us=${zero_med_us} enqueue_1000_med_ms=${enq_med_ms} ops_sec=${ops_sec}\n"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+        assert zero_med_us < 500.0
+        assert enq_med_ms < 5000.0
+    }
+}
+

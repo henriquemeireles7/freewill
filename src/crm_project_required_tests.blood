@@ -87,8 +87,12 @@ test "crm http: all 51 write endpoints reject omitted, empty, and whitespace pro
             "/api/crm/kb/articles",
             "/api/crm/kb/vote",
             "/api/crm/kb/draft",
+            "/api/crm/webhooks",
+            "/api/crm/webhooks/enabled",
+            "/api/crm/webhooks/deliver",
+            "/api/crm/webhooks/replay",
         ]
-        assert write_paths.len() == 51u64
+        assert write_paths.len() == 55u64
 
         for path in write_paths {
             let r_omit = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
@@ -274,8 +278,10 @@ test "crm stdio mcp: all 29 write tools reject missing/blank project_id with pro
             "freewill.crm_score_rule_upsert",
             "freewill.crm_lead_score",
             "freewill.crm_lead_assign",
+            "freewill.crm_webhook_register",
+            "freewill.crm_webhook_replay",
         ]
-        assert write_tools.len() == 29u64
+        assert write_tools.len() == 31u64
 
         let id: i64 = 1i64
         for tool in write_tools {

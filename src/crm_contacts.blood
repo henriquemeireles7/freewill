@@ -413,6 +413,10 @@ pub fn set_lifecycle_stage(
     let p: Vec<bsqlite.OwnedVal> = [sql_text(next_str.clone()), sql_int(now_s), sql_text(cur.project_id.clone()), sql_text(cur.id.clone())]
     let _ = db.exec_params("UPDATE fw_contacts SET lifecycle_stage = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4", p.view_of())?
     let _ = crm_append_timeline(mut db, cur.project_id.clone(), cur.id.clone(), "stage_change", "${cur.lifecycle_stage}->${next_str}", "{}", now_s)?
+    if cur.lifecycle_stage != next_str {
+        let meta = "{\"contact_id\":\"${cur.id}\",\"from_stage\":\"${cur.lifecycle_stage}\",\"to_stage\":\"${next_str}\",\"stage\":\"${next_str}\"}"
+        let _ = crm_webhook_enqueue_event(mut db, cur.project_id.clone(), "contact.stage_changed", cur.id.clone(), "contact.stage_changed:${cur.id}:${cur.lifecycle_stage}:${next_str}:${now_s}", meta, now_s)?
+    }
     let updated = cur.clone()
     updated.lifecycle_stage = next_str
     updated.updated_s = now_s

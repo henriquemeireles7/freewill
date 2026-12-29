@@ -273,7 +273,7 @@ pub fn dispatch_loops_health(
     mut db: bsqlite.Database,
     cmd: str,
     args: [str],
-) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     if cmd == "serve" {
         let out = try {
             let (host, port) = parse_serve_args(args)?
