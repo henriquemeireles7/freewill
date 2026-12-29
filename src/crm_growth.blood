@@ -475,7 +475,7 @@ pub fn create_feedback(
         p.view_of(),
     )?
     let vp: Vec<bsqlite.OwnedVal> = [sql_text(id.clone()), sql_text(c.id.clone()), sql_int(c.ltv_cents)]
-    let _ = db.exec_params("INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1,?2,?3) ON CONFLICT(feedback_id, contact_id) DO UPDATE SET weight_cents = excluded.weight_cents", vp.view_of())?
+    let _ = db.exec_params("INSERT OR REPLACE INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1,?2,?3)", vp.view_of())?
     CrmFeedback { id: id, project_id: c.project_id, contact_id: c.id, title: clean_title, body: clean_body, status: "open", created_s: now_s }
 }
 
@@ -485,24 +485,34 @@ pub fn vote_feedback(
     feedback_id: str,
     contact_id: str,
 ) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
-    let c = get_contact(mut db, project_id, contact_id)?
-    let chk_p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(feedback_id.trim())]
-    let chk = db.query_params("SELECT id FROM fw_feedback WHERE project_id = ?1 AND id = ?2 LIMIT 1", chk_p.view_of())?
-    if chk.rows.is_empty() { fail crm_err_code(404u16, "feedback item not found for project") }
-    let vp: Vec<bsqlite.OwnedVal> = [sql_text(feedback_id.trim()), sql_text(c.id), sql_int(c.ltv_cents)]
+    validate_crm_project(project_id)?
+    let proj = project_id.trim()
+    let cid = contact_id.trim()
+    if cid.is_empty() { fail crm_err("contact_id is required") }
+    let fbid = feedback_id.trim()
+    let qp: Vec<bsqlite.OwnedVal> = [sql_text(cid.clone()), sql_text(proj.clone()), sql_text(fbid.clone())]
+    let qr = db.query_params(
+        "SELECT c.ltv_cents, (SELECT 1 FROM fw_feedback WHERE id = ?3 AND project_id = ?2) FROM fw_contacts c WHERE c.id = ?1 AND c.project_id = ?2",
+        qp.view_of(),
+    )?
+    if qr.rows.is_empty() { fail crm_err_code(404u16, "contact not found for project") }
+    if qr.rows[0u64].vals[1u64] is .Null { fail crm_err_code(404u16, "feedback item not found for project") }
+    let ltv = row_i64(qr.rows[0u64], 0u64)
+    let vp: Vec<bsqlite.OwnedVal> = [sql_text(fbid), sql_text(cid), sql_int(ltv)]
     let _ = db.exec_params(
-        "INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1,?2,?3) ON CONFLICT(feedback_id, contact_id) DO UPDATE SET weight_cents = excluded.weight_cents",
+        "INSERT OR REPLACE INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1,?2,?3)",
         vp.view_of(),
     )?
-    c.ltv_cents
+    ltv
 }
 
-// Reads the trigger-kept tally (crm_store.blood) in idx_crm_fb_tally_rank order
-// instead of aggregating every vote. The LIMIT runs in the subquery so the join
-// does one PK lookup per returned item; bsqlite plans the flat join as a scan
-// of fw_feedback. Ties are explicit: score DESC, newest first, then id ASC
-// (the index ends in the WITHOUT ROWID key; unlike rowid, ids survive VACUUM).
-pub const CRM_TOP_FEEDBACK_SQL: str = "SELECT f.id, f.project_id, f.contact_id, f.title, f.body, f.status, t.vote_count, t.total_ltv_cents, f.created_s FROM (SELECT feedback_id, vote_count, total_ltv_cents, created_s FROM fw_feedback_tally WHERE project_id = ?1 ORDER BY total_ltv_cents DESC, created_s DESC, feedback_id ASC LIMIT ?2) t JOIN fw_feedback f ON f.id = t.feedback_id ORDER BY t.total_ltv_cents DESC, t.created_s DESC, t.feedback_id ASC"
+// Reads the deferred-synced tally base (crm_store.blood) in idx_crm_fb_tally_rank
+// order after flushing pending LTV & dirty-vote queues. The LIMIT runs in the
+// subquery so the join does one PK lookup per returned item; bsqlite plans the
+// flat join as a scan of fw_feedback. Ties are explicit: score DESC, newest
+// first, then id ASC (the index ends in the WITHOUT ROWID key; unlike rowid,
+// ids survive VACUUM).
+pub const CRM_TOP_FEEDBACK_SQL: str = "SELECT f.id, f.project_id, f.contact_id, f.title, f.body, f.status, t.vote_count, t.total_ltv_cents, f.created_s FROM (SELECT feedback_id, vote_count, total_ltv_cents, created_s FROM fw_feedback_tally_base WHERE project_id = ?1 ORDER BY total_ltv_cents DESC, created_s DESC, feedback_id ASC LIMIT ?2) t JOIN fw_feedback f ON f.id = t.feedback_id ORDER BY t.total_ltv_cents DESC, t.created_s DESC, t.feedback_id ASC"
 
 pub fn top_feedback_by_ltv(
     mut db: bsqlite.Database,

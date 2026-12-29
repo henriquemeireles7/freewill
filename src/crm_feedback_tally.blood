@@ -1,0 +1,369 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Deferred-Dirty Feedback Tally (fw_feedback_tally_base + dirty queue + view)
+// ---------------------------------------------------------------------------
+//
+// One narrow WITHOUT ROWID table (fw_feedback_tally_base) holds COUNT(votes)
+// and SUM(weight_cents) indexed by idx_crm_fb_tally_rank for O(limit) top-N
+// reads. Vote triggers only record the touched feedback_id in the tiny
+// WITHOUT ROWID queue fw_feedback_tally_dirty, avoiding tally/rank-index
+// churn on vote writes and eliminating drift when older binaries upsert votes
+// with INSERT OR REPLACE (AFTER INSERT still queues the item for exact
+// recomputation). A live SQL view fw_feedback_tally overlays dirty items on
+// the fly so direct SQL readers always see exact counts.
+//
+// LTV fan-out is also deferred (cl-c6dd): revenue writes queue contact_id in
+// fw_feedback_ltv_pending, and the next ranking read (or open) copies LTV
+// into votes and flushes fw_feedback_tally_dirty in one IMMEDIATE transaction.
+
+pub const CRM_FEEDBACK_TALLY_PROBE_SQL: str = "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('fw_feedback_tally_base','fw_feedback_tally_dirty','fw_feedback_ltv_pending')) OR (type = 'view' AND name = 'fw_feedback_tally') OR (type = 'index' AND name = 'idx_crm_fb_tally_rank') OR (type = 'trigger' AND name IN ('trg_crm_fb_tally_new','trg_crm_fb_tally_gone','trg_crm_fb_tally_key','trg_crm_fbt_ins','trg_crm_fbt_del','trg_crm_fbt_upd','trg_crm_fbt_move','trg_crm_fb_ltv_queue','trg_crm_fb_ltv_forget'))), (SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name = 'fw_feedback_tally') OR name IN ('trg_crm_fbv_ins','trg_crm_fbv_del','trg_crm_fbv_upd','trg_crm_fbv_move','idx_crm_feedback_rank','idx_crm_fb_votes_fb'))"
+
+pub const CRM_FEEDBACK_TALLY_OBJECTS: i64 = 14i64
+
+const CRM_FEEDBACK_TALLY_DROP_OLD: str = """
+    DROP TRIGGER IF EXISTS trg_crm_fbv_ins;
+    DROP TRIGGER IF EXISTS trg_crm_fbv_del;
+    DROP TRIGGER IF EXISTS trg_crm_fbv_upd;
+    DROP TRIGGER IF EXISTS trg_crm_fbv_move;
+    DROP TRIGGER IF EXISTS trg_crm_fb_tally_new;
+    DROP TRIGGER IF EXISTS trg_crm_fb_tally_gone;
+    DROP TRIGGER IF EXISTS trg_crm_fb_tally_key;
+    DROP TRIGGER IF EXISTS trg_crm_fbt_ins;
+    DROP TRIGGER IF EXISTS trg_crm_fbt_del;
+    DROP TRIGGER IF EXISTS trg_crm_fbt_upd;
+    DROP TRIGGER IF EXISTS trg_crm_fbt_move;
+    DROP INDEX IF EXISTS idx_crm_feedback_rank;
+    DROP INDEX IF EXISTS idx_crm_fb_votes_fb;
+    DROP INDEX IF EXISTS idx_crm_fb_tally_rank;
+"""
+
+const CRM_FEEDBACK_TALLY_DDL: str = """
+    CREATE TABLE IF NOT EXISTS fw_feedback_tally_base (
+        feedback_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        created_s INTEGER NOT NULL DEFAULT 0,
+        vote_count INTEGER NOT NULL DEFAULT 0,
+        total_ltv_cents INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_crm_fb_tally_rank ON fw_feedback_tally_base(project_id, total_ltv_cents DESC, created_s DESC);
+    CREATE TABLE IF NOT EXISTS fw_feedback_tally_dirty (feedback_id TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE VIEW IF NOT EXISTS fw_feedback_tally AS
+    SELECT
+        t.feedback_id,
+        t.project_id,
+        t.created_s,
+        CASE WHEN d.feedback_id IS NULL THEN t.vote_count
+             ELSE (SELECT COUNT(*) FROM fw_feedback_votes v WHERE v.feedback_id = t.feedback_id) END AS vote_count,
+        CASE WHEN d.feedback_id IS NULL THEN t.total_ltv_cents
+             ELSE (SELECT COALESCE(SUM(v.weight_cents), 0) FROM fw_feedback_votes v WHERE v.feedback_id = t.feedback_id) END AS total_ltv_cents
+    FROM fw_feedback_tally_base t
+    LEFT JOIN fw_feedback_tally_dirty d ON d.feedback_id = t.feedback_id;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fb_tally_new AFTER INSERT ON fw_feedback BEGIN
+        INSERT OR IGNORE INTO fw_feedback_tally_base (feedback_id, project_id, created_s) VALUES (NEW.id, NEW.project_id, NEW.created_s);
+        UPDATE fw_feedback_tally_base SET project_id = NEW.project_id, created_s = NEW.created_s WHERE feedback_id = NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fb_tally_gone AFTER DELETE ON fw_feedback BEGIN
+        DELETE FROM fw_feedback_tally_base WHERE feedback_id = OLD.id;
+        DELETE FROM fw_feedback_tally_dirty WHERE feedback_id = OLD.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fb_tally_key AFTER UPDATE OF id, project_id, created_s ON fw_feedback BEGIN
+        UPDATE fw_feedback_tally_base SET feedback_id = NEW.id, project_id = NEW.project_id, created_s = NEW.created_s WHERE feedback_id = OLD.id;
+        UPDATE OR IGNORE fw_feedback_tally_dirty SET feedback_id = NEW.id WHERE feedback_id = OLD.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fbt_ins AFTER INSERT ON fw_feedback_votes BEGIN
+        INSERT OR IGNORE INTO fw_feedback_tally_dirty (feedback_id) VALUES (NEW.feedback_id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fbt_del AFTER DELETE ON fw_feedback_votes BEGIN
+        INSERT OR IGNORE INTO fw_feedback_tally_dirty (feedback_id) VALUES (OLD.feedback_id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fbt_upd AFTER UPDATE OF weight_cents ON fw_feedback_votes
+    WHEN OLD.feedback_id = NEW.feedback_id AND OLD.weight_cents IS NOT NEW.weight_cents BEGIN
+        INSERT OR IGNORE INTO fw_feedback_tally_dirty (feedback_id) VALUES (NEW.feedback_id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fbt_move AFTER UPDATE OF feedback_id ON fw_feedback_votes
+    WHEN OLD.feedback_id IS NOT NEW.feedback_id BEGIN
+        INSERT OR IGNORE INTO fw_feedback_tally_dirty (feedback_id) VALUES (OLD.feedback_id);
+        INSERT OR IGNORE INTO fw_feedback_tally_dirty (feedback_id) VALUES (NEW.feedback_id);
+    END;
+    CREATE TABLE IF NOT EXISTS fw_feedback_ltv_pending (contact_id TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fb_ltv_queue AFTER UPDATE OF ltv_cents ON fw_contacts
+    WHEN OLD.ltv_cents IS NOT NEW.ltv_cents BEGIN
+        INSERT OR IGNORE INTO fw_feedback_ltv_pending (contact_id) VALUES (NEW.id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_crm_fb_ltv_forget AFTER DELETE ON fw_contacts BEGIN
+        DELETE FROM fw_feedback_ltv_pending WHERE contact_id = OLD.id;
+    END;
+"""
+
+// One O(F + V) statement triple; callers hold the write lock.
+const CRM_FEEDBACK_TALLY_REBUILD: str = """
+    DELETE FROM fw_feedback_tally_base;
+    INSERT INTO fw_feedback_tally_base (feedback_id, project_id, created_s, vote_count, total_ltv_cents)
+    SELECT f.id, f.project_id, f.created_s, COUNT(v.contact_id), COALESCE(SUM(v.weight_cents), 0)
+    FROM fw_feedback f LEFT JOIN fw_feedback_votes v ON v.feedback_id = f.id GROUP BY f.id;
+    DELETE FROM fw_feedback_tally_dirty;
+"""
+
+// Retires both legacy layouts: cl-a92f (wide columns on fw_feedback) and
+// cl-c6dd (table named fw_feedback_tally replaced by base + dirty + view).
+priv fn crm_feedback_drop_legacy_tally(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(CRM_FEEDBACK_TALLY_DROP_OLD)?
+    let tbl = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fw_feedback_tally' LIMIT 1")?
+    if !tbl.rows.is_empty() { let _ = db.exec("DROP TABLE fw_feedback_tally")? }
+    let info = db.query("PRAGMA table_info(fw_feedback)")?
+    let wide = false
+    for row in info.rows {
+        if row_str(row, 1u64) == "total_ltv_cents" { wide = true }
+    }
+    if wide { let _ = db.exec("UPDATE fw_feedback SET vote_count = 0, total_ltv_cents = 0 WHERE vote_count <> 0 OR total_ltv_cents <> 0")? }
+}
+
+priv fn crm_write_txn(mut db: bsqlite.Database, upgrade: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        if upgrade {
+            crm_feedback_drop_legacy_tally(mut db)?
+            let _ = db.exec(CRM_FEEDBACK_TALLY_DDL)?
+        }
+        let _ = db.exec(CRM_FEEDBACK_TALLY_REBUILD)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
+
+priv fn crm_val_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(i) => i
+        .Real(f) => f.to_i64()
+        _ => 0i64
+    }
+}
+
+// fw_feedback_votes has no project_id and another project may hold votes
+// under the same contact id, so a weight is rewritten only on votes for the
+// contact's own project's feedback (cl-b584). Prepared statements are reused
+// across the pending batch to avoid repeated SQL compilation.
+priv fn crm_feedback_apply_one_ltv(
+    mut db: bsqlite.Database,
+    mut st_fb: bsqlite.Statement,
+    mut st_upd: bsqlite.Statement,
+    cid: str, ltv: i64, proj: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cp: Vec<bsqlite.OwnedVal> = [sql_text(cid.clone())]
+    let votes = db.query_params("SELECT feedback_id, weight_cents FROM fw_feedback_votes WHERE contact_id = ?1", cp.view_of())?
+    for vr in votes.rows {
+        if row_i64(vr, 1u64) == ltv { continue }
+        let fb_id = row_str(vr, 0u64)
+        st_fb.bind(1u32, sql_text(fb_id.clone()))?
+        st_fb.bind(2u32, sql_text(proj.clone()))?
+        let same_proj = st_fb.step(mut db)? == .Row
+        st_fb.reset(mut db)?
+        if !same_proj { continue }
+        st_upd.bind(1u32, sql_int(ltv))?
+        st_upd.bind(2u32, sql_text(fb_id))?
+        st_upd.bind(3u32, sql_text(cid.clone()))?
+        let _ = st_upd.step(mut db)?
+        st_upd.reset(mut db)?
+    }
+}
+
+priv fn crm_feedback_apply_dirty_items(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dirty = db.query("SELECT feedback_id FROM fw_feedback_tally_dirty")?
+    if dirty.rows.is_empty() { return }
+    let st_agg = db.prepare("SELECT COUNT(*), COALESCE(SUM(weight_cents), 0) FROM fw_feedback_votes WHERE feedback_id = ?1")?
+    let st_upd = match try db.prepare("UPDATE fw_feedback_tally_base SET vote_count = ?1, total_ltv_cents = ?2 WHERE feedback_id = ?3") {
+        .Ok(s) => move s
+        .Err(e) => { bloodkit.sqlite.finish_statement_quiet(move st_agg, mut db); fail e }
+    }
+    let res: Result<(), bsqlite.Error> = try {
+        for r in dirty.rows {
+            let fb_id = row_str(r, 0u64)
+            st_agg.bind(1u32, sql_text(fb_id.clone()))?
+            let cnt = 0i64
+            let tot = 0i64
+            if st_agg.step(mut db)? == .Row {
+                cnt = crm_val_i64(st_agg.column(0u32)?)
+                tot = crm_val_i64(st_agg.column(1u32)?)
+            }
+            st_agg.reset(mut db)?
+            st_upd.bind(1u32, sql_int(cnt))?
+            st_upd.bind(2u32, sql_int(tot))?
+            st_upd.bind(3u32, sql_text(fb_id))?
+            let _ = st_upd.step(mut db)?
+            st_upd.reset(mut db)?
+        }
+        let _ = db.exec("DELETE FROM fw_feedback_tally_dirty")?
+        ()
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st_upd, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_agg, mut db)
+    res?
+}
+
+priv fn crm_feedback_apply_ltv_batch(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pend = db.query("SELECT contact_id FROM fw_feedback_ltv_pending")?
+    if pend.rows.is_empty() { return }
+    let st_c = db.prepare("SELECT ltv_cents, project_id FROM fw_contacts WHERE id = ?1")?
+    let st_fb = match try db.prepare("SELECT 1 FROM fw_feedback WHERE id = ?1 AND project_id = ?2 LIMIT 1") {
+        .Ok(s) => move s
+        .Err(e) => { bloodkit.sqlite.finish_statement_quiet(move st_c, mut db); fail e }
+    }
+    let st_upd = match try db.prepare("UPDATE fw_feedback_votes SET weight_cents = ?1 WHERE feedback_id = ?2 AND contact_id = ?3") {
+        .Ok(s) => move s
+        .Err(e) => {
+            bloodkit.sqlite.finish_statement_quiet(move st_fb, mut db)
+            bloodkit.sqlite.finish_statement_quiet(move st_c, mut db)
+            fail e
+        }
+    }
+    let res: Result<(), bsqlite.Error> = try {
+        for r in pend.rows {
+            let cid = row_str(r, 0u64)
+            st_c.bind(1u32, sql_text(cid.clone()))?
+            let found = st_c.step(mut db)? == .Row
+            let ltv = if found { crm_val_i64(st_c.column(0u32)?) } else { 0i64 }
+            let proj = if found { val_to_str(st_c.column(1u32)?) } else { "" }
+            st_c.reset(mut db)?
+            if found { crm_feedback_apply_one_ltv(mut db, mut st_fb, mut st_upd, cid, ltv, proj)? }
+        }
+        let _ = db.exec("DELETE FROM fw_feedback_ltv_pending")?
+        ()
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st_upd, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_fb, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_c, mut db)
+    res?
+}
+
+priv fn crm_feedback_apply_pending(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    crm_feedback_apply_ltv_batch(mut db)?
+    crm_feedback_apply_dirty_items(mut db)?
+}
+
+// Copies queued LTV changes into votes and materializes queued dirty items
+// into fw_feedback_tally_base in one IMMEDIATE transaction. A lock-free probe
+// makes the common clean case a single short-circuit index check. Returns true
+// if it applied any pending LTV or dirty-tally work.
+pub fn crm_feedback_flush_ltv(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p1 = db.query("SELECT 1 FROM fw_feedback_ltv_pending LIMIT 1")?
+    let has_work = !p1.rows.is_empty()
+    if !has_work {
+        let p2 = db.query("SELECT 1 FROM fw_feedback_tally_dirty LIMIT 1")?
+        has_work = !p2.rows.is_empty()
+    }
+    if !has_work { return false }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    match try crm_feedback_apply_pending(mut db) {
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+    true
+}
+
+priv fn crm_step_vote_agg(
+    mut st_v: bsqlite.Statement, mut db: bsqlite.Database,
+) -> (bool, str, i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if st_v.step(mut db)? == .Row {
+        return (true, val_to_str(st_v.column(0u32)?), crm_val_i64(st_v.column(1u32)?), crm_val_i64(st_v.column(2u32)?))
+    }
+    (false, "", 0i64, 0i64)
+}
+
+priv fn crm_load_dirty_set(mut db: bsqlite.Database) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dirty = Set.new<str>()
+    let dr = db.query("SELECT feedback_id FROM fw_feedback_tally_dirty")?
+    for r in dr.rows { dirty.insert(row_str(r, 0u64)) }
+    dirty
+}
+
+// Streaming lockstep per-item check in PK order: catches every per-item
+// discrepancy including cancelling drift (+1/-1 across items) while skipping
+// orphaned votes (feedback_id absent from fw_feedback) and pending dirty items.
+// Loads fw_feedback_tally_dirty lazily only on the first mismatch (zero extra
+// queries or hash lookups on clean databases).
+priv fn crm_tally_stream_mismatch(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st_t = db.prepare("SELECT feedback_id, vote_count, total_ltv_cents FROM fw_feedback_tally_base ORDER BY feedback_id")?
+    let st_v = match try db.prepare("SELECT feedback_id, COUNT(*), COALESCE(SUM(weight_cents), 0) FROM fw_feedback_votes GROUP BY feedback_id ORDER BY feedback_id") {
+        .Ok(s) => move s
+        .Err(e) => { bloodkit.sqlite.finish_statement_quiet(move st_t, mut db); fail e }
+    }
+    let dirty_loaded = false
+    let dirty = Set.new<str>()
+    let drifted = false
+    let res: Result<(), bsqlite.Error> = try {
+        let (has_v, v_id, v_cnt, v_ltv) = crm_step_vote_agg(mut st_v, mut db)?
+        while st_t.step(mut db)? == .Row {
+            let t_id = val_to_str(st_t.column(0u32)?)
+            let t_cnt = crm_val_i64(st_t.column(1u32)?)
+            let t_ltv = crm_val_i64(st_t.column(2u32)?)
+            while has_v && v_id < t_id {
+                let next = crm_step_vote_agg(mut st_v, mut db)?
+                has_v = next.0; v_id = next.1; v_cnt = next.2; v_ltv = next.3
+            }
+            let matched = has_v && v_id == t_id
+            let exp_cnt = if matched { v_cnt } else { 0i64 }
+            let exp_ltv = if matched { v_ltv } else { 0i64 }
+            if matched {
+                let next = crm_step_vote_agg(mut st_v, mut db)?
+                has_v = next.0; v_id = next.1; v_cnt = next.2; v_ltv = next.3
+            }
+            if t_cnt != exp_cnt || t_ltv != exp_ltv {
+                if !dirty_loaded {
+                    dirty = crm_load_dirty_set(mut db)?
+                    dirty_loaded = true
+                }
+                if !dirty.contains(t_id) {
+                    drifted = true
+                    break
+                }
+            }
+        }
+        ()
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st_v, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_t, mut db)
+    res?
+    drifted
+}
+
+// True when fw_feedback_tally_base disagrees with fw_feedback or with votes
+// on any non-dirty item (including cancelling drift across items). Read-only.
+pub fn crm_feedback_tally_drifted(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let counts = db.query("SELECT (SELECT COUNT(*) FROM fw_feedback), (SELECT COUNT(*) FROM fw_feedback_tally_base)")?
+    if counts.rows.is_empty() || row_i64(counts.rows[0u64], 0u64) != row_i64(counts.rows[0u64], 1u64) {
+        return true
+    }
+    crm_tally_stream_mismatch(mut db)?
+}
+
+// Self-heal: rebuilds fw_feedback_tally_base only when the per-item check
+// fails. Returns true if it rebuilt. Runs on every open; safe any time.
+pub fn crm_feedback_tally_reconcile(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !crm_feedback_tally_drifted(mut db)? { return false }
+    crm_write_txn(mut db, false)?
+    true
+}
+
+// Idempotent: a read-only probe skips the write lock once the base+dirty+view
+// tally is in place and older layouts are gone. Drop, DDL and rebuild land in
+// one IMMEDIATE transaction, so no vote is written between rebuild and triggers.
+pub fn upgrade_crm_feedback_tally(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let probe = db.query(CRM_FEEDBACK_TALLY_PROBE_SQL)?
+    let ready = !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) == CRM_FEEDBACK_TALLY_OBJECTS && row_i64(probe.rows[0u64], 1u64) == 0i64
+    if !ready {
+        crm_write_txn(mut db, true)?
+        return
+    }
+    // Pending LTV/dirty flush is optional here (next ranking read retries it),
+    // so a held writer lock must not fail the open.
+    match try crm_feedback_flush_ltv(mut db) {
+        .Ok(_) => {}
+        .Err(.Busy) => {}
+        .Err(e) => fail e
+    }
+    let _ = crm_feedback_tally_reconcile(mut db)?
+}

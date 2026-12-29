@@ -328,45 +328,93 @@ test "equal scores and equal created_s rank by id ASC, newest and highest first"
 }
 
 // Writes the way an older binary would, straight to the file. Returns (top
-// item, raw insert kept exact, clean reconcile was a no-op, REPLACE drifted).
-priv fn cft_old_binary_writes(path: str, now_s: i64) -> (str, bool, bool, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+// item, second item, raw insert exact, clean reconcile no-op, REPLACE stays
+// drift-free live without reopen, direct base edit drifts).
+priv fn cft_old_binary_writes(path: str, now_s: i64) -> (str, str, bool, bool, bool, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
     let raw = open_db_base(path)?
     defer bsqlite.Database.close(move raw)
     init_crm_schema(mut raw)?
     let _ = cft_seed_votes(mut raw, "eddy", now_s)?
-    let fb = cft_new_top(mut raw, "eddy", 1i64)?[0u64].split("|")[0u64].clone()
+    let top2 = cft_new_top(mut raw, "eddy", 2i64)?
+    let fb = top2[0u64].split("|")[0u64].clone()
+    let fb2 = top2[1u64].split("|")[0u64].clone()
     cft_exec2(mut raw, "INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1, ?2, 333)", fb.clone(), "c-old-bin")?
     let clean_raw = cft_mismatches(mut raw, ["eddy"])? == 0i64 && !crm_feedback_tally_drifted(mut raw)?
     let noop = !crm_feedback_tally_reconcile(mut raw)?
-    // Pre-tally re-vote: REPLACE deletes without the delete trigger.
-    cft_exec2(mut raw, "INSERT OR REPLACE INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1, ?2, 333)", fb.clone(), "c-old-bin")?
-    let drifts = crm_feedback_tally_drifted(mut raw)?
-    let _ = raw.exec("UPDATE fw_feedback_tally SET total_ltv_cents = total_ltv_cents + 5")?
-    (fb, clean_raw, noop, drifts)
+    // Pre-tally re-vote via INSERT OR REPLACE: AFTER INSERT marks the item dirty
+    // and recomputes exact counts on the next read — zero drift live!
+    cft_exec2(mut raw, "INSERT OR REPLACE INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1, ?2, 555)", fb.clone(), "c-old-bin")?
+    let replace_clean = !crm_feedback_tally_drifted(mut raw)? && cft_mismatches(mut raw, ["eddy"])? == 0i64
+    let _ = raw.exec("UPDATE fw_feedback_tally_base SET total_ltv_cents = total_ltv_cents + 5")?
+    let base_drifts = crm_feedback_tally_drifted(mut raw)?
+    (fb, fb2, clean_raw, noop, replace_clean, base_drifts)
 }
 
-// An older binary writing straight to the DB: plain inserts and deletes go
-// through the in-DB triggers; INSERT OR REPLACE re-votes (pre-tally code) and
-// hand edits drift, and the reconcile on open rebuilds exactly.
-test "older-binary writes keep the tally via in-DB triggers; drift from REPLACE or edits self-heals on reopen" {
+// Older-binary INSERT OR REPLACE writes stay exact live (dirty queue recomputes
+// exact counts); hand edits, cancelling drift across items, and missing rows
+// in fw_feedback_tally_base are caught and self-healed by reconcile/reopen.
+test "older-binary REPLACE writes never drift; cancelling drift and base edits self-heal on reconcile/reopen" {
     provide { std.sys.Host } {
         let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/fw-crm-tally-heal-${std.sys.Process.pid()}-${now_ms()}"
         std.sys.Fs.make_dir_all(dir)?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let path = "${dir}/crm.db"
-        let (fb, clean_raw, noop, drifts) = cft_old_binary_writes(path, 1_700_000_000i64)?
-        assert clean_raw && noop && drifts
+        let (fb, fb2, clean_raw, noop, replace_clean, base_drifts) = cft_old_binary_writes(path, 1_700_000_000i64)?
+        assert clean_raw && noop && replace_clean && base_drifts
         let crm = open_crm_store(path)?
         defer bsqlite.Database.close(move crm)
         assert !crm_feedback_tally_drifted(mut crm)? && cft_mismatches(mut crm, ["eddy"])? == 0i64
+        // Cancelling drift across two items: global sums stay identical, yet
+        // per-item lockstep reconcile detects and heals it!
+        cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET vote_count = vote_count + 1, total_ltv_cents = total_ltv_cents + 500 WHERE feedback_id = ?1 AND ?2 <> ''", fb.clone(), "x")?
+        cft_exec2(mut crm, "UPDATE fw_feedback_tally_base SET vote_count = vote_count - 1, total_ltv_cents = total_ltv_cents - 500 WHERE feedback_id = ?1 AND ?2 <> ''", fb2, "x")?
+        assert crm_feedback_tally_drifted(mut crm)?
+        assert crm_feedback_tally_reconcile(mut crm)? && !crm_feedback_tally_drifted(mut crm)? && cft_mismatches(mut crm, ["eddy"])? == 0i64
         // A missing tally row is also healed by an explicit reconcile.
-        cft_exec2(mut crm, "DELETE FROM fw_feedback_tally WHERE feedback_id = ?1 AND ?2 <> ''", fb, "x")?
+        cft_exec2(mut crm, "DELETE FROM fw_feedback_tally_base WHERE feedback_id = ?1 AND ?2 <> ''", fb, "x")?
         assert crm_feedback_tally_reconcile(mut crm)? && cft_mismatches(mut crm, ["eddy"])? == 0i64
         // A vote whose item is gone is not drift; real drift beside it still is.
         cft_exec2(mut crm, "INSERT INTO fw_feedback_votes (feedback_id, contact_id, weight_cents) VALUES (?1, ?2, 777)", "fb-gone", "c-orphan")?
         assert !crm_feedback_tally_drifted(mut crm)? && !crm_feedback_tally_reconcile(mut crm)?
-        let _ = crm.exec("UPDATE fw_feedback_tally SET vote_count = vote_count + 1")?
+        let _ = crm.exec("UPDATE fw_feedback_tally_base SET vote_count = vote_count + 1")?
         assert crm_feedback_tally_reconcile(mut crm)? && !crm_feedback_tally_drifted(mut crm)? && cft_mismatches(mut crm, ["eddy"])? == 0i64
+    }
+}
+
+// The cl-c6dd layout: fw_feedback_tally as a WITHOUT ROWID table with delta triggers.
+const CFT_C6DD_TALLY_DDL: str = """
+    CREATE TABLE fw_feedback_tally (
+        feedback_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        created_s INTEGER NOT NULL DEFAULT 0,
+        vote_count INTEGER NOT NULL DEFAULT 0,
+        total_ltv_cents INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;
+    CREATE INDEX idx_crm_fb_tally_rank ON fw_feedback_tally(project_id, total_ltv_cents DESC, created_s DESC);
+    INSERT INTO fw_feedback_tally (feedback_id, project_id, created_s, vote_count, total_ltv_cents)
+    SELECT f.id, f.project_id, f.created_s, COUNT(v.contact_id), COALESCE(SUM(v.weight_cents), 0)
+    FROM fw_feedback f LEFT JOIN fw_feedback_votes v ON v.feedback_id = f.id GROUP BY f.id;
+    CREATE TRIGGER trg_crm_fbt_ins AFTER INSERT ON fw_feedback_votes BEGIN UPDATE fw_feedback_tally SET vote_count = vote_count + 1, total_ltv_cents = total_ltv_cents + NEW.weight_cents WHERE feedback_id = NEW.feedback_id; END;
+"""
+
+test "a cl-c6dd narrow-table CRM file upgrades in place to base+dirty+view idempotently" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/fw-crm-tally-c6dd-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/crm.db"
+        let now_s = 1_700_000_000i64
+        let (want, legacy_ok) = cft_seed_legacy_file(path, now_s)?
+        assert legacy_ok
+        let prev = open_db_base(path)?
+        let p_res = try prev.exec(CFT_C6DD_TALLY_DDL)
+        bsqlite.Database.close(move prev)
+        let _ = p_res?
+        for round in 0u64..2u64 {
+            let (objs, ranking, clean, live, integrity) = cft_reopen_round(path, round, now_s)?
+            assert objs == CRM_FEEDBACK_TALLY_OBJECTS && clean && live && integrity == "ok"
+            if round == 0u64 { assert ranking == want }
+        }
     }
 }
 
