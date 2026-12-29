@@ -231,7 +231,7 @@ priv fn build_open_decisions_query(app_filter: str, bucket_filter: str) -> (str,
         params.push(sql_text(bucket_filter.clone()))
         clauses.push("bucket = ?${params.len()}")
     }
-    let sql = "SELECT id, template_id, expected_impact, taste_uncertainty, skip_count, created_at, (format = 'APPROVAL' OR bucket = 'APPROVALS' OR approval_id != ''), CASE bucket WHEN 'FEATURES' THEN 0 WHEN 'QUALITY' THEN 1 WHEN 'SPEED_SAFETY' THEN 2 WHEN 'APPROVALS' THEN 3 ELSE 4 END FROM fw_decisions WHERE ${std.text.join(clauses, " AND ")}"
+    let sql = "SELECT id, template_id, expected_impact, taste_uncertainty, skip_count, created_at, (format = 'APPROVAL' OR bucket = 'APPROVALS' OR approval_id != '' OR locked_amount_cents > 0 OR locked_payee != ''), CASE bucket WHEN 'FEATURES' THEN 0 WHEN 'QUALITY' THEN 1 WHEN 'SPEED_SAFETY' THEN 2 WHEN 'APPROVALS' THEN 3 ELSE 4 END FROM fw_decisions WHERE ${std.text.join(clauses, " AND ")}"
     (sql, params)
 }
 

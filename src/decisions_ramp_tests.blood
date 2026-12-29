@@ -1,0 +1,264 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Four-Stops Ramp Guardrails Tests (cl-36e1):
+//   - Invariant A: Amount or payee drift voids pending Four-Stops card (409)
+//                  and atomically issues a fresh pending card with lineage.
+//   - Invariant B: Proposer agent can never approve its own request (403),
+//                  including case/whitespace variants and blank/missing decider.
+//   - Legacy v7 DB upgrade idempotency for fw_decisions new columns.
+// ---------------------------------------------------------------------------
+
+priv fn ramp_req(method: str, path: str, body: str) -> HttpRequest {
+    HttpRequest {
+        method: method.clone(), path: path.clone(), query: "",
+        host_header: "127.0.0.1:8787", origin_header: "http://localhost:3000", body: body.clone(),
+    }
+}
+
+test "ramp-1: changing amount_cents on pending Four-Stops card returns 409, voids old card, and issues fresh card" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_765_000_000_000i64
+
+        // Propose Four-Stops money card via HTTP with amount_cents=5000, payee="Acme Cloud"
+        let prop_body = "{\"project_id\":\"decidy\",\"money_gated\":true,\"title\":\"Pay Acme invoice\",\"context\":\"Monthly GPU bill\",\"proposed_by\":\"decidy-billing-bot\",\"amount_cents\":5000,\"payee\":\"Acme Cloud\"}"
+        let r_prop = route_http_request(mut db, ramp_req("POST", "/api/decisions/propose", prop_body), ts)
+        assert r_prop.status == 200u16
+        let old_id = std.json.Cursor.new(r_prop.body).field("decision")?.str_or("id", "")?
+        assert old_id.starts_with("dec_")
+        assert std.json.Cursor.new(r_prop.body).field("decision")?.i64_or("locked_amount_cents", 0i64)? == 5000i64
+        assert std.json.Cursor.new(r_prop.body).field("decision")?.str_or("locked_payee", "")? == "Acme Cloud"
+
+        // Mutate amount_cents via POST /api/decisions/:id/decide -> 409 + fresh card
+        let dec_body = "{\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"approval_token\":\"founder-ramp-tok-1\",\"amount_cents\":7500}"
+        let r_drift = route_http_request(mut db, ramp_req("POST", "/api/decisions/${old_id}/decide", dec_body), ts + 10i64)
+        assert r_drift.status == 409u16
+        assert json_get_str(r_drift.body, "error_code", "") == "approval_voided_terms_changed"
+        assert json_get_str(r_drift.body, "voided_decision_id", "") == old_id
+        assert json_get_str(r_drift.body, "error", "") == "Pending Four-Stops approval voided because amount or payee changed; approve the fresh card."
+        assert json_get_str(r_drift.body, "hint", "") == "Review and approve the newly issued decision card."
+        let fresh_id = json_get_str(r_drift.body, "fresh_decision_id", "")
+        assert fresh_id.starts_with("dec_") && fresh_id != old_id
+
+        // Verify old card is voided with lineage link and cannot be decided anymore
+        let old_dec = fetch_decision(mut db, old_id)?
+        assert old_dec.status == "voided"
+        assert old_dec.voided_reason == "amount_or_payee_changed"
+        assert old_dec.superseded_by_id == fresh_id
+        assert old_dec.locked_amount_cents == 5000i64
+
+        let r_old_retry = route_http_request(mut db, ramp_req("POST", "/api/decisions/decide", "{\"decision_id\":\"${old_id}\",\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"approval_token\":\"founder-ramp-tok-1\"}"), ts + 15i64)
+        assert r_old_retry.status == 409u16
+
+        // Verify fresh card is open with updated amount_cents, preserved payee, cloned options, and supersedes_id
+        let r_get = route_http_request(mut db, ramp_req("GET", "/api/decisions/${fresh_id}", ""), ts + 16i64)
+        assert r_get.status == 200u16
+        let fresh_dec = fetch_decision(mut db, fresh_id)?
+        assert fresh_dec.status == "open"
+        assert fresh_dec.supersedes_id == old_id
+        assert fresh_dec.locked_amount_cents == 7500i64
+        assert fresh_dec.locked_payee == "Acme Cloud"
+        let fresh_opts = list_decision_options(mut db, fresh_id)?
+        assert fresh_opts.len() == 2u64
+
+        // Approving fresh card with matching unchanged amount & payee by founder succeeds (200)
+        // Note: original token was NEVER consumed on the 409 void, so founder-ramp-tok-1 is still fresh!
+        let ok_body = "{\"decision_id\":\"${fresh_id}\",\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"approval_token\":\"founder-ramp-tok-1\",\"amount_cents\":7500,\"payee\":\"acme cloud\"}"
+        let r_ok = route_http_request(mut db, ramp_req("POST", "/api/decisions/decide", ok_body), ts + 20i64)
+        assert r_ok.status == 200u16
+        assert r_ok.body.contains("\"status\":\"decided\"")
+        assert r_ok.body.contains("\"approval_status\":\"approved\"")
+    }
+}
+
+test "ramp-2: changing payee via PATCH/update or linked fw_approvals voids old card and reissues fresh card" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_765_000_100_000i64
+
+        // Create a Gen 3 linked Four-Stops approval and propose a card with locked payee
+        let fnd = route_gen3_finding(mut db, "decidy", "billing", "Vendor wire $120", 1i64, true, "payout", "", false, "Invoice #42", ts)?
+        let p = propose_decision_with_terms(
+            mut db, "decidy", "decidy", "APPROVAL", "APPROVALS", "Wire $120 to Stripe",
+            "Invoice #42", "decidy-finance", "tpl_wire", "A", 1.0,
+            default_approval_test_opts().view_of(), fnd.approval_id, 12_000i64, "Stripe Inc", "", ts + 5i64,
+        )?
+        let old_id = p.decision.id.clone()
+
+        // Mutate payee via PATCH /api/decisions/:id -> 409 + fresh card
+        let r_patch = route_http_request(mut db, ramp_req("PATCH", "/api/decisions/${old_id}", "{\"payee\":\"Evil Shell LLC\"}"), ts + 10i64)
+        assert r_patch.status == 409u16
+        assert json_get_str(r_patch.body, "error_code", "") == "approval_voided_terms_changed"
+        assert json_get_str(r_patch.body, "voided_decision_id", "") == old_id
+        let fresh_id = json_get_str(r_patch.body, "fresh_decision_id", "")
+        assert fresh_id.starts_with("dec_") && fresh_id != old_id
+
+        // Old card & old linked approval are voided; fresh card & fresh linked approval are open/pending
+        let old_dec = fetch_decision(mut db, old_id)?
+        assert old_dec.status == "voided"
+        assert old_dec.superseded_by_id == fresh_id
+        let fresh_dec = fetch_decision(mut db, fresh_id)?
+        assert fresh_dec.status == "open"
+        assert fresh_dec.supersedes_id == old_id
+        assert fresh_dec.locked_amount_cents == 12_000i64
+        assert fresh_dec.locked_payee == "Evil Shell LLC"
+        assert !fresh_dec.approval_id.is_empty() && fresh_dec.approval_id != fnd.approval_id
+
+        // Only the fresh pending approval exists in list_approvals(only_pending=true)
+        let pending = list_approvals(mut db, "decidy", true)?
+        assert pending.len() == 1u64
+        assert pending[0u64].id == fresh_dec.approval_id
+
+        // Also verify MCP freewill.update_decision returns structured error when recipient changes
+        let .Some(mcp_upd) = handle_mcp_line(
+            mut db,
+            mcp_call_req(701i64, "freewill.update_decision", "{\"decision_id\":\"${fresh_id}\",\"recipient\":\"Third Payee Co\"}"),
+        ) else { assert false; return }
+        let (ok_u, txt_u) = mcp_extract_result(mcp_upd)
+        assert !ok_u
+        assert json_get_str(txt_u, "error_code", "") == "approval_voided_terms_changed"
+        assert json_get_str(txt_u, "voided_decision_id", "") == fresh_id
+        let fresh2_id = json_get_str(txt_u, "fresh_decision_id", "")
+        assert fresh2_id.starts_with("dec_") && fresh2_id != fresh_id
+        let fresh2 = fetch_decision(mut db, fresh2_id)?
+        assert fresh2.status == "open"
+        assert fresh2.locked_payee == "Third Payee Co"
+        assert fresh2.supersedes_id == fresh_id
+    }
+}
+
+test "ramp-3: proposer agent can never approve its own request across HTTP and MCP (including case/whitespace/blank)" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_765_000_200_000i64
+
+        // 1. Propose Four-Stops card using agent_id alias
+        let prop_body = "{\"project_id\":\"decidy\",\"kind\":\"money\",\"title\":\"Approve $80 refund\",\"context\":\"Customer ticket #9\",\"agent_id\":\"Decidy-Agent\",\"amount_cents\":8000,\"payee\":\"CustomerRef-9\"}"
+        let r_prop = route_http_request(mut db, ramp_req("POST", "/api/decisions/propose", prop_body), ts)
+        assert r_prop.status == 200u16
+        let dec_id = std.json.Cursor.new(r_prop.body).field("decision")?.str_or("id", "")?
+
+        // 2. Exact self-approval via POST /api/decisions/decide -> 403
+        let r_self1 = route_http_request(mut db, ramp_req("POST", "/api/decisions/decide", "{\"decision_id\":\"${dec_id}\",\"chosen_option_id\":\"A\",\"decided_by\":\"Decidy-Agent\",\"approval_token\":\"tok-never-used-1\"}"), ts + 1i64)
+        assert r_self1.status == 403u16
+        assert json_get_str(r_self1.body, "error_code", "") == "self_approval_forbidden"
+        assert json_get_str(r_self1.body, "error", "") == "Proposer cannot approve their own decision request."
+        assert json_get_str(r_self1.body, "hint", "") == "Have a different approver or the founder decide this card."
+
+        // 3. Case + whitespace variant via POST /api/decisions/:id/decide + approver alias -> 403
+        let r_self2 = route_http_request(mut db, ramp_req("POST", "/api/decisions/${dec_id}/decide", "{\"chosen_option_id\":\"A\",\"approver\":\"  decidy-agent  \",\"approval_token\":\"tok-never-used-2\"}"), ts + 2i64)
+        assert r_self2.status == 403u16
+        assert json_get_str(r_self2.body, "error_code", "") == "self_approval_forbidden"
+
+        // 4. Blank decided_by on Four-Stops card -> 403 (never bypass!)
+        let r_blank = route_http_request(mut db, ramp_req("POST", "/api/decisions/decide", "{\"decision_id\":\"${dec_id}\",\"chosen_option_id\":\"A\",\"decided_by\":\"   \",\"approval_token\":\"tok-never-used-3\"}"), ts + 3i64)
+        assert r_blank.status == 403u16
+        assert json_get_str(r_blank.body, "error_code", "") == "self_approval_forbidden"
+
+        // 5. Omitted decided_by on Four-Stops card -> 403 (no silent default to founder!)
+        let r_omit = route_http_request(mut db, ramp_req("POST", "/api/decisions/decide", "{\"decision_id\":\"${dec_id}\",\"chosen_option_id\":\"A\",\"approval_token\":\"tok-never-used-4\"}"), ts + 4i64)
+        assert r_omit.status == 403u16
+        assert json_get_str(r_omit.body, "error_code", "") == "self_approval_forbidden"
+
+        // 6. MCP freewill.decide and freewill.decisions_decide both enforce self_approval_forbidden
+        let .Some(mcp1) = handle_mcp_line(mut db, mcp_call_req(801i64, "freewill.decide", "{\"decision_id\":\"${dec_id}\",\"chosen_option_id\":\"A\",\"actor\":\"DECIDY-AGENT\",\"approval_token\":\"tok-never-used-5\"}")) else { assert false; return }
+        let (ok_m1, txt_m1) = mcp_extract_result(mcp1)
+        assert !ok_m1
+        assert json_get_str(txt_m1, "error_code", "") == "self_approval_forbidden"
+
+        let .Some(mcp2) = handle_mcp_line(mut db, mcp_call_req(802i64, "freewill.decisions_decide", "{\"decision_id\":\"${dec_id}\",\"chosen_option_id\":\"A\",\"decided_by\":\"decidy-agent\",\"approval_token\":\"tok-never-used-6\"}")) else { assert false; return }
+        let (ok_m2, txt_m2) = mcp_extract_result(mcp2)
+        assert !ok_m2
+        assert json_get_str(txt_m2, "error_code", "") == "self_approval_forbidden"
+
+        // 7. Decision MUST still be open after all rejected self-approval attempts
+        assert fetch_decision(mut db, dec_id)?.status == "open"
+
+        // 8. Different approver (founder) with valid token succeeds (200)
+        let r_ok = route_http_request(mut db, ramp_req("POST", "/api/decisions/${dec_id}/decide", "{\"chosen_option_id\":\"A\",\"decided_by\":\"founder\",\"approval_token\":\"tok-never-used-1\"}"), ts + 10i64)
+        assert r_ok.status == 200u16
+        assert fetch_decision(mut db, dec_id)?.status == "decided"
+    }
+}
+
+test "ramp-4: non-money decision blocks proposer self-approval and explicit blank decided_by" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_765_000_300_000i64
+
+        let p = propose_decision(mut db, "decidy", "decidy", "CHOICE", "FEATURES", "Pick billing UI", "Audit", "decidy-ceo", "tpl_ui", "opt_a", 0.8, sample_two_opts().view_of(), "", ts)?
+        match try decide_decision(mut db, p.decision.id, "opt_a", "self ok", "", " DECIDY-CEO ", false, false, ts + 1i64) {
+            .Err(e) => assert e.violation == "self_approval_forbidden"
+            .Ok(_) => assert false
+        }
+        match try decide_decision(mut db, p.decision.id, "opt_a", "blank ok", "", "   ", false, false, ts + 2i64) {
+            .Err(e) => assert e.violation == "self_approval_forbidden"
+            .Ok(_) => assert false
+        }
+        assert fetch_decision(mut db, p.decision.id)?.status == "open"
+        let ok = decide_decision(mut db, p.decision.id, "opt_a", "founder approves", "", "founder", false, false, ts + 3i64)?
+        assert ok.decision.status == "decided"
+    }
+}
+
+test "ramp-5: legacy v7 fw_decisions table without Ramp guard columns migrates idempotently" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        // Simulate an older v7 DB whose fw_decisions only has the original 22 columns
+        let _ = db.exec("""
+            DROP TABLE fw_decisions;
+            CREATE TABLE fw_decisions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                app_id TEXT NOT NULL DEFAULT '',
+                format TEXT NOT NULL DEFAULT 'CHOICE',
+                bucket TEXT NOT NULL DEFAULT 'FEATURES',
+                title TEXT NOT NULL,
+                context TEXT NOT NULL DEFAULT '',
+                proposer_agent TEXT NOT NULL DEFAULT '',
+                template_id TEXT NOT NULL DEFAULT '',
+                recommended_option_id TEXT NOT NULL DEFAULT '',
+                expected_impact REAL NOT NULL DEFAULT 0.5,
+                taste_uncertainty REAL NOT NULL DEFAULT 1.0,
+                status TEXT NOT NULL DEFAULT 'open',
+                chosen_option_id TEXT NOT NULL DEFAULT '',
+                founder_why TEXT NOT NULL DEFAULT '',
+                shadow_predicted_option_id TEXT NOT NULL DEFAULT '',
+                shadow_agreed INTEGER NOT NULL DEFAULT 0,
+                approval_id TEXT NOT NULL DEFAULT '',
+                skip_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                decided_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO fw_decisions (id, project_id, app_id, format, bucket, title, context, proposer_agent, status)
+            VALUES ('dec_legacy_v7', 'decidy', 'decidy', 'APPROVAL', 'APPROVALS', 'Legacy payout', 'Pre-ramp row', 'legacy-bot', 'open');
+            PRAGMA user_version = 7;
+        """)?
+        init_schema(mut db)?
+        init_schema(mut db)?
+
+        let uv = db.query("PRAGMA user_version")?
+        assert row_i64(uv.rows[0u64], 0u64) == 7i64
+        let leg = fetch_decision(mut db, "dec_legacy_v7")?
+        assert leg.title == "Legacy payout"
+        assert leg.locked_amount_cents == 0i64
+        assert leg.locked_payee == ""
+        assert leg.voided_reason == ""
+        assert leg.superseded_by_id == ""
+        assert leg.supersedes_id == ""
+    }
+}
+
+priv fn default_approval_test_opts() -> Vec<DecisionOptionInput> {
+    [
+        DecisionOptionInput { id: "", label: "A", title: "Approve wire", summary: "Approve payment" },
+        DecisionOptionInput { id: "", label: "B", title: "Reject wire", summary: "Reject payment" },
+    ]
+}

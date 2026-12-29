@@ -41,8 +41,8 @@ priv fn dec_ok(req: HttpRequest, json_body: str) -> HttpResponse {
 
 priv fn dec_http_err(req: HttpRequest, e: DecisionError) -> HttpResponse {
     let status: u16 = if e.violation == "not_found" { 404u16 }
-        else if e.violation == "already_decided" || e.violation == "not_open" { 409u16 }
-        else if e.violation == "four_stops_human_required" { 403u16 }
+        else if e.violation == "already_decided" || e.violation == "not_open" || e.violation == ERR_CODE_TERMS_CHANGED { 409u16 }
+        else if e.violation == "four_stops_human_required" || e.violation == ERR_CODE_SELF_APPROVAL { 403u16 }
         else if e.violation == "db_error" { 500u16 }
         else { 400u16 }
     let text = match status { 403u16 => "Forbidden", 404u16 => "Not Found", 409u16 => "Conflict", 500u16 => "Internal Server Error", _ => "Bad Request" }
@@ -95,6 +95,59 @@ priv fn query_param2(q: str, k1: str, k2: str) -> str {
     if v.trim().is_empty() { query_param(q, k2) } else { v }
 }
 
+priv fn opt_field_str(c_opt: Option<std.json.Cursor>, keys: [str]) -> Option<str> {
+    let .Some(c) = c_opt else { return .None }
+    for k in keys {
+        let got: Option<str> = try {
+            match c.get_field(k)? {
+                .Some(f) => match f.kind()? { .Null => .None, _ => .Some(f.as_str()?) }
+                .None => .None
+            }
+        } catch { std.json.Bad { .. } => .None }
+        if got is .Some(_) { return got }
+    }
+    .None
+}
+
+priv fn opt_field_i64(c_opt: Option<std.json.Cursor>, keys: [str]) -> Option<i64> {
+    let .Some(c) = c_opt else { return .None }
+    for k in keys {
+        let got: Option<i64> = try {
+            match c.get_field(k)? {
+                .Some(f) => match f.kind()? { .Null => .None, _ => .Some(f.as_i64()?) }
+                .None => .None
+            }
+        } catch { std.json.Bad { .. } => .None }
+        if got is .Some(_) { return got }
+    }
+    .None
+}
+
+priv fn is_reserved_decision_segment(seg: str) -> bool {
+    seg == "feed" || seg == "log" || seg == "lineage" || seg == "settings"
+        || seg == "propose" || seg == "ask" || seg == "commit-receipt"
+        || seg == "decide" || seg == "vote" || seg == "skip" || seg == "update"
+}
+
+priv fn extract_decision_path_action(path: str) -> (str, str) {
+    if !path.starts_with("/api/decisions/") || path.len() <= 15u64 { return ("", "") }
+    let rest = path[15u64..path.len()]
+    if rest.ends_with("/decide") && rest.len() > 7u64 {
+        let id = rest[0u64..rest.len() - 7u64]
+        if !id.contains("/") && !is_reserved_decision_segment(id) { return (id.clone(), "decide") }
+        return ("", "")
+    }
+    if rest.ends_with("/update") && rest.len() > 7u64 {
+        let id = rest[0u64..rest.len() - 7u64]
+        if !id.contains("/") && !is_reserved_decision_segment(id) { return (id.clone(), "update") }
+        return ("", "")
+    }
+    if !rest.contains("/") && !is_reserved_decision_segment(rest) {
+        return (rest.clone(), "item")
+    }
+    ("", "")
+}
+
 // ---------------------------------------------------------------------------
 // Shared Cursor Executors (Single Source of Truth for HTTP + MCP)
 // ---------------------------------------------------------------------------
@@ -102,24 +155,52 @@ priv fn query_param2(q: str, k1: str, k2: str) -> str {
 priv fn exec_propose(mut db: bsqlite.Database, c: Option<std.json.Cursor>, ts: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
     let opts: Vec<DecisionOptionInput> = match c { .Some(cur) => parse_options_from_cursor(cur), .None => [] }
     let proj = d_str(c, "project_id", "freewill")
-    let res = propose_decision(
-        mut db, proj.clone(), d_str(c, "app_id", proj), d_str(c, "format", "CHOICE"),
-        d_str(c, "bucket", "FEATURES"), d_str(c, "title", ""), d_str(c, "context", ""),
-        d_str(c, "proposer_agent", ""), d_str(c, "template_id", ""),
-        d_str(c, "recommended_option_id", ""), d_f64(c, "expected_impact", 0.5),
-        opts.view_of(), d_str(c, "approval_id", ""), ts,
+    let proposer = match opt_field_str(c, ["proposer_agent", "proposed_by", "actor", "agent_id"]) { .Some(s) => s, .None => "" }
+    let amount_cents = match opt_field_i64(c, ["amount_cents", "locked_amount_cents"]) { .Some(v) => v, .None => 0i64 }
+    let payee = match opt_field_str(c, ["payee", "recipient", "locked_payee", "vendor"]) { .Some(s) => s, .None => "" }
+    let kind = ascii_lower(d_str(c, "kind", "").trim())
+    let is_money_hint = d_bool(c, "money_gated", false) || kind == "money" || kind == "four_stops" || kind == "approval"
+    let has_terms = amount_cents > 0i64 || !payee.trim().is_empty()
+    let raw_fmt = d_str(c, "format", "")
+    let eff_fmt = if !raw_fmt.trim().is_empty() { raw_fmt } else if is_money_hint || has_terms { "APPROVAL" } else { "CHOICE" }
+    let raw_bkt = d_str(c, "bucket", "")
+    let eff_bkt = if is_money_hint { "APPROVALS" } else if !raw_bkt.trim().is_empty() { raw_bkt } else if has_terms { "APPROVALS" } else { "FEATURES" }
+    let existing_id = d_str2(c, "decision_id", "id", "")
+    let res = propose_decision_with_terms(
+        mut db, proj.clone(), d_str(c, "app_id", proj), eff_fmt, eff_bkt,
+        d_str(c, "title", ""), d_str(c, "context", ""), proposer,
+        d_str(c, "template_id", ""), d_str(c, "recommended_option_id", ""),
+        d_f64(c, "expected_impact", 0.5), opts.view_of(), d_str(c, "approval_id", ""),
+        amount_cents, payee, existing_id, ts,
     )?
     std.json.encode(res)
 }
 
-priv fn exec_decide(mut db: bsqlite.Database, c: Option<std.json.Cursor>, require_server_secret: bool, ts: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { DecisionError } {
-    let res = decide_decision_strict(
-        mut db, d_str2(c, "decision_id", "id", ""), d_str2(c, "chosen_option_id", "option_id", ""),
+priv fn exec_decide(mut db: bsqlite.Database, c: Option<std.json.Cursor>, path_id: str, require_server_secret: bool, ts: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let did = if !path_id.is_empty() { path_id.clone() } else { d_str2(c, "decision_id", "id", "") }
+    let decider = match opt_field_str(c, ["decided_by", "approver", "actor"]) {
+        .Some(v) => DeciderInput { provided: true, actor: v }
+        .None => DeciderInput { provided: false, actor: "" }
+    }
+    let override_amt = opt_field_i64(c, ["amount_cents", "locked_amount_cents"])
+    let override_payee = opt_field_str(c, ["payee", "recipient", "locked_payee", "vendor"])
+    let res = decide_decision_with_terms(
+        mut db, did, d_str2(c, "chosen_option_id", "option_id", ""),
         d_str(c, "founder_why", ""), d_str(c, "approval_token", ""),
-        d_str(c, "decided_by", "founder"), d_bool(c, "spawn_task", true),
+        decider, override_amt, override_payee, d_bool(c, "spawn_task", true),
         d_bool(c, "auto_decide", false), require_server_secret, ts,
     )?
     std.json.encode(res)
+}
+
+priv fn exec_update(mut db: bsqlite.Database, c: Option<std.json.Cursor>, path_id: str, ts: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let did = if !path_id.is_empty() { path_id.clone() } else { d_str2(c, "decision_id", "id", "") }
+    let updated = update_decision_terms(
+        mut db, did, opt_field_str(c, ["title"]), opt_field_str(c, ["context"]),
+        opt_field_i64(c, ["amount_cents", "locked_amount_cents"]),
+        opt_field_str(c, ["payee", "recipient", "locked_payee", "vendor"]), ts,
+    )?
+    std.json.encode(DecisionRecordPayload { ok: true, decision: updated })
 }
 
 priv fn exec_vote(mut db: bsqlite.Database, c: Option<std.json.Cursor>, ts: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
@@ -200,6 +281,18 @@ priv fn resolve_dec_app_scope(req: HttpRequest) -> Result<str, HttpResponse> {
     .Ok(if !hdr.is_empty() { hdr } else { app_q })
 }
 
+priv fn handle_get_decision_item(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } {
+    if req.method != "GET" { return .None }
+    let (path_id, action) = extract_decision_path_action(req.path)
+    if action != "item" || path_id.is_empty() { return .None }
+    if check_dec_header_target(mut db, req, path_id) is .Some(denied) { return .Some(denied) }
+    .Some(try {
+        let dec = fetch_decision(mut db, path_id)?
+        let opts = list_decision_options(mut db, dec.id)?
+        dec_ok(req, std.json.encode(DecisionDetailPayload { ok: true, decision: dec, options: opts }))
+    } catch { e => dec_http_err(req, e) })
+}
+
 priv fn route_decisions_reads(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if req.path == "/api/decisions/feed" && req.method == "GET" {
         let eff_app = match resolve_dec_app_scope(req) { .Ok(v) => v, .Err(d) => return .Some(d) }
@@ -223,7 +316,7 @@ priv fn route_decisions_reads(mut db: bsqlite.Database, req: HttpRequest, now: i
     if req.path == "/api/decisions/settings" && (req.method == "GET" || req.method == "POST") {
         return .Some(handle_http_settings(mut db, req, now))
     }
-    .None
+    handle_get_decision_item(mut db, req)
 }
 
 priv fn route_decisions_writes_create(mut db: bsqlite.Database, req: HttpRequest, c: Option<std.json.Cursor>, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -242,14 +335,18 @@ priv fn route_decisions_writes_create(mut db: bsqlite.Database, req: HttpRequest
     .None
 }
 
-priv fn route_decisions_writes(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    if req.method != "POST" { return .None }
-    let c = body_cursor(req.body)
-    if route_decisions_writes_create(mut db, req, c, now) is .Some(res) { return .Some(res) }
-    let did = d_str2(c, "decision_id", "id", "")
-    if req.path == "/api/decisions/decide" {
+priv fn handle_decision_target_post(
+    mut db: bsqlite.Database, req: HttpRequest, c: Option<std.json.Cursor>,
+    path_id: str, action: str, now: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let did = if !path_id.is_empty() { path_id.clone() } else { d_str2(c, "decision_id", "id", "") }
+    if req.path == "/api/decisions/decide" || action == "decide" {
         if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
-        return .Some(try { dec_ok(req, exec_decide(mut db, c, false, now)?) } catch { e => dec_http_err(req, e) })
+        return .Some(try { dec_ok(req, exec_decide(mut db, c, path_id, false, now)?) } catch { e => dec_http_err(req, e) })
+    }
+    if req.path == "/api/decisions/update" || action == "update" {
+        if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
+        return .Some(try { dec_ok(req, exec_update(mut db, c, path_id, now)?) } catch { e => dec_http_err(req, e) })
     }
     if req.path == "/api/decisions/vote" {
         if check_dec_header_target(mut db, req, did) is .Some(denied) { return .Some(denied) }
@@ -260,6 +357,20 @@ priv fn route_decisions_writes(mut db: bsqlite.Database, req: HttpRequest, now: 
         return .Some(try { dec_ok(req, std.json.encode(DecisionRecordPayload { ok: true, decision: skip_decision(mut db, did, now)? })) } catch { e => dec_http_err(req, e) })
     }
     .None
+}
+
+priv fn route_decisions_writes(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let is_patch = req.method == "PATCH" || req.method == "PUT"
+    if req.method != "POST" && !is_patch { return .None }
+    let c = body_cursor(req.body)
+    let (path_id, action) = extract_decision_path_action(req.path)
+    if is_patch {
+        if action != "item" || path_id.is_empty() { return .None }
+        if check_dec_header_target(mut db, req, path_id) is .Some(denied) { return .Some(denied) }
+        return .Some(try { dec_ok(req, exec_update(mut db, c, path_id, now)?) } catch { e => dec_http_err(req, e) })
+    }
+    if route_decisions_writes_create(mut db, req, c, now) is .Some(res) { return .Some(res) }
+    handle_decision_target_post(mut db, req, c, path_id, action, now)
 }
 
 pub fn route_decisions_api(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
@@ -280,14 +391,25 @@ pub fn route_decisions_api(mut db: bsqlite.Database, req: HttpRequest, now: i64)
 // ---------------------------------------------------------------------------
 
 pub fn push_tools_decisions(mut tools: Vec<bloodkit.mcp.McpTool>) {
-    add_mcp_tool(mut tools, "freewill.propose_decision", "Propose a structured decision card (CHOICE requires 2-3 options, recommendation, and context)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"app_id":{"type":"string"},"format":{"type":"string"},"bucket":{"type":"string"},"title":{"type":"string"},"context":{"type":"string"},"proposer_agent":{"type":"string"},"template_id":{"type":"string"},"recommended_option_id":{"type":"string"},"expected_impact":{"type":"number"},"approval_id":{"type":"string"},"options":{"type":"array"}},"required":["title","context"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.propose_decision", "Propose a structured decision card (CHOICE requires 2-3 options, recommendation, and context; supports Four-Stops amount_cents/payee locks)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"app_id":{"type":"string"},"format":{"type":"string"},"bucket":{"type":"string"},"kind":{"type":"string"},"money_gated":{"type":"boolean"},"title":{"type":"string"},"context":{"type":"string"},"proposer_agent":{"type":"string"},"proposed_by":{"type":"string"},"actor":{"type":"string"},"agent_id":{"type":"string"},"amount_cents":{"type":"integer"},"payee":{"type":"string"},"recipient":{"type":"string"},"template_id":{"type":"string"},"recommended_option_id":{"type":"string"},"expected_impact":{"type":"number"},"approval_id":{"type":"string"},"options":{"type":"array"}},"required":["title","context"]}"#, false)
     add_mcp_tool(mut tools, "freewill.decisions_feed", "Return the ranked For-You founder decision feed with 4-bucket balance, template quality, and Shadow CEO stats", r#"{"type":"object","properties":{"app":{"type":"string"},"project_id":{"type":"string"},"bucket":{"type":"string"},"limit":{"type":"integer"},"include_suppressed":{"type":"boolean"}}}"#, false)
-    add_mcp_tool(mut tools, "freewill.decide", "Decide an open decision, save taste rule, resolve linked Four-Stops approval, and atomically spawn work board task", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"},"chosen_option_id":{"type":"string"},"founder_why":{"type":"string"},"approval_token":{"type":"string"},"decided_by":{"type":"string"},"spawn_task":{"type":"boolean"},"auto_decide":{"type":"boolean"}},"required":["chosen_option_id"]}"#, true)
+    add_mcp_tool(mut tools, "freewill.decide", "Decide an open decision, save taste rule, resolve linked Four-Stops approval (blocks self-approval and voids on amount/payee drift), and atomically spawn work board task", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"},"chosen_option_id":{"type":"string"},"founder_why":{"type":"string"},"approval_token":{"type":"string"},"decided_by":{"type":"string"},"approver":{"type":"string"},"actor":{"type":"string"},"amount_cents":{"type":"integer"},"payee":{"type":"string"},"recipient":{"type":"string"},"spawn_task":{"type":"boolean"},"auto_decide":{"type":"boolean"}},"required":["chosen_option_id"]}"#, true)
     add_mcp_tool(mut tools, "freewill.vote_decision", "Upvote (1) or downvote (-1) a decision question with a reason chip to tune or suppress noisy templates", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"},"vote":{"type":"integer"},"reason":{"type":"string"}},"required":["vote"]}"#, false)
     add_mcp_tool(mut tools, "freewill.skip_decision", "Skip an open decision card (increments skip_count and applies skip decay)", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"}}}"#, false)
     add_mcp_tool(mut tools, "freewill.ask_decision", "Create a founder ASK card and automatically spawn a linked research,decision-options task", r#"{"type":"object","properties":{"project_id":{"type":"string"},"app_id":{"type":"string"},"title":{"type":"string"},"question":{"type":"string"},"context":{"type":"string"},"bucket":{"type":"string"},"proposer_agent":{"type":"string"}},"required":["title"]}"#, false)
     add_mcp_tool(mut tools, "freewill.decision_lineage", "Return end-to-bottom lineage: decision, options, votes, taste_rule, tasks, commit_receipts, otel_summary, experiments, financial_return_cents", r#"{"type":"object","properties":{"decision_id":{"type":"string"},"id":{"type":"string"}}}"#, false)
     add_mcp_tool(mut tools, "freewill.record_commit_receipt", "Record a landed clot commit receipt linked to a task and decision with verified proof and revenue delta", r#"{"type":"object","properties":{"sha":{"type":"string"},"project_id":{"type":"string"},"task_id":{"type":"string"},"decision_id":{"type":"string"},"agent":{"type":"string"},"verified_json":{},"latency_ms":{"type":"integer"},"revenue_delta_cents":{"type":"integer"}},"required":["sha","project_id"]}"#, false)
+}
+
+priv fn dispatch_mcp_decisions_extra(
+    mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if name == "freewill.vote_decision" { return .Some(try { (true, exec_vote(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.skip_decision" { return .Some(try { (true, std.json.encode(skip_decision(mut db, d_str2(args, "decision_id", "id", ""), ts)?)) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.ask_decision" { return .Some(try { (true, exec_ask(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.decision_lineage" { return .Some(try { (true, std.json.encode(get_decision_lineage(mut db, d_str2(args, "decision_id", "id", ""))?)) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.record_commit_receipt" { return .Some(try { (true, std.json.encode(exec_receipt(mut db, args, ts)?)) } catch { e => (false, dec_err_json(e)) }) }
+    .None
 }
 
 pub fn dispatch_mcp_decisions(
@@ -297,11 +419,7 @@ pub fn dispatch_mcp_decisions(
     if name == "freewill.decisions_feed" {
         return .Some(try { (true, std.json.encode(get_decisions_feed(mut db, d_str2(args, "app", "project_id", ""), d_str(args, "bucket", ""), d_i64(args, "limit", 10i64), d_bool(args, "include_suppressed", false), ts)?)) } catch { e => (false, dec_err_json(e)) })
     }
-    if name == "freewill.decide" { return .Some(try { (true, exec_decide(mut db, args, true, ts)?) } catch { e => (false, dec_err_json(e)) }) }
-    if name == "freewill.vote_decision" { return .Some(try { (true, exec_vote(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
-    if name == "freewill.skip_decision" { return .Some(try { (true, std.json.encode(skip_decision(mut db, d_str2(args, "decision_id", "id", ""), ts)?)) } catch { e => (false, dec_err_json(e)) }) }
-    if name == "freewill.ask_decision" { return .Some(try { (true, exec_ask(mut db, args, ts)?) } catch { e => (false, dec_err_json(e)) }) }
-    if name == "freewill.decision_lineage" { return .Some(try { (true, std.json.encode(get_decision_lineage(mut db, d_str2(args, "decision_id", "id", ""))?)) } catch { e => (false, dec_err_json(e)) }) }
-    if name == "freewill.record_commit_receipt" { return .Some(try { (true, std.json.encode(exec_receipt(mut db, args, ts)?)) } catch { e => (false, dec_err_json(e)) }) }
-    .None
+    if name == "freewill.decide" || name == "freewill.decisions_decide" { return .Some(try { (true, exec_decide(mut db, args, "", true, ts)?) } catch { e => (false, dec_err_json(e)) }) }
+    if name == "freewill.update_decision" { return .Some(try { (true, exec_update(mut db, args, "", ts)?) } catch { e => (false, dec_err_json(e)) }) }
+    dispatch_mcp_decisions_extra(mut db, name, args, ts)
 }

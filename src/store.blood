@@ -79,14 +79,43 @@ priv fn upgrade_otel_watermark(mut db: bsqlite.Database) needs { std.sys.Fs } fa
     """)?
 }
 
+priv fn ensure_decisions_four_stops_columns(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let info = db.query("PRAGMA table_info(fw_decisions)")?
+    let has_amt = false
+    let has_payee = false
+    let has_vreason = false
+    let has_sup_by = false
+    let has_sup_id = false
+    for row in info.rows {
+        let name = row_str(row, 1u64)
+        if name == "locked_amount_cents" { has_amt = true }
+        else if name == "locked_payee" { has_payee = true }
+        else if name == "voided_reason" { has_vreason = true }
+        else if name == "superseded_by_id" { has_sup_by = true }
+        else if name == "supersedes_id" { has_sup_id = true }
+    }
+    if has_amt && has_payee && has_vreason && has_sup_by && has_sup_id {
+        return
+    }
+    if !has_amt { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN locked_amount_cents INTEGER NOT NULL DEFAULT 0")? }
+    if !has_payee { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN locked_payee TEXT NOT NULL DEFAULT ''")? }
+    if !has_vreason { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN voided_reason TEXT NOT NULL DEFAULT ''")? }
+    if !has_sup_by { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN superseded_by_id TEXT NOT NULL DEFAULT ''")? }
+    if !has_sup_id { let _ = db.exec("ALTER TABLE fw_decisions ADD COLUMN supersedes_id TEXT NOT NULL DEFAULT ''")? }
+    let _ = db.exec("""
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_superseded ON fw_decisions(superseded_by_id) WHERE superseded_by_id != '';
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_supersedes ON fw_decisions(supersedes_id) WHERE supersedes_id != '';
+    """)?
+}
+
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let uv = db.query("PRAGMA user_version")?
     let ver = if !uv.rows.is_empty() { row_i64(uv.rows[0u64], 0u64) } else { 0i64 }
-    if ver >= 7i64 {
-        return
+    if ver < 7i64 {
+        init_schema_v6(mut db, ver)?
+        upgrade_otel_watermark(mut db)?
     }
-    init_schema_v6(mut db, ver)?
-    upgrade_otel_watermark(mut db)?
+    ensure_decisions_four_stops_columns(mut db)?
 }
 
 priv fn init_schema_v6(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -431,12 +460,19 @@ priv fn init_schema_v6(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs } 
             skip_count INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL DEFAULT 0,
-            decided_at INTEGER NOT NULL DEFAULT 0
+            decided_at INTEGER NOT NULL DEFAULT 0,
+            locked_amount_cents INTEGER NOT NULL DEFAULT 0,
+            locked_payee TEXT NOT NULL DEFAULT '',
+            voided_reason TEXT NOT NULL DEFAULT '',
+            superseded_by_id TEXT NOT NULL DEFAULT '',
+            supersedes_id TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_fw_dec_status_app ON fw_decisions(status, app_id, bucket, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_fw_dec_proj ON fw_decisions(project_id, status, decided_at DESC);
         CREATE INDEX IF NOT EXISTS idx_fw_dec_approval ON fw_decisions(approval_id);
         CREATE INDEX IF NOT EXISTS idx_fw_dec_template ON fw_decisions(template_id, status);
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_superseded ON fw_decisions(superseded_by_id) WHERE superseded_by_id != '';
+        CREATE INDEX IF NOT EXISTS idx_fw_dec_supersedes ON fw_decisions(supersedes_id) WHERE supersedes_id != '';
 
         CREATE TABLE IF NOT EXISTS fw_decision_options (
             id TEXT NOT NULL,

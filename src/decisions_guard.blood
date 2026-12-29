@@ -1,0 +1,354 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Four-Stops Ramp Guardrails:
+//   Invariant A: Void pending Four-Stops card & reissue fresh card (409) when
+//                amount_cents or payee changes after proposal.
+//   Invariant B: Proposer agent can never approve/decide its own request (403).
+// ---------------------------------------------------------------------------
+
+pub const VOID_REASON_TERMS_CHANGED: str = "amount_or_payee_changed"
+pub const ERR_CODE_TERMS_CHANGED: str = "approval_voided_terms_changed"
+pub const ERR_CODE_SELF_APPROVAL: str = "self_approval_forbidden"
+
+@derive(Eq, Show)
+pub struct DeciderInput {
+    pub provided: bool = true
+    pub actor: str = ""
+}
+
+@derive(Eq, Show)
+pub enum DecideOutcome {
+    Decided(DecideResult)
+    VoidedTermsChanged(DecisionError)
+}
+
+@derive(std.Json, Eq, Show)
+priv struct DecisionTermsVoidedPayload {
+    pub ok: bool = false
+    pub error_code: str = "approval_voided_terms_changed"
+    pub voided_decision_id: str
+    pub fresh_decision_id: str
+    pub error: str = "Pending Four-Stops approval voided because amount or payee changed; approve the fresh card."
+    pub hint: str = "Review and approve the newly issued decision card."
+    pub violation: str = "approval_voided_terms_changed"
+    pub why: str
+    pub fix: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SelfApprovalForbiddenPayload {
+    pub ok: bool = false
+    pub error_code: str = "self_approval_forbidden"
+    pub error: str = "Proposer cannot approve their own decision request."
+    pub hint: str = "Have a different approver or the founder decide this card."
+    pub violation: str = "self_approval_forbidden"
+    pub why: str
+    pub fix: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DecisionDetailPayload {
+    pub ok: bool = true
+    pub decision: DecisionRecord
+    pub options: Vec<DecisionOptionRecord>
+}
+
+pub fn dec_self_approval_err(why: str) -> DecisionError {
+    DecisionError {
+        violation: ERR_CODE_SELF_APPROVAL,
+        why: why.clone(),
+        fix: "Have a different approver or the founder decide this card.",
+    }
+}
+
+pub fn dec_voided_terms_err(voided_id: str, fresh_id: str, why: str) -> DecisionError {
+    DecisionError {
+        violation: ERR_CODE_TERMS_CHANGED,
+        why: why.clone(),
+        fix: "Review and approve the newly issued decision card.",
+        voided_decision_id: voided_id.clone(),
+        fresh_decision_id: fresh_id.clone(),
+    }
+}
+
+pub fn encode_decision_error_json(e: DecisionError) -> str {
+    if e.violation == ERR_CODE_TERMS_CHANGED {
+        return std.json.encode(DecisionTermsVoidedPayload {
+            voided_decision_id: e.voided_decision_id.clone(),
+            fresh_decision_id: e.fresh_decision_id.clone(),
+            why: e.why.clone(),
+            fix: e.fix.clone(),
+        })
+    }
+    if e.violation == ERR_CODE_SELF_APPROVAL {
+        return std.json.encode(SelfApprovalForbiddenPayload {
+            why: e.why.clone(),
+            fix: e.fix.clone(),
+        })
+    }
+    std.json.encode(DecisionViolationPayload {
+        ok: false,
+        error: "${e.violation}: ${e.why}",
+        violation: e.violation.clone(),
+        why: e.why.clone(),
+        fix: e.fix.clone(),
+    })
+}
+
+pub fn is_four_stops_decision_rec(dec: DecisionRecord) -> bool {
+    is_money_locked_decision(dec.format, dec.bucket, dec.approval_id)
+        || dec.locked_amount_cents > 0i64
+        || !dec.locked_payee.trim().is_empty()
+}
+
+pub fn is_four_stops_terms_guarded(dec: DecisionRecord) -> bool {
+    is_four_stops_decision_rec(dec)
+        || contains_four_stops_signal(dec.title)
+        || contains_four_stops_signal(dec.context)
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn resolve_and_check_decider(dec: DecisionRecord, decider: DeciderInput) -> str fails { DecisionError } {
+    let locked = is_four_stops_decision_rec(dec)
+    let raw_actor = if decider.provided {
+        decider.actor.trim()
+    } else if locked {
+        ""
+    } else {
+        "founder"
+    }
+    let prop_trim = dec.proposer_agent.trim()
+    if raw_actor.is_empty() {
+        if !prop_trim.is_empty() || locked {
+            fail dec_self_approval_err("blank or missing decided_by is not allowed when proposer_agent is set or decision is Four-Stops money-gated")
+        }
+        return "founder"
+    }
+    if !prop_trim.is_empty() && ascii_eq_ignore_case(raw_actor, prop_trim) {
+        fail dec_self_approval_err("proposer '${dec.proposer_agent}' cannot approve or decide its own request")
+    }
+    sanitize_text(raw_actor, 96u64)
+}
+
+pub fn detect_terms_change(
+    dec: DecisionRecord,
+    override_amount_cents: Option<i64>,
+    override_payee: Option<str>,
+) -> (bool, i64, str) fails { DecisionError } {
+    let eff_amt = match override_amount_cents {
+        .Some(a) => {
+            if a < 0i64 {
+                fail dec_err("invalid_amount", "amount_cents must be non-negative (got ${a})", "Pass a non-negative integer amount_cents")
+            }
+            a
+        }
+        .None => dec.locked_amount_cents
+    }
+    let eff_payee = match override_payee {
+        .Some(p) => sanitize_text(p, 160u64)
+        .None => dec.locked_payee.clone()
+    }
+    let amt_changed = match override_amount_cents {
+        .Some(a) => a != dec.locked_amount_cents
+        .None => false
+    }
+    let payee_changed = match override_payee {
+        .Some(_) => !ascii_eq_ignore_case(eff_payee.trim(), dec.locked_payee.trim())
+        .None => false
+    }
+    (amt_changed || payee_changed, eff_amt, eff_payee)
+}
+
+priv fn clone_approval_for_reissue(
+    mut db: bsqlite.Database, old_apr_id: str, new_amount: i64, new_payee: str, now: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let trimmed = old_apr_id.trim()
+    if trimmed.is_empty() { return "" }
+    let qp: Vec<bsqlite.OwnedVal> = [sql_text(trimmed.clone())]
+    let rs = dec_db_query(
+        mut db,
+        "SELECT project_id, finding_id, action_kind, title, detail FROM fw_approvals WHERE id = ?1 LIMIT 1",
+        qp.view_of(),
+    )?
+    if rs.rows.is_empty() { return "" }
+    let row = rs.rows[0u64]
+    let vp: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_text(trimmed.clone())]
+    let _ = dec_db_exec(
+        mut db,
+        "UPDATE fw_approvals SET status = 'voided', decided_ms = ?1 WHERE id = ?2 AND status = 'pending'",
+        vp.view_of(),
+    )?
+    let fresh_apr_id = make_id("apr")
+    let base_detail = row_str(row, 4u64)
+    let new_detail = sanitize_text("Reissued after amount/payee change (amount_cents=${new_amount}, payee=${new_payee}): ${base_detail}", 512u64)
+    let ip: Vec<bsqlite.OwnedVal> = [
+        sql_text(fresh_apr_id.clone()), sql_text(row_str(row, 0u64)), sql_text(row_str(row, 1u64)),
+        sql_text(row_str(row, 2u64)), sql_text(row_str(row, 3u64)), sql_text(new_detail),
+        sql_text("pending"), sql_text(""), sql_text(""), sql_int(now), sql_int(0i64),
+    ]
+    let _ = dec_db_exec(
+        mut db,
+        "INSERT INTO fw_approvals (id, project_id, finding_id, action_kind, title, detail, status, approval_token, decided_by, created_ms, decided_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        ip.view_of(),
+    )?
+    fresh_apr_id
+}
+
+pub fn void_and_reissue_four_stops_decision(
+    mut db: bsqlite.Database,
+    dec: DecisionRecord,
+    new_amount: i64,
+    new_payee: str,
+    new_title_opt: Option<str>,
+    new_ctx_opt: Option<str>,
+    now: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let fresh_id = make_id("dec")
+    let vp: Vec<bsqlite.OwnedVal> = [
+        sql_text(VOID_REASON_TERMS_CHANGED),
+        sql_text(fresh_id.clone()),
+        sql_int(now),
+        sql_text(dec.id.clone()),
+    ]
+    let changed = dec_db_exec(
+        mut db,
+        "UPDATE fw_decisions SET status = 'voided', voided_reason = ?1, superseded_by_id = ?2, updated_at = ?3 WHERE id = ?4 AND status = 'open'",
+        vp.view_of(),
+    )?
+    if changed != 1i64 {
+        fail dec_err("already_decided", "decision ${dec.id} is no longer open", "Refresh the decision card before retrying")
+    }
+    let fresh_apr_id = clone_approval_for_reissue(mut db, dec.approval_id, new_amount, new_payee, now)?
+    let clean_title = match new_title_opt {
+        .Some(t) => { let s = sanitize_text(t, 220u64); if s.is_empty() { dec.title.clone() } else { s } }
+        .None => dec.title.clone()
+    }
+    let clean_ctx = match new_ctx_opt {
+        .Some(c) => { let s = sanitize_text(c, 2000u64); if s.is_empty() { dec.context.clone() } else { s } }
+        .None => dec.context.clone()
+    }
+    let fresh = DecisionRecord {
+        id: fresh_id.clone(), project_id: dec.project_id.clone(), app_id: dec.app_id.clone(),
+        format: dec.format.clone(), bucket: dec.bucket.clone(), title: clean_title, context: clean_ctx,
+        proposer_agent: dec.proposer_agent.clone(), template_id: dec.template_id.clone(),
+        recommended_option_id: dec.recommended_option_id.clone(), expected_impact: dec.expected_impact,
+        taste_uncertainty: 1.0, status: "open", chosen_option_id: "", founder_why: "",
+        shadow_predicted_option_id: dec.recommended_option_id.clone(), shadow_agreed: 0i64, approval_id: fresh_apr_id,
+        skip_count: 0i64, created_at: now, updated_at: now, decided_at: 0i64,
+        locked_amount_cents: new_amount, locked_payee: new_payee.clone(),
+        voided_reason: "", superseded_by_id: "", supersedes_id: dec.id.clone(),
+    }
+    insert_decision_row(mut db, fresh)?
+    let cp: Vec<bsqlite.OwnedVal> = [sql_text(fresh_id.clone()), sql_text(dec.id.clone())]
+    let _ = dec_db_exec(
+        mut db,
+        "INSERT INTO fw_decision_options (${OPTION_COLS}) SELECT id, ?1, label, title, summary, evidence_json, preview_type, preview_data, is_recommended, spawned_task_title, spawned_task_tags FROM fw_decision_options WHERE decision_id = ?2",
+        cp.view_of(),
+    )?
+    fresh_id
+}
+
+priv fn update_decision_terms_core(
+    mut db: bsqlite.Database,
+    decision_id: str,
+    title_opt: Option<str>,
+    ctx_opt: Option<str>,
+    amount_opt: Option<i64>,
+    payee_opt: Option<str>,
+    now: i64,
+) -> (Option<DecisionRecord>, Option<DecisionError>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    let dec = fetch_decision(mut db, decision_id)?
+    if dec.status != "open" {
+        fail dec_err("not_open", "decision ${dec.id} is ${dec.status}", "Only open decisions can be updated")
+    }
+    let (changed, eff_amt, eff_payee) = detect_terms_change(dec, amount_opt, payee_opt)?
+    if is_four_stops_terms_guarded(dec) && changed {
+        let fresh_id = void_and_reissue_four_stops_decision(mut db, dec, eff_amt, eff_payee, title_opt, ctx_opt, now)?
+        let err = dec_voided_terms_err(dec.id, fresh_id, "amount_cents or payee changed on pending Four-Stops decision ${dec.id}")
+        return (.None, .Some(err))
+    }
+    let new_title = match title_opt {
+        .Some(t) => { let s = sanitize_text(t, 220u64); if s.is_empty() { dec.title.clone() } else { s } }
+        .None => dec.title.clone()
+    }
+    let new_ctx = match ctx_opt {
+        .Some(c) => { let s = sanitize_text(c, 2000u64); if s.is_empty() { dec.context.clone() } else { s } }
+        .None => dec.context.clone()
+    }
+    let up: Vec<bsqlite.OwnedVal> = [
+        sql_text(new_title.clone()), sql_text(new_ctx.clone()),
+        sql_int(eff_amt), sql_text(eff_payee.clone()),
+        sql_int(now), sql_text(dec.id.clone()),
+    ]
+    let _ = dec_db_exec(
+        mut db,
+        "UPDATE fw_decisions SET title = ?1, context = ?2, locked_amount_cents = ?3, locked_payee = ?4, updated_at = ?5 WHERE id = ?6 AND status = 'open'",
+        up.view_of(),
+    )?
+    let out = dec
+    out.title = new_title
+    out.context = new_ctx
+    out.locked_amount_cents = eff_amt
+    out.locked_payee = eff_payee
+    out.updated_at = now
+    (.Some(out), .None)
+}
+
+pub fn update_decision_terms(
+    mut db: bsqlite.Database,
+    decision_id: str,
+    title_opt: Option<str>,
+    ctx_opt: Option<str>,
+    amount_opt: Option<i64>,
+    payee_opt: Option<str>,
+    now: i64,
+) -> DecisionRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DecisionError } {
+    if db.is_in_transaction() {
+        let (rec_opt, void_opt) = update_decision_terms_core(mut db, decision_id, title_opt, ctx_opt, amount_opt, payee_opt, now)?
+        match void_opt { .Some(e) => fail e, .None => () }
+        match rec_opt { .Some(r) => return r, .None => fail dec_err("db_error", "missing updated decision", "Retry update") }
+    }
+    let _ = try { db.exec("BEGIN IMMEDIATE")? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry update transaction") }
+    let res = try update_decision_terms_core(mut db, decision_id, title_opt, ctx_opt, amount_opt, payee_opt, now)
+    match res {
+        .Ok((rec_opt, void_opt)) => {
+            let _ = try { db.exec("COMMIT")? } catch { e => fail dec_err("db_error", bsqlite.error_text(e), "Retry update commit") }
+            match void_opt { .Some(e) => fail e, .None => () }
+            match rec_opt { .Some(r) => r, .None => fail dec_err("db_error", "missing updated decision", "Retry update") }
+        }
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK")
+            fail e
+        }
+    }
+}
+
+pub fn find_open_decision_for_reproposal(
+    mut db: bsqlite.Database, existing_id: str, approval_id: str,
+) -> Option<DecisionRecord> needs { std.sys.Fs } fails { DecisionError } {
+    let eid = existing_id.trim()
+    if !eid.is_empty() {
+        let ep: Vec<bsqlite.OwnedVal> = [sql_text(eid)]
+        let rs = dec_db_query(mut db, "SELECT ${DECISION_COLS} FROM fw_decisions WHERE id = ?1 AND status = 'open' LIMIT 1", ep.view_of())?
+        if !rs.rows.is_empty() { return .Some(row_to_decision(rs.rows[0u64])) }
+    }
+    let aid = approval_id.trim()
+    if !aid.is_empty() {
+        let ap: Vec<bsqlite.OwnedVal> = [sql_text(aid)]
+        let rs = dec_db_query(mut db, "SELECT ${DECISION_COLS} FROM fw_decisions WHERE approval_id = ?1 AND status = 'open' LIMIT 1", ap.view_of())?
+        if !rs.rows.is_empty() { return .Some(row_to_decision(rs.rows[0u64])) }
+    }
+    .None
+}

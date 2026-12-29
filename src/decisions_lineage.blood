@@ -336,7 +336,7 @@ pub fn get_decision_lineage(mut db: bsqlite.Database, decision_id: str) -> Decis
     )?
     if dec_rs.rows.is_empty() { fail dec_err("not_found", "decision not found: ${did}", "Check decision_id via /api/decisions/feed or /api/decisions/log") }
     let dec = row_to_decision(dec_rs.rows[0u64])
-    let error_groups = row_i64(dec_rs.rows[0u64], 22u64)
+    let error_groups = row_i64(dec_rs.rows[0u64], DECISION_COL_COUNT)
     let options = list_decision_options(mut db, dec.id)?
     let v_rs = dec_db_query(mut db, "SELECT id, decision_id, template_id, vote, reason, created_at FROM fw_decision_votes WHERE decision_id = ?1 ORDER BY created_at DESC", dp.view_of())?
     let votes: Vec<DecisionVoteRecord> = Vec.with_capacity(v_rs.rows.len())
@@ -367,6 +367,8 @@ pub struct DecisionsBenchResult {
     pub feed_avg_us: i64 = 0i64
     pub decide_iters: i64 = 20i64
     pub decide_avg_us: i64 = 0i64
+    pub void_reissue_iters: i64 = 20i64
+    pub void_reissue_avg_us: i64 = 0i64
     pub lineage_iters: i64 = 20i64
     pub lineage_avg_us: i64 = 0i64
 }
@@ -426,6 +428,23 @@ pub fn run_decisions_bench(mut db: bsqlite.Database) -> str needs { std.sys.Fs, 
     }
     let dec_us = (std.sys.Clock.wall().ns - t1) / 20_000i64
 
+    let empty_opts: Vec<DecisionOptionInput> = []
+    let ramp_prop = try propose_decision_with_terms(mut db, "eddy", "eddy", "APPROVAL", "APPROVALS", "Ramp bench wire", "Bench four-stops reissue", "bench-bot", "tpl_ramp", "A", 1.0, empty_opts.view_of(), "", 5000i64, "Acme Cloud", "", base_ts + 3500i64)
+    let cur_ramp_id = match ramp_prop { .Ok(v) => v.decision.id, .Err(e) => return dec_err_json(e) }
+    let t_vr = std.sys.Clock.wall().ns
+    for i in 0i64..20i64 {
+        let vr = try decide_decision_with_terms(
+            mut db, cur_ramp_id, "A", "terms drift", "tok-unused-bench",
+            DeciderInput { provided: true, actor: "founder" },
+            .Some(5001i64 + i), .None, false, false, false, base_ts + 3600i64 + i,
+        )
+        match vr {
+            .Err(e) => { cur_ramp_id = e.fresh_decision_id.clone() }
+            .Ok(_) => return dec_err_json(dec_err("bench_failed", "expected void on amount drift", "check guard"))
+        }
+    }
+    let vr_us = (std.sys.Clock.wall().ns - t_vr) / 20_000i64
+
     let t2 = std.sys.Clock.wall().ns
     for _ in 0i64..20i64 {
         let r = try get_decision_lineage(mut db, lineage_id)
@@ -435,6 +454,7 @@ pub fn run_decisions_bench(mut db: bsqlite.Database) -> str needs { std.sys.Fs, 
 
     std.json.encode(DecisionsBenchResult {
         ok: true, seeded_open: 100i64, feed_iters: 20i64, feed_avg_us: feed_us,
-        decide_iters: 20i64, decide_avg_us: dec_us, lineage_iters: 20i64, lineage_avg_us: lin_us,
+        decide_iters: 20i64, decide_avg_us: dec_us, void_reissue_iters: 20i64, void_reissue_avg_us: vr_us,
+        lineage_iters: 20i64, lineage_avg_us: lin_us,
     })
 }
