@@ -1,0 +1,146 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 8 (Salesforce): Owner Pool & Deterministic Round-Robin Routing
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CrmLeadAssignResult {
+    pub ok: bool = true
+    pub project_id: str
+    pub contact_id: str
+    pub owner_id: str
+    pub pool_key: str = "default"
+    pub assigned_count: i64 = 0i64
+    pub assigned_at: i64 = 0i64
+}
+
+pub fn crm_validate_pool_key(raw: str) -> str fails { CrmError } {
+    let s = ascii_lower(raw.trim())
+    if s.is_empty() { return "default" }
+    if s.len() > 64u64 { fail crm_err("pool_key too long (max 64)") }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !(crm_is_slug_byte(b) || b == '.' || b == '_' || b == '-') {
+            fail crm_err("pool_key must match [a-z0-9._-]{1,64}")
+        }
+    }
+    s
+}
+
+pub fn crm_owner_pool_upsert(
+    mut db: bsqlite.Database, project_id: str, pool_key_raw: str, owner_raw: str, active: bool, now_s: i64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let pool = crm_validate_pool_key(pool_key_raw)?
+    let owner = crm_norm_owner(owner_raw)?
+    if owner.is_empty() { fail crm_err("owner_id is required") }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(proj), sql_text(pool), sql_text(owner.clone()),
+        sql_int(if active { 1i64 } else { 0i64 }), sql_int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_owners (project_id, pool_key, owner_id, active, updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project_id, pool_key, owner_id) DO UPDATE SET active=excluded.active, updated_at=excluded.updated_at",
+        p.view_of(),
+    )?
+    owner
+}
+
+priv fn normalize_explicit_owners(raw: [str]) -> Vec<str> fails { CrmError } {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for item in raw {
+        let o = crm_norm_owner(item)?
+        if !o.is_empty() && seen.insert(o.clone()) { out.push(o) }
+    }
+    out.sort()
+    out
+}
+
+priv fn resolve_active_owners(
+    mut db: bsqlite.Database, proj: str, pool_key: str, explicit_owners: [str],
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    if !explicit_owners.is_empty() {
+        let norm = normalize_explicit_owners(explicit_owners)?
+        if norm.is_empty() { fail crm_err("owner_ids contains no valid owners") }
+        return norm
+    }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(pool_key.clone())]
+    let rs = db.query_params("SELECT owner_id FROM fw_owners WHERE project_id = ?1 AND pool_key = ?2 AND active = 1 ORDER BY owner_id ASC", p.view_of())?
+    let out: Vec<str> = []
+    for r in rs.rows { out.push(row_str(r, 0u64)) }
+    if !out.is_empty() { return out }
+    let fp: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
+    if pool_key == "default" {
+        let any_pool = db.query_params("SELECT DISTINCT owner_id FROM fw_owners WHERE project_id = ?1 AND active = 1 ORDER BY owner_id ASC", fp.view_of())?
+        for r in any_pool.rows { out.push(row_str(r, 0u64)) }
+        if !out.is_empty() { return out }
+    }
+    let fallback = db.query_params("SELECT DISTINCT owner_id FROM fw_record_owners WHERE project_id = ?1 AND owner_id <> '' ORDER BY owner_id ASC", fp.view_of())?
+    for r in fallback.rows { out.push(row_str(r, 0u64)) }
+    if out.is_empty() { fail crm_err("no active owners available for round-robin routing") }
+    out
+}
+
+priv fn pick_next_owner(owners: [str], last_owner_id: str) -> str {
+    if last_owner_id.is_empty() { return owners[0u64].clone() }
+    for o in owners {
+        if o > last_owner_id { return o.clone() }
+    }
+    owners[0u64].clone()
+}
+
+priv fn write_round_robin_assignment(
+    mut db: bsqlite.Database, proj: str, cid: str, pool_key: str, owners: [str], now_s: i64,
+) -> (bool, str, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid.clone()), sql_text(pool_key.clone())]
+    let cur = db.query_params(
+        "SELECT COALESCE((SELECT 1 FROM fw_contacts WHERE project_id = ?1 AND id = ?2 LIMIT 1), 0), COALESCE((SELECT last_owner_id FROM fw_routing_cursors WHERE project_id = ?1 AND pool_key = ?3 LIMIT 1), ''), COALESCE((SELECT assigned_count FROM fw_routing_cursors WHERE project_id = ?1 AND pool_key = ?3 LIMIT 1), 0)",
+        cp.view_of(),
+    )?
+    if cur.rows.is_empty() || row_i64(cur.rows[0u64], 0u64) == 0i64 { return (false, "", 0i64) }
+    let last_owner = row_str(cur.rows[0u64], 1u64)
+    let next_count = row_i64(cur.rows[0u64], 2u64) + 1i64
+    let chosen = pick_next_owner(owners, last_owner)
+    let op: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text("contact"), sql_text(cid), sql_text(chosen.clone()), sql_int(now_s)]
+    let _ = db.exec_params(
+        "INSERT INTO fw_record_owners (project_id, record_kind, record_id, owner_id, assigned_s) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project_id, record_kind, record_id) DO UPDATE SET owner_id=excluded.owner_id, assigned_s=excluded.assigned_s",
+        op.view_of(),
+    )?
+    let up: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(pool_key), sql_text(chosen.clone()), sql_int(next_count), sql_int(now_s)]
+    let _ = db.exec_params(
+        "INSERT INTO fw_routing_cursors (project_id, pool_key, last_owner_id, assigned_count, updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project_id, pool_key) DO UPDATE SET last_owner_id=excluded.last_owner_id, assigned_count=excluded.assigned_count, updated_at=excluded.updated_at",
+        up.view_of(),
+    )?
+    (true, chosen, next_count)
+}
+
+pub fn crm_lead_assign_round_robin(
+    mut db: bsqlite.Database, project_id: str, contact_id: str, pool_key_raw: str, explicit_owners: [str], now_s: i64,
+) -> CrmLeadAssignResult needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let cid = contact_id.trim()
+    if cid.is_empty() { fail crm_err("contact_id is required") }
+    let pool_key = crm_validate_pool_key(pool_key_raw)?
+    let owners = resolve_active_owners(mut db, proj.clone(), pool_key.clone(), explicit_owners)?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(bool, str, i64), bsqlite.Error> = try {
+        .Ok(write_round_robin_assignment(mut db, proj.clone(), cid.clone(), pool_key.clone(), owners.view_of(), now_s)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok((found, chosen, cnt)) => {
+            if !found {
+                let _ = try db.exec("ROLLBACK")
+                fail crm_err_code(404u16, "contact not found for project")
+            }
+            gdpr_commit_or_rollback(mut db)?
+            CrmLeadAssignResult {
+                ok: true, project_id: proj, contact_id: cid, owner_id: chosen,
+                pool_key: pool_key, assigned_count: cnt, assigned_at: now_s,
+            }
+        }
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}

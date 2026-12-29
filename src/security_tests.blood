@@ -249,6 +249,7 @@ test "sec-06: bloodkit and clot.lib adoption invariants across http, mcp, otel, 
         push_tools_crm_sales(mut pillar)
         push_tools_crm_support(mut pillar)
         push_tools_crm_kb(mut pillar)
+        push_tools_crm_scoring(mut pillar)
         let srv = build_freewill_mcp_server()
         assert srv.tools.len() == 50u64 + pillar.len()
         let .Some(list_resp) = handle_mcp_line_with_server(mut db, srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else {

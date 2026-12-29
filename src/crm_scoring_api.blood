@@ -1,0 +1,211 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 8 HTTP Routes & MCP Tools: Lead Scoring Rules, Scores & Round-Robin
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CrmScoreRuleResp {
+    pub ok: bool = true
+    pub rule: CrmScoreRule
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmScoreRulesResp {
+    pub ok: bool = true
+    pub items: Vec<CrmScoreRule>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmLeadScoreResp {
+    pub ok: bool = true
+    pub project_id: str
+    pub contact_id: str
+    pub score: i64 = 0i64
+    pub breakdown: Vec<CrmScoreBreakdownItem> = []
+    pub computed_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmLeadScoreBatchResp {
+    pub ok: bool = true
+    pub project_id: str
+    pub scored_count: i64 = 0i64
+    pub items: Vec<CrmLeadScore> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmLeadScoresResp {
+    pub ok: bool = true
+    pub project_id: str
+    pub items: Vec<CrmLeadScoreRow> = []
+}
+
+priv fn score_rule_input_from(proj: str, c: Option<std.json.Cursor>) -> CrmScoreRuleInput {
+    CrmScoreRuleInput {
+        project_id: proj.clone(),
+        id: d_str2(c, "rule_id", "id", ""),
+        name: d_str(c, "name", ""),
+        field: d_str(c, "field", ""),
+        op: d_str(c, "op", ""),
+        value: d_str(c, "value", ""),
+        points: d_i64(c, "points", 0i64),
+        active: d_bool(c, "active", true),
+    }
+}
+
+priv fn owner_ids_from_cursor(c: Option<std.json.Cursor>) -> Vec<str> {
+    let out: Vec<str> = []
+    let csv = d_str2(c, "owners_csv", "owners", "")
+    if !csv.trim().is_empty() {
+        for part in csv.split(",") {
+            let s = part.trim()
+            if !s.is_empty() { out.push(s) }
+        }
+        return out
+    }
+    let .Some(root) = c else { return out }
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("owner_ids")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else { return out }
+    let idx: u64 = 0u64
+    while idx < 256u64 {
+        let item_opt: Option<str> = try { .Some(arr.index(idx)?.as_str()?) } catch { std.json.Bad { .. } => .None }
+        let .Some(s) = item_opt else { break }
+        if !s.trim().is_empty() { out.push(s.trim()) }
+        idx += 1u64
+    }
+    out
+}
+
+priv fn lead_score_json(
+    mut db: bsqlite.Database, proj: str, c: Option<std.json.Cursor>, now_s: i64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let cid = d_str2(c, "contact_id", "id", "").trim()
+    if !cid.is_empty() {
+        let ls = crm_lead_score_compute(mut db, proj, cid, now_s)?
+        return std.json.encode(CrmLeadScoreResp {
+            ok: true, project_id: ls.project_id, contact_id: ls.contact_id,
+            score: ls.score, breakdown: ls.breakdown, computed_at: ls.computed_at,
+        })
+    }
+    let items = crm_lead_score_batch(mut db, proj.clone(), d_str(c, "stage", ""), d_i64(c, "limit", 100i64), now_s)?
+    let cnt = items.len().to_i64()
+    std.json.encode(CrmLeadScoreBatchResp { ok: true, project_id: proj.trim(), scored_count: cnt, items: items })
+}
+
+priv fn scoring_read_body(
+    mut db: bsqlite.Database, proj: str, req: HttpRequest,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    if req.path == "/api/crm/leads/rules" {
+        let active_only = ascii_lower(query_param(req.query, "active_only").trim()) == "true"
+        let items = crm_score_rule_list(mut db, proj, active_only)?
+        return .Some(std.json.encode(CrmScoreRulesResp { ok: true, items: items }))
+    }
+    if req.path == "/api/crm/leads/scores" {
+        let min_raw = query_param(req.query, "min_score").trim()
+        let min_opt: Option<i64> = if min_raw.is_empty() { .None } else { .Some(query_i64(req.query, "min_score", 0i64)) }
+        let items = crm_lead_scores_list(mut db, proj.clone(), min_opt, query_i64(req.query, "limit", 50i64))?
+        return .Some(std.json.encode(CrmLeadScoresResp { ok: true, project_id: proj.trim(), items: items }))
+    }
+    .None
+}
+
+priv fn scoring_write_body(
+    mut db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    if req.path == "/api/crm/leads/rules" {
+        let rule = crm_score_rule_upsert(mut db, score_rule_input_from(proj, c), now_s)?
+        return .Some(std.json.encode(CrmScoreRuleResp { ok: true, rule: rule }))
+    }
+    if req.path == "/api/crm/leads/score" {
+        return .Some(lead_score_json(mut db, proj, c, now_s)?)
+    }
+    if req.path == "/api/crm/leads/assign" {
+        let owners = owner_ids_from_cursor(c)
+        let pool_key = d_str(c, "pool_key", "default")
+        if d_bool(c, "save_pool", false) {
+            for o in owners {
+                let _ = crm_owner_pool_upsert(mut db, proj.clone(), pool_key.clone(), o.clone(), true, now_s)?
+            }
+        }
+        let res = crm_lead_assign_round_robin(
+            mut db, proj, d_str2(c, "contact_id", "id", ""), pool_key, owners.view_of(), now_s,
+        )?
+        return .Some(std.json.encode(res))
+    }
+    .None
+}
+
+pub fn crm_is_scoring_path(path: str) -> bool {
+    path == "/api/crm/leads/rules"
+        || path == "/api/crm/leads/score"
+        || path == "/api/crm/leads/scores"
+        || path == "/api/crm/leads/assign"
+}
+
+pub fn route_crm_scoring(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !crm_is_scoring_path(req.path) { return .None }
+    if req.method == "POST" && proj.trim().is_empty() && crm_is_http_write_path(req.path) {
+        return .Some(crm_http_project_required())
+    }
+    try {
+        let body: Option<str> = if req.method == "GET" {
+            scoring_read_body(mut crm_db, proj, req)?
+        } else if req.method == "POST" {
+            scoring_write_body(mut crm_db, proj, req, c, now_s)?
+        } else {
+            .None
+        }
+        match body {
+            .Some(b) => .Some(http_json(200u16, "OK", b))
+            .None => .None
+        }
+    } catch { CrmError { message, code } => .Some(http_error(code, message)), e => .Some(http_error(500u16, "${e}")) }
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tools: Rules-Based Lead Scoring & Round-Robin Assignment (crm:write)
+// ---------------------------------------------------------------------------
+
+pub fn push_tools_crm_scoring(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    add_mcp_tool(mut tools, "freewill.crm_score_rule_upsert", "Create or update a deterministic lead scoring rule (field: stage|tag|source|ltv_cents|has_account|custom:<key>, op: eq|contains|gte|exists, points: -100..100)", r#"{"type":"object","properties":{"project_id":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"field":{"type":"string"},"op":{"type":"string","enum":["eq","contains","gte","exists"]},"value":{"type":"string"},"points":{"type":"integer"},"active":{"type":"boolean"}},"required":["project_id","name","field","op","points"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_lead_score", "Compute and persist deterministic lead score and breakdown for one contact_id or batch-score leads in a project", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"stage":{"type":"string"},"limit":{"type":"integer"}},"required":["project_id"]}"#, false)
+    add_mcp_tool(mut tools, "freewill.crm_lead_assign", "Atomically round-robin assign a contact/lead to the next active owner in a project pool", r#"{"type":"object","properties":{"project_id":{"type":"string"},"contact_id":{"type":"string"},"pool_key":{"type":"string"},"owner_ids":{"type":"array","items":{"type":"string"}},"owners_csv":{"type":"string"}},"required":["project_id","contact_id"]}"#, false)
+}
+
+priv fn mcp_scoring_call(
+    mut db: bsqlite.Database, name: str, proj: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    if name == "freewill.crm_score_rule_upsert" {
+        let rule = crm_score_rule_upsert(mut db, score_rule_input_from(proj, args), now_s)?
+        return .Some(std.json.encode(CrmScoreRuleResp { ok: true, rule: rule }))
+    }
+    if name == "freewill.crm_lead_score" {
+        return .Some(lead_score_json(mut db, proj, args, now_s)?)
+    }
+    if name == "freewill.crm_lead_assign" {
+        let owners = owner_ids_from_cursor(args)
+        let res = crm_lead_assign_round_robin(
+            mut db, proj, d_str2(args, "contact_id", "id", ""), d_str(args, "pool_key", "default"), owners.view_of(), now_s,
+        )?
+        return .Some(std.json.encode(res))
+    }
+    .None
+}
+
+pub fn dispatch_mcp_crm_scoring(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let mine = name == "freewill.crm_score_rule_upsert" || name == "freewill.crm_lead_score" || name == "freewill.crm_lead_assign"
+    if !mine { return .None }
+    let explicit_proj = crm_mcp_explicit_project(args)
+    if explicit_proj.is_empty() { return .Some(crm_mcp_project_required()) }
+    try {
+        match mcp_scoring_call(mut crm_db, name, explicit_proj, args, now_s)? {
+            .Some(body) => .Some((true, body))
+            .None => .None
+        }
+    } catch { CrmError { message, .. } => .Some((false, message)), e => .Some((false, "${e}")) }
+}

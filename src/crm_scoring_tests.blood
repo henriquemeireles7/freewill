@@ -1,0 +1,399 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 8 (Salesforce) Tests: Lead Scoring, Round-Robin Routing & Forecast
+// ---------------------------------------------------------------------------
+
+priv fn sc_contact(
+    mut crm: bsqlite.Database, proj: str, email: str, tags: str, now_s: i64,
+) -> CrmContact needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    upsert_contact(mut crm, CrmContactInput {
+        project_id: proj.clone(), full_name: "Lead ${email}", email: email.clone(), tags_csv: tags.clone(),
+    }, now_s)?
+}
+
+priv fn sc_owner_count(mut crm: bsqlite.Database, proj: str, owner_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(owner_id)]
+    let rs = crm.query_params("SELECT COUNT(*) FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND owner_id = ?2", p.view_of())?
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+priv fn sc_find_bucket(buckets: [CrmForecastBucket], key: str) -> Option<CrmForecastBucket> {
+    for b in buckets {
+        if b.key == key { return .Some(b.clone()) }
+    }
+    .None
+}
+
+test "crm scoring: deterministic rules across stage, tag, source, ltv, account, custom field & validation" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1768000000i64
+
+        let _ = define_custom_field(mut crm, "eddy", "contact", "seats", "Seats", "number", "", false, t0)?
+        let _ = define_custom_field(mut crm, "eddy", "contact", "plan_tier", "Plan Tier", "text", "", false, t0)?
+
+        let c_hot = sc_contact(mut crm, "eddy", "hot@acme.example", "vip,enterprise", t0)?
+        let _ = set_lifecycle_stage(mut crm, "eddy", c_hot.id.clone(), "trial", t0 + 1i64)?
+        let _ = record_attribution(mut crm, "eddy", c_hot.id.clone(), "first", "google_ads", "cpc", "q1", "", "", "", t0 + 1i64)?
+        let _ = record_revenue_event(mut crm, "eddy", c_hot.id.clone(), "stripe", "evt_sc_1", 50000i64, "USD", "paid", t0 + 2i64)?
+        let acc = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Acme", domain: "acme.example" }, t0 + 2i64)?
+        let _ = link_contact_account(mut crm, "eddy", c_hot.id.clone(), acc.id.clone(), "buyer", true, t0 + 2i64)?
+        let _ = set_custom_field_value(mut crm, "eddy", "contact", c_hot.id.clone(), "seats", "50", t0 + 2i64)?
+        let _ = set_custom_field_value(mut crm, "eddy", "contact", c_hot.id.clone(), "plan_tier", "pro_annual", t0 + 2i64)?
+
+        let c_cold = sc_contact(mut crm, "eddy", "cold@free.example", "spam", t0)?
+        let c_other = sc_contact(mut crm, "stucky", "other@acme.example", "vip", t0)?
+
+        let r1 = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Paid stage", field: "stage", op: "eq", value: "paid", points: 25i64 }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "VIP tag", field: "tag", op: "eq", value: "VIP", points: 20i64 }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Google source", field: "source", op: "contains", value: "google", points: 15i64 }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "High LTV", field: "ltv_cents", op: "gte", value: "10000", points: 30i64 }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Has company", field: "has_account", op: "exists", value: "", points: 10i64 }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Big seats", field: "custom:seats", op: "gte", value: "25", points: 20i64 }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Annual tier", field: "custom:plan_tier", op: "contains", value: "annual", points: 10i64 }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Spam penalty", field: "tag", op: "eq", value: "spam", points: -50i64 }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Inactive bonus", field: "stage", op: "exists", value: "", points: 99i64, active: false }, t0)?
+        let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "stucky", name: "Foreign rule", field: "tag", op: "eq", value: "vip", points: 77i64 }, t0)?
+
+        // Upsert by id updates existing rule without creating duplicate
+        let r1_upd = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", id: r1.id.clone(), name: "Paid stage", field: "stage", op: "eq", value: "paid", points: 25i64 }, t0 + 5i64)?
+        assert r1_upd.id == r1.id && r1_upd.created_at == t0 && r1_upd.updated_at == t0 + 5i64
+        assert crm_score_rule_list(mut crm, "eddy", false)?.len() == 9u64
+        assert crm_score_rule_list(mut crm, "eddy", true)?.len() == 8u64
+
+        // Cross-project rule id tamper rejected
+        let cross_upd: Option<CrmScoreRule> = try crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "stucky", id: r1.id.clone(), name: "Steal", field: "stage", op: "eq", value: "lead", points: 1i64 }, t0)
+        assert cross_upd is .None
+
+        // Hostile rule validation
+        let bad_field: Option<CrmScoreRule> = try crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Bad", field: "email", op: "eq", value: "x", points: 5i64 }, t0)
+        let bad_op: Option<CrmScoreRule> = try crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Bad", field: "stage", op: "regex", value: "x", points: 5i64 }, t0)
+        let bad_pts: Option<CrmScoreRule> = try crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Bad", field: "stage", op: "eq", value: "lead", points: 101i64 }, t0)
+        let bad_low: Option<CrmScoreRule> = try crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Bad", field: "stage", op: "eq", value: "lead", points: -101i64 }, t0)
+        let bad_gte: Option<CrmScoreRule> = try crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "eddy", name: "Bad", field: "ltv_cents", op: "gte", value: "notnum", points: 5i64 }, t0)
+        assert bad_field is .None && bad_op is .None && bad_pts is .None && bad_low is .None && bad_gte is .None
+
+        // Compute deterministic scores: 25+20+15+30+10+20+10 = 130
+        let s_hot = crm_lead_score_compute(mut crm, "eddy", c_hot.id.clone(), t0 + 10i64)?
+        assert s_hot.score == 130i64 && s_hot.breakdown.len() == 7u64
+        let s_hot_again = crm_lead_score_compute(mut crm, "eddy", c_hot.id.clone(), t0 + 11i64)?
+        assert s_hot_again.score == 130i64 && s_hot_again.breakdown == s_hot.breakdown
+
+        let s_cold = crm_lead_score_compute(mut crm, "eddy", c_cold.id.clone(), t0 + 10i64)?
+        assert s_cold.score == -50i64 && s_cold.breakdown.len() == 1u64
+
+        // Batch score + ranked list + cross-project isolation
+        let batch = crm_lead_score_batch(mut crm, "eddy", "", 50i64, t0 + 20i64)?
+        assert batch.len() == 2u64 && batch[0u64].contact_id == c_hot.id && batch[0u64].score == 130i64 && batch[1u64].score == -50i64
+        let ranked = crm_lead_scores_list(mut crm, "eddy", .None, 50i64)?
+        assert ranked.len() == 2u64 && ranked[0u64].contact_id == c_hot.id && ranked[0u64].score == 130i64
+        let top_only = crm_lead_scores_list(mut crm, "eddy", .Some(50i64), 50i64)?
+        assert top_only.len() == 1u64 && top_only[0u64].contact_id == c_hot.id
+        let s_other = crm_lead_score_compute(mut crm, "stucky", c_other.id.clone(), t0 + 20i64)?
+        assert s_other.score == 77i64
+        assert crm_lead_scores_list(mut crm, "stucky", .None, 50i64)?.len() == 1u64
+
+        // GDPR forget removes fw_lead_scores for eddy without touching stucky
+        let _ = forget_contact(mut crm, "eddy", c_hot.id.clone(), t0 + 30i64)?
+        assert crm_lead_scores_list(mut crm, "eddy", .None, 50i64)?.len() == 1u64
+        assert crm_lead_scores_list(mut crm, "stucky", .None, 50i64)?.len() == 1u64
+    }
+}
+
+test "crm routing: 100 leads across 4 owners distribute 25/25/25/25 with rollback and isolation" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1768000000i64
+
+        let owners: Vec<str> = ["rep_d", "rep_b", "rep_a", "rep_c"]
+        for o in owners {
+            let _ = crm_owner_pool_upsert(mut crm, "eddy", "inbound", o, true, t0)?
+        }
+        // Inactive owner must never receive assignments
+        let _ = crm_owner_pool_upsert(mut crm, "eddy", "inbound", "rep_inactive", false, t0)?
+        // Foreign project owner must never bleed into eddy
+        let _ = crm_owner_pool_upsert(mut crm, "stucky", "inbound", "rep_foreign", true, t0)?
+
+        let lead_ids: Vec<str> = []
+        for i in 0i64..100i64 {
+            let ct = sc_contact(mut crm, "eddy", "rr${i}@example.com", "lead", t0 + i)?
+            lead_ids.push(ct.id.clone())
+        }
+        for i in 0u64..100u64 {
+            let res = crm_lead_assign_round_robin(mut crm, "eddy", lead_ids[i].clone(), "inbound", [], t0 + 200i64 + i.to_i64())?
+            assert res.assigned_count == (i + 1u64).to_i64()
+        }
+        assert sc_owner_count(mut crm, "eddy", "rep_a")? == 25i64
+        assert sc_owner_count(mut crm, "eddy", "rep_b")? == 25i64
+        assert sc_owner_count(mut crm, "eddy", "rep_c")? == 25i64
+        assert sc_owner_count(mut crm, "eddy", "rep_d")? == 25i64
+        assert sc_owner_count(mut crm, "eddy", "rep_inactive")? == 0i64
+        assert sc_owner_count(mut crm, "eddy", "rep_foreign")? == 0i64
+
+        // Nonexistent or cross-project contact fails 404 without advancing cursor
+        let foreign_c = sc_contact(mut crm, "stucky", "stucky_rr@example.com", "", t0)?
+        let bad_c: Option<CrmLeadAssignResult> = try crm_lead_assign_round_robin(mut crm, "eddy", foreign_c.id.clone(), "inbound", [], t0 + 500i64)
+        assert bad_c is .None
+        let cur_rs = crm.query("SELECT last_owner_id, assigned_count FROM fw_routing_cursors WHERE project_id = 'eddy' AND pool_key = 'inbound'")?
+        assert row_str(cur_rs.rows[0u64], 0u64) == "rep_d" && row_i64(cur_rs.rows[0u64], 1u64) == 100i64
+
+        // Injected failure mid-transaction rolls back both fw_record_owners and fw_routing_cursors
+        let _ = crm.exec("CREATE TRIGGER trg_rr_abort BEFORE UPDATE ON fw_routing_cursors BEGIN SELECT RAISE(ABORT, 'cursor fail'); END")?
+        let rolled: Option<CrmLeadAssignResult> = try crm_lead_assign_round_robin(mut crm, "eddy", lead_ids[1u64].clone(), "inbound", [], t0 + 600i64)
+        assert rolled is .None
+        let _ = crm.exec("DROP TRIGGER trg_rr_abort")?
+        let cur_after = crm.query("SELECT last_owner_id, assigned_count FROM fw_routing_cursors WHERE project_id = 'eddy' AND pool_key = 'inbound'")?
+        assert row_str(cur_after.rows[0u64], 0u64) == "rep_d" && row_i64(cur_after.rows[0u64], 1u64) == 100i64
+        assert sc_owner_count(mut crm, "eddy", "rep_b")? == 25i64
+    }
+}
+
+test "crm forecast categories: closed_won, commit, best_case, pipeline, omitted overall, by owner and by month" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1766000000i64
+        let day: i64 = 86400i64
+        let jan: i64 = 1767657600i64
+        let feb: i64 = 1770163200i64
+        let c = sc_contact(mut crm, "eddy", "fc_cat@example.com", "", t0)?
+
+        // Pipeline (10% new, 25% qualified) -> 10000 + 8000 = 18000
+        let _ = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: c.id.clone(), title: "Pipe1", owner_id: "rep_a", amount_cents: 10000i64, stage_key: "new", expected_close_s: jan }, t0)?
+        let _ = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: c.id.clone(), title: "Pipe2", owner_id: "rep_b", amount_cents: 8000i64, stage_key: "qualified", expected_close_s: feb }, t0)?
+        // Best case (40% demo, 60% proposal) -> 15000 + 20000 = 35000
+        let _ = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: c.id.clone(), title: "Best1", owner_id: "rep_a", amount_cents: 15000i64, stage_key: "demo", expected_close_s: jan }, t0)?
+        let _ = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: c.id.clone(), title: "Best2", owner_id: "rep_b", amount_cents: 20000i64, stage_key: "proposal", expected_close_s: feb }, t0)?
+        // Commit (80% negotiation + 75% override on demo) -> 30000 + 12000 = 42000
+        let _ = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: c.id.clone(), title: "Com1", owner_id: "rep_a", amount_cents: 30000i64, stage_key: "negotiation", expected_close_s: jan }, t0)?
+        let d_ov = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: c.id.clone(), title: "Com2", owner_id: "rep_b", amount_cents: 12000i64, stage_key: "demo", expected_close_s: feb, win_probability_pct: 75i64 }, t0)?
+        assert d_ov.win_probability_pct == 75i64
+        // Omitted: open with 0% probability override (5000) + lost deal (7000) = 12000
+        let d_zero = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: c.id.clone(), title: "ZeroOpen", owner_id: "rep_a", amount_cents: 5000i64, stage_key: "new", expected_close_s: jan }, t0)?
+        let _ = set_deal_win_probability(mut crm, "eddy", d_zero.id.clone(), 0i64, t0 + 1i64)?
+        let d_lost = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: c.id.clone(), title: "Lost1", owner_id: "rep_b", amount_cents: 7000i64, stage_key: "demo", expected_close_s: feb }, t0)?
+        let _ = close_deal(mut crm, "eddy", d_lost.id.clone(), "lost", "no budget", t0 + 2i64 * day)?
+        // Closed won: 50000
+        let d_won = create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: c.id.clone(), title: "Won1", owner_id: "rep_a", amount_cents: 50000i64, stage_key: "negotiation", expected_close_s: jan }, t0)?
+        let _ = close_deal(mut crm, "eddy", d_won.id.clone(), "won", "", t0 + 3i64 * day)?
+
+        let fc = crm_deal_forecast(mut crm, "eddy", "USD", t0, t0 + 10i64 * day)?
+        assert fc.categories.closed_won_cents == 50000i64
+        assert fc.categories.commit_cents == 42000i64
+        assert fc.categories.best_case_cents == 35000i64
+        assert fc.categories.pipeline_cents == 18000i64
+        assert fc.categories.omitted_cents == 12000i64
+        assert fc.commit_cents == 50000i64
+
+        let .Some(oa) = sc_find_bucket(fc.by_owner.view_of(), "rep_a") else { assert false; return }
+        assert oa.categories.closed_won_cents == 50000i64 && oa.categories.commit_cents == 30000i64
+        assert oa.categories.best_case_cents == 15000i64 && oa.categories.pipeline_cents == 10000i64 && oa.categories.omitted_cents == 5000i64
+
+        let .Some(ob) = sc_find_bucket(fc.by_owner.view_of(), "rep_b") else { assert false; return }
+        assert ob.categories.closed_won_cents == 0i64 && ob.categories.commit_cents == 12000i64
+        assert ob.categories.best_case_cents == 20000i64 && ob.categories.pipeline_cents == 8000i64 && ob.categories.omitted_cents == 7000i64
+
+        let .Some(m_jan) = sc_find_bucket(fc.by_close_month.view_of(), "2026-01") else { assert false; return }
+        assert m_jan.categories == oa.categories
+        let .Some(m_feb) = sc_find_bucket(fc.by_close_month.view_of(), "2026-02") else { assert false; return }
+        assert m_feb.categories == ob.categories
+    }
+}
+
+test "crm scoring http routes, stdio mcp, project_required and remote mcp scope gates" {
+    provide { std.sys.Host } {
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let cache = ServerCache {}
+        let now_val = now_ms()
+        let now_s = now_val / 1000i64
+        let c1 = sc_contact(mut crm, "eddy", "api1@example.com", "vip", now_s)?
+        let c2 = sc_contact(mut crm, "eddy", "api2@example.com", "trial", now_s)?
+
+        // HTTP write endpoints reject missing project_id with 400 project_required
+        for p in ["/api/crm/leads/rules", "/api/crm/leads/score", "/api/crm/leads/assign"] {
+            let r = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "POST", path: p.clone(), query: "", body: "{}" }, now_val)
+            assert r.status == 400u16 && r.body.contains("\"project_required\"")
+        }
+
+        // HTTP rules -> score -> scores -> assign -> deals/forecast
+        let r_rule = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/leads/rules", query: "",
+            body: "{\"project_id\":\"eddy\",\"name\":\"VIP\",\"field\":\"tag\",\"op\":\"eq\",\"value\":\"vip\",\"points\":40}",
+        }, now_val)
+        assert r_rule.status == 200u16 && r_rule.body.contains("\"points\":40")
+        let r_list = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/leads/rules", query: "project_id=eddy", body: "" }, now_val)
+        assert r_list.status == 200u16 && r_list.body.contains("\"VIP\"")
+        let r_score = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/leads/score", query: "",
+            body: "{\"project_id\":\"eddy\",\"contact_id\":\"${c1.id}\"}",
+        }, now_val)
+        assert r_score.status == 200u16 && json_get_i64(r_score.body, "score", -1i64) == 40i64 && r_score.body.contains("\"breakdown\"")
+        let r_scores = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/leads/scores", query: "project_id=eddy", body: "" }, now_val)
+        assert r_scores.status == 200u16 && r_scores.body.contains(c1.id)
+        let r_a1 = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/leads/assign", query: "",
+            body: "{\"project_id\":\"eddy\",\"contact_id\":\"${c1.id}\",\"owner_ids\":[\"rep_b\",\"rep_a\"]}",
+        }, now_val)
+        assert r_a1.status == 200u16 && json_get_str(r_a1.body, "owner_id", "") == "rep_a"
+        let r_a2 = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
+            method: "POST", path: "/api/crm/leads/assign", query: "",
+            body: "{\"project_id\":\"eddy\",\"contact_id\":\"${c2.id}\",\"owner_ids\":[\"rep_b\",\"rep_a\"]}",
+        }, now_val)
+        assert r_a2.status == 200u16 && json_get_str(r_a2.body, "owner_id", "") == "rep_b"
+        let r_fc = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest { method: "GET", path: "/api/crm/deals/forecast", query: "project_id=eddy", body: "" }, now_val)
+        assert r_fc.status == 200u16 && r_fc.body.contains("\"categories\"") && r_fc.body.contains("\"best_case_cents\"")
+
+        // Stdio MCP tools + Remote MCP scope checks (crm:read denied, crm:write allowed for eddy only)
+        let server = build_freewill_mcp_server()
+        let .Some(m1) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(1i64, "freewill.crm_score_rule_upsert", "{\"project_id\":\"eddy\",\"name\":\"StageLead\",\"field\":\"stage\",\"op\":\"eq\",\"value\":\"lead\",\"points\":15}")) else { assert false; return }
+        let (ok1, _) = mcp_extract_result(m1)
+        assert ok1
+        let .Some(m2) = handle_mcp_line_with_crm(mut ops, mut crm, server.clone(), mcp_call_req(2i64, "freewill.crm_lead_score", "{\"project_id\":\"eddy\",\"contact_id\":\"${c1.id}\"}")) else { assert false; return }
+        let (ok2, txt2) = mcp_extract_result(m2)
+        assert ok2 && json_get_i64(txt2, "score", -1i64) == 55i64
+        let .Some(m3) = handle_mcp_line_with_crm(mut ops, mut crm, server, mcp_call_req(3i64, "freewill.crm_lead_assign", "{\"project_id\":\"eddy\",\"contact_id\":\"${c1.id}\",\"owners_csv\":\"rep_a,rep_b\"}")) else { assert false; return }
+        let (ok3, txt3) = mcp_extract_result(m3)
+        assert ok3 && json_get_str(txt3, "owner_id", "") == "rep_a"
+
+        let (_i1, tok_ro) = create_mcp_token(mut ops, "ro", "crm:read", "eddy", 30i64, now_s)?
+        let (_i2, tok_rw) = create_mcp_token(mut ops, "rw", "crm:write", "eddy", 30i64, now_s)?
+        for tool in ["freewill.crm_score_rule_upsert", "freewill.crm_lead_score", "freewill.crm_lead_assign"] {
+            let req_ro = HttpRequest {
+                method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+                auth_header: "Bearer ${tok_ro}", content_type: "application/json",
+                body: mcp_call_req(10i64, tool.clone(), "{\"project_id\":\"eddy\"}"),
+            }
+            let res_ro = route_http_cached_with_crm(mut ops, mut crm, mut cache, req_ro, now_val)
+            assert res_ro.status == 200u16 && res_ro.body.contains("-32003")
+
+            let req_cross = HttpRequest {
+                method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+                auth_header: "Bearer ${tok_rw}", content_type: "application/json",
+                body: mcp_call_req(11i64, tool.clone(), "{\"project_id\":\"stucky\"}"),
+            }
+            let res_cross = route_http_cached_with_crm(mut ops, mut crm, mut cache, req_cross, now_val)
+            assert res_cross.status == 200u16 && res_cross.body.contains("-32003")
+        }
+        let req_ok = HttpRequest {
+            method: "POST", path: "/mcp", query: "", host_header: "127.0.0.1:8787",
+            auth_header: "Bearer ${tok_rw}", content_type: "application/json",
+            body: mcp_call_req(12i64, "freewill.crm_lead_score", "{\"project_id\":\"eddy\",\"contact_id\":\"${c1.id}\"}"),
+        }
+        let res_ok = route_http_cached_with_crm(mut ops, mut crm, mut cache, req_ok, now_val)
+        let (ok_rm, txt_rm) = mcp_extract_result(res_ok.body)
+        assert res_ok.status == 200u16 && ok_rm && json_get_i64(txt_rm, "score", -1i64) == 55i64 && !res_ok.body.contains("-32003")
+    }
+}
+
+priv fn sc_median(mut xs: Vec<f64>) -> f64 {
+    for i in 1u64..xs.len() {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            let t = xs[j]
+            xs[j] = xs[j - 1u64]
+            xs[j - 1u64] = t
+            j -= 1u64
+        }
+    }
+    xs[xs.len() / 2u64]
+}
+
+priv fn sc_seed_bench(
+    mut crm: bsqlite.Database, t0: i64,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let _ = define_custom_field(mut crm, "sbench", "contact", "seats", "Seats", "number", "", false, t0)?
+    let acc = upsert_account(mut crm, CrmAccountInput { project_id: "sbench", name: "BenchCo", domain: "benchco.example" }, t0)?
+    let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "sbench", name: "R1", field: "stage", op: "eq", value: "lead", points: 10i64 }, t0)?
+    let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "sbench", name: "R2", field: "tag", op: "eq", value: "vip", points: 25i64 }, t0)?
+    let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "sbench", name: "R3", field: "source", op: "contains", value: "google", points: 15i64 }, t0)?
+    let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "sbench", name: "R4", field: "ltv_cents", op: "gte", value: "5000", points: 20i64 }, t0)?
+    let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "sbench", name: "R5", field: "has_account", op: "exists", value: "", points: 10i64 }, t0)?
+    let _ = crm_score_rule_upsert(mut crm, CrmScoreRuleInput { project_id: "sbench", name: "R6", field: "custom:seats", op: "gte", value: "10", points: 15i64 }, t0)?
+    for o in ["rep_1", "rep_2", "rep_3", "rep_4"] {
+        let _ = crm_owner_pool_upsert(mut crm, "sbench", "bench_pool", o, true, t0)?
+    }
+    let cids: Vec<str> = []
+    let _ = crm.exec("BEGIN IMMEDIATE")?
+    for i in 0i64..1000i64 {
+        let cid = "cnt_sb_${i}"
+        let tags = if i % 2i64 == 0i64 { "vip,launch" } else { "trial" }
+        let ltv = if i % 3i64 == 0i64 { 12000i64 } else { 0i64 }
+        let cp: Vec<bsqlite.OwnedVal> = [sql_text(cid.clone()), sql_text("sbench"), sql_text("Lead ${i}"), sql_text("sb${i}@example.com"), sql_text("lead"), sql_int(ltv), sql_text(tags), sql_int(t0 + i), sql_int(t0 + i)]
+        let _ = crm.exec_params("INSERT INTO fw_contacts (id, project_id, full_name, email_norm, lifecycle_stage, ltv_cents, tags_csv, created_s, updated_s) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", cp.view_of())?
+        if i % 4i64 == 0i64 {
+            let ap: Vec<bsqlite.OwnedVal> = [sql_text(cid.clone()), sql_text("sbench"), sql_text("first"), sql_text("google_ads"), sql_int(t0)]
+            let _ = crm.exec_params("INSERT INTO fw_attributions (contact_id, project_id, touch_kind, utm_source, created_s) VALUES (?1,?2,?3,?4,?5)", ap.view_of())?
+        }
+        if i % 5i64 == 0i64 {
+            let lp: Vec<bsqlite.OwnedVal> = [sql_text("sbench"), sql_text(cid.clone()), sql_text(acc.id.clone()), sql_int(1i64), sql_int(t0)]
+            let _ = crm.exec_params("INSERT INTO fw_contact_accounts (project_id, contact_id, account_id, is_primary, created_s) VALUES (?1,?2,?3,?4,?5)", lp.view_of())?
+            let fp: Vec<bsqlite.OwnedVal> = [sql_text("sbench"), sql_text("contact"), sql_text(cid.clone()), sql_text("seats"), sql_text("25"), sql_text("number"), sql_int(t0)]
+            let _ = crm.exec_params("INSERT INTO fw_custom_field_values (project_id, record_kind, record_id, key, value_text, field_type, updated_s) VALUES (?1,?2,?3,?4,?5,?6,?7)", fp.view_of())?
+        }
+        if i < 100i64 { cids.push(cid) }
+    }
+    let _ = crm.exec("COMMIT")?
+    let pipe = ensure_default_pipeline(mut crm, "sbench", t0)?
+    let _ = crm.exec("BEGIN IMMEDIATE")?
+    for i in 0i64..500i64 {
+        let m = i % 5i64
+        let st = if m == 0i64 { "won" } else if m == 1i64 { "lost" } else { "open" }
+        let sk = if m == 0i64 { "won" } else if m == 1i64 { "lost" } else if m == 2i64 { "negotiation" } else if m == 3i64 { "proposal" } else { "new" }
+        let prob = if m == 0i64 { 100i64 } else if m == 1i64 { 0i64 } else if m == 2i64 { 80i64 } else if m == 3i64 { 60i64 } else { 15i64 }
+        let ws = if m == 0i64 { t0 + 100i64 } else { 0i64 }
+        let ls = if m == 1i64 { t0 + 100i64 } else { 0i64 }
+        let dp: Vec<bsqlite.OwnedVal> = [
+            sql_text("deal_sb_${i}"), sql_text("sbench"), sql_text(pipe.clone()), sql_text(sk), sql_text(st),
+            sql_text("Deal ${i}"), sql_text("cnt_sb_${i % 100i64}"), sql_text("rep_${i % 6i64}"),
+            sql_int(10000i64 + i * 100i64), sql_text("USD"), sql_int(t0 + (i % 6i64) * 2592000i64),
+            sql_int(ws), sql_int(ls), sql_int(t0), sql_int(t0), sql_int(prob),
+        ]
+        let _ = crm.exec_params("INSERT INTO fw_deals (id, project_id, pipeline_id, stage_key, status, title, contact_id, owner_id, amount_cents, currency, expected_close_s, won_s, lost_s, created_s, updated_s, win_probability_pct) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)", dp.view_of())?
+    }
+    let _ = crm.exec("COMMIT")?
+    cids
+}
+
+@tag("bench")
+test "crm scoring bench: 5-run median scoring 1000 leads, round-robin 100 leads, forecast 500 deals" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1768000000i64
+        let cids = sc_seed_bench(mut crm, t0)?
+
+        let score_runs: Vec<f64> = []
+        let rr_runs: Vec<f64> = []
+        let fc_runs: Vec<f64> = []
+        for r in 0i64..5i64 {
+            let ts0 = std.sys.Clock.wall().ns
+            let scored = crm_lead_score_batch(mut crm, "sbench", "", 1000i64, t0 + r)?
+            assert scored.len() == 1000u64
+            score_runs.push(std.num.max(1i64, std.sys.Clock.wall().ns - ts0).to_f64() / 1_000_000.0)
+
+            let tr0 = std.sys.Clock.wall().ns
+            for i in 0u64..100u64 {
+                let _ = crm_lead_assign_round_robin(mut crm, "sbench", cids[i].clone(), "bench_pool", [], t0 + r)?
+            }
+            rr_runs.push(std.num.max(1i64, std.sys.Clock.wall().ns - tr0).to_f64() / 1_000_000.0)
+
+            let tf0 = std.sys.Clock.wall().ns
+            for _ in 0i64..10i64 {
+                let fc = crm_deal_forecast(mut crm, "sbench", "USD", t0 - 1i64, t0 + 1000i64)?
+                assert fc.open_count == 300i64 && fc.won_count == 100i64 && fc.lost_count == 100i64
+            }
+            fc_runs.push(std.num.max(1i64, std.sys.Clock.wall().ns - tf0).to_f64() / 10_000_000.0)
+        }
+        let m_score = round4(sc_median(mut score_runs))
+        let m_rr = round4(sc_median(mut rr_runs))
+        let m_fc = round4(sc_median(mut fc_runs))
+        std.sys.Stdio.eprintln("BENCH_PHASE8 score1000_ms=${m_score} rr100_ms=${m_rr} forecast500_ms=${m_fc}")
+        assert m_score > 0.0 && m_rr > 0.0 && m_fc > 0.0
+    }
+}

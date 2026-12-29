@@ -93,6 +93,7 @@ pub struct CrmDealInput {
     pub next_step_due_s: i64 = 0i64
     pub expected_close_s: i64 = 0i64
     pub source: str = ""
+    pub win_probability_pct: i64 = -1i64
 }
 
 @derive(Eq, Show)
@@ -426,6 +427,8 @@ pub fn create_deal(mut db: bsqlite.Database, inp: CrmDealInput, now_s: i64) -> C
     let stages = pipeline_stages_for(mut db, proj.clone(), pipeline_id.clone())?
     let stage = if inp.stage_key.trim().is_empty() { first_stage_of_kind(stages.view_of(), "open")? } else { stage_in_pipeline(stages.view_of(), inp.stage_key)? }
     if stage.kind != "open" { fail crm_err("new deals must start in an open stage") }
+    if inp.win_probability_pct < -1i64 || inp.win_probability_pct > 100i64 { fail crm_err("win_probability_pct must be 0..100") }
+    let eff_prob = if inp.win_probability_pct >= 0i64 { inp.win_probability_pct } else { stage.win_probability_pct }
     let cur = ascii_upper(crm_clean_text(inp.currency, 8u64))
     let deal = CrmDeal {
         id: make_id("deal"), project_id: proj, pipeline_id: pipeline_id, stage_key: stage.key.clone(),
@@ -433,7 +436,7 @@ pub fn create_deal(mut db: bsqlite.Database, inp: CrmDealInput, now_s: i64) -> C
         owner_id: crm_norm_id(inp.owner_id), amount_cents: inp.amount_cents, currency: if cur.is_empty() { "USD" } else { cur },
         expected_close_s: inp.expected_close_s, next_step: crm_clean_text(inp.next_step, 500u64),
         next_step_due_s: inp.next_step_due_s, source: crm_clean_text(inp.source, 64u64),
-        created_s: now_s, updated_s: now_s, win_probability_pct: stage.win_probability_pct,
+        created_s: now_s, updated_s: now_s, win_probability_pct: eff_prob,
     }
     let _ = db.exec("BEGIN IMMEDIATE")?
     let res: Result<(), bsqlite.Error> = try {
@@ -621,6 +624,18 @@ pub fn assign_deal_owner(
     out.updated_s = now_s
     let p: Vec<bsqlite.OwnedVal> = [sql_text(out.owner_id.clone()), sql_int(now_s), sql_text(out.project_id.clone()), sql_text(out.id.clone())]
     let _ = db.exec_params("UPDATE fw_deals SET owner_id = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4", p.view_of())?
+    out
+}
+
+pub fn set_deal_win_probability(
+    mut db: bsqlite.Database, project_id: str, deal_id: str, pct: i64, now_s: i64,
+) -> CrmDeal needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    if pct < 0i64 || pct > 100i64 { fail crm_err("win_probability_pct must be 0..100") }
+    let out = get_deal(mut db, project_id, deal_id)?
+    out.win_probability_pct = pct
+    out.updated_s = now_s
+    let p: Vec<bsqlite.OwnedVal> = [sql_int(pct), sql_int(now_s), sql_text(out.project_id.clone()), sql_text(out.id.clone())]
+    let _ = db.exec_params("UPDATE fw_deals SET win_probability_pct = ?1, updated_s = ?2 WHERE project_id = ?3 AND id = ?4", p.view_of())?
     out
 }
 

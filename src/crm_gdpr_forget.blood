@@ -184,6 +184,7 @@ priv fn forget_contact_rows(mut db: bsqlite.Database, c: CrmContact) -> Vec<CrmG
     for sc in forget_contact_accounts(mut db, c.project_id.clone(), c.id.clone())? { out.push(sc.clone()) }
     out.push(gdpr_section_count("tickets", scrub_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?))
     out.push(gdpr_section_count("deals", forget_contact_deals(mut db, c.project_id.clone(), c.id.clone())?))
+    let _ = forget_contact_lead_scores(mut db, c.project_id.clone(), c.id.clone())?
     let idp: Vec<bsqlite.OwnedVal> = [sql_text(c.id.clone())]
     out.push(gdpr_section_count("contact", db.exec_params("DELETE FROM fw_contacts WHERE id = ?1", idp.view_of())?))
     out

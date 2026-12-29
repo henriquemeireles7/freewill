@@ -26,7 +26,7 @@ priv fn crm_row_count(mut crm: bsqlite.Database, table: str) -> i64 needs { std.
     if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
 }
 
-test "crm http: all 45 write endpoints reject omitted, empty, and whitespace project_id with 400 project_required" {
+test "crm http: all 51 write endpoints reject omitted, empty, and whitespace project_id with 400 project_required" {
     provide { std.sys.Host } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
@@ -71,6 +71,9 @@ test "crm http: all 45 write endpoints reject omitted, empty, and whitespace pro
             "/api/crm/deals/reopen",
             "/api/crm/deals/update",
             "/api/crm/leads/convert",
+            "/api/crm/leads/rules",
+            "/api/crm/leads/score",
+            "/api/crm/leads/assign",
             "/api/crm/tickets",
             "/api/crm/tickets/update",
             "/api/crm/tickets/approve",
@@ -85,7 +88,7 @@ test "crm http: all 45 write endpoints reject omitted, empty, and whitespace pro
             "/api/crm/kb/vote",
             "/api/crm/kb/draft",
         ]
-        assert write_paths.len() == 48u64
+        assert write_paths.len() == 51u64
 
         for path in write_paths {
             let r_omit = route_http_cached_with_crm(mut ops, mut crm, mut cache, HttpRequest {
@@ -233,7 +236,7 @@ test "crm http: explicit project_id via body, header, or query succeeds; conflic
     }
 }
 
-test "crm stdio mcp: all 24 write tools reject missing/blank project_id with project_required; reads remain working" {
+test "crm stdio mcp: all 29 write tools reject missing/blank project_id with project_required; reads remain working" {
     provide { std.sys.Host } {
         let ops = open_store(":memory:")?
         defer bsqlite.Database.close(move ops)
@@ -268,8 +271,11 @@ test "crm stdio mcp: all 24 write tools reject missing/blank project_id with pro
             "freewill.crm_ticket_feedback",
             "freewill.crm_kb_upsert",
             "freewill.crm_kb_draft_answer",
+            "freewill.crm_score_rule_upsert",
+            "freewill.crm_lead_score",
+            "freewill.crm_lead_assign",
         ]
-        assert write_tools.len() == 26u64
+        assert write_tools.len() == 29u64
 
         let id: i64 = 1i64
         for tool in write_tools {

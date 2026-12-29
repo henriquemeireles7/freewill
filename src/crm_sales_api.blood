@@ -7,6 +7,15 @@ namespace freewill
 const FORECAST_DEFAULT_WINDOW_S: i64 = 7776000i64
 
 @derive(std.Json, Eq, Show)
+pub struct CrmForecastCategories {
+    pub closed_won_cents: i64 = 0i64
+    pub commit_cents: i64 = 0i64
+    pub best_case_cents: i64 = 0i64
+    pub pipeline_cents: i64 = 0i64
+    pub omitted_cents: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
 pub struct CrmForecastBucket {
     pub key: str
     pub open_count: i64 = 0i64
@@ -15,6 +24,7 @@ pub struct CrmForecastBucket {
     pub won_count: i64 = 0i64
     pub won_cents: i64 = 0i64
     pub lost_count: i64 = 0i64
+    pub categories: CrmForecastCategories = CrmForecastCategories {}
 }
 
 @derive(std.Json, Eq, Show)
@@ -31,25 +41,42 @@ pub struct CrmForecast {
     pub lost_count: i64 = 0i64
     pub win_rate_pct: Option<f64> = .None
     pub avg_sales_cycle_days: Option<f64> = .None
+    pub categories: CrmForecastCategories = CrmForecastCategories {}
     pub by_close_month: Vec<CrmForecastBucket>
     pub by_owner: Vec<CrmForecastBucket>
 }
 
-priv fn forecast_linked_won(mut db: bsqlite.Database, p: [bsqlite.OwnedVal]) -> Vec<CrmForecastBucket> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv struct LinkedWonSlot {
+    owner_id: str
+    month_key: str
+    won_cents: i64
+}
+
+priv fn forecast_linked_won(mut db: bsqlite.Database, p: [bsqlite.OwnedVal]) -> Vec<LinkedWonSlot> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params(
-        "SELECT d.owner_id, SUM(CASE WHEN r.id IS NULL THEN d.amount_cents WHEN r.status IN ('paid','succeeded') THEN r.amount_cents ELSE 0 END) FROM fw_deals d LEFT JOIN fw_revenue_events r ON r.project_id = d.project_id AND r.id = d.revenue_event_id WHERE d.project_id = ?1 AND d.currency = ?2 AND d.status = 'won' AND d.won_s BETWEEN ?3 AND ?4 AND d.revenue_event_id != '' GROUP BY d.owner_id",
+        "SELECT d.owner_id, CASE WHEN d.expected_close_s > 0 THEN strftime('%Y-%m', d.expected_close_s, 'unixepoch') ELSE 'unscheduled' END AS m, SUM(CASE WHEN r.id IS NULL THEN d.amount_cents WHEN r.status IN ('paid','succeeded') THEN r.amount_cents ELSE 0 END) FROM fw_deals d LEFT JOIN fw_revenue_events r ON r.project_id = d.project_id AND r.id = d.revenue_event_id WHERE d.project_id = ?1 AND d.currency = ?2 AND d.status = 'won' AND d.won_s BETWEEN ?3 AND ?4 AND d.revenue_event_id != '' GROUP BY d.owner_id, m",
         p,
     )?
-    let out: Vec<CrmForecastBucket> = []
-    for r in rs.rows { out.push(CrmForecastBucket { key: row_str(r, 0u64), won_cents: row_i64(r, 1u64) }) }
+    let out: Vec<LinkedWonSlot> = []
+    for r in rs.rows {
+        out.push(LinkedWonSlot { owner_id: row_str(r, 0u64), month_key: row_str(r, 1u64), won_cents: row_i64(r, 2u64) })
+    }
     out
 }
 
-priv fn linked_won_for(linked: [CrmForecastBucket], owner_id: str) -> i64 {
+priv fn linked_won_for_slot(linked: [LinkedWonSlot], owner_id: str, month_key: str) -> i64 {
     for b in linked {
-        if b.key == owner_id { return b.won_cents }
+        if b.owner_id == owner_id && b.month_key == month_key { return b.won_cents }
     }
     0i64
+}
+
+priv fn add_categories(mut dst: CrmForecastCategories, src: CrmForecastCategories) {
+    dst.closed_won_cents += src.closed_won_cents
+    dst.commit_cents += src.commit_cents
+    dst.best_case_cents += src.best_case_cents
+    dst.pipeline_cents += src.pipeline_cents
+    dst.omitted_cents += src.omitted_cents
 }
 
 priv fn bucket_slot(mut list: Vec<CrmForecastBucket>, key: str) -> u64 {
@@ -66,39 +93,68 @@ priv fn cmp_bucket_key(a: CrmForecastBucket, b: CrmForecastBucket) -> std.Orderi
     if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal }
 }
 
+priv fn add_open_bucket(mut b: CrmForecastBucket, cnt: i64, amt: i64, wgt: i64, cats: CrmForecastCategories) {
+    b.open_count += cnt
+    b.open_amount_cents += amt
+    b.weighted_cents += wgt
+    add_categories(mut b.categories, cats)
+}
+
 priv fn forecast_open_into(
     mut db: bsqlite.Database, p: [bsqlite.OwnedVal], mut owners: Vec<CrmForecastBucket>, mut months: Vec<CrmForecastBucket>,
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params(
-        "SELECT d.owner_id, CASE WHEN d.expected_close_s > 0 THEN strftime('%Y-%m', d.expected_close_s, 'unixepoch') ELSE 'unscheduled' END AS m, COUNT(*), SUM(d.amount_cents), SUM(d.amount_cents * d.win_probability_pct / 100) FROM fw_deals d WHERE d.project_id = ?1 AND d.currency = ?2 AND d.status = 'open' AND ?3 <= ?4 GROUP BY d.owner_id, m",
+        "SELECT d.owner_id, CASE WHEN d.expected_close_s > 0 THEN strftime('%Y-%m', d.expected_close_s, 'unixepoch') ELSE 'unscheduled' END AS m, COUNT(*), SUM(d.amount_cents), SUM(d.amount_cents * d.win_probability_pct / 100), SUM(CASE WHEN d.win_probability_pct >= 75 THEN d.amount_cents ELSE 0 END), SUM(CASE WHEN d.win_probability_pct >= 40 AND d.win_probability_pct < 75 THEN d.amount_cents ELSE 0 END), SUM(CASE WHEN d.win_probability_pct >= 1 AND d.win_probability_pct < 40 THEN d.amount_cents ELSE 0 END), SUM(CASE WHEN d.win_probability_pct <= 0 THEN d.amount_cents ELSE 0 END) FROM fw_deals d WHERE d.project_id = ?1 AND d.currency = ?2 AND d.status = 'open' AND ?3 <= ?4 GROUP BY d.owner_id, m",
         p,
     )?
     for r in rs.rows {
         let oi = bucket_slot(mut owners, row_str(r, 0u64))
         let mi = bucket_slot(mut months, row_str(r, 1u64))
-        owners[oi].open_count += row_i64(r, 2u64)
-        owners[oi].open_amount_cents += row_i64(r, 3u64)
-        owners[oi].weighted_cents += row_i64(r, 4u64)
-        months[mi].open_count += row_i64(r, 2u64)
-        months[mi].open_amount_cents += row_i64(r, 3u64)
-        months[mi].weighted_cents += row_i64(r, 4u64)
+        let cnt = row_i64(r, 2u64)
+        let amt = row_i64(r, 3u64)
+        let wgt = row_i64(r, 4u64)
+        let cats = CrmForecastCategories {
+            commit_cents: row_i64(r, 5u64), best_case_cents: row_i64(r, 6u64),
+            pipeline_cents: row_i64(r, 7u64), omitted_cents: row_i64(r, 8u64),
+        }
+        add_open_bucket(mut owners[oi], cnt, amt, wgt, cats.clone())
+        add_open_bucket(mut months[mi], cnt, amt, wgt, cats)
     }
 }
 
-priv fn forecast_closed_into(mut db: bsqlite.Database, p: [bsqlite.OwnedVal], mut owners: Vec<CrmForecastBucket>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn add_closed_bucket(mut b: CrmForecastBucket, won_n: i64, won_c: i64, lost_n: i64, lost_c: i64) {
+    b.won_count += won_n
+    b.won_cents += won_c
+    b.lost_count += lost_n
+    b.categories.closed_won_cents += won_c
+    b.categories.omitted_cents += lost_c
+}
+
+priv fn forecast_closed_into(
+    mut db: bsqlite.Database, p: [bsqlite.OwnedVal], mut owners: Vec<CrmForecastBucket>, mut months: Vec<CrmForecastBucket>,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params(
-        "SELECT d.owner_id, SUM(d.status = 'won'), SUM(CASE WHEN d.status = 'won' AND d.revenue_event_id = '' THEN d.amount_cents ELSE 0 END), SUM(CASE WHEN d.status = 'won' THEN d.won_s - d.created_s ELSE 0 END), SUM(d.status = 'lost') FROM fw_deals d WHERE d.project_id = ?1 AND d.status IN ('won','lost') AND d.currency = ?2 AND (CASE WHEN d.status = 'won' THEN d.won_s ELSE d.lost_s END) BETWEEN ?3 AND ?4 GROUP BY d.owner_id",
+        "SELECT d.owner_id, CASE WHEN d.expected_close_s > 0 THEN strftime('%Y-%m', d.expected_close_s, 'unixepoch') ELSE 'unscheduled' END AS m, SUM(d.status = 'won'), SUM(CASE WHEN d.status = 'won' AND d.revenue_event_id = '' THEN d.amount_cents ELSE 0 END), SUM(CASE WHEN d.status = 'won' THEN d.won_s - d.created_s ELSE 0 END), SUM(d.status = 'lost'), SUM(CASE WHEN d.status = 'lost' THEN d.amount_cents ELSE 0 END), SUM(CASE WHEN d.status = 'won' AND d.revenue_event_id != '' THEN 1 ELSE 0 END) FROM fw_deals d WHERE d.project_id = ?1 AND d.status IN ('won','lost') AND d.currency = ?2 AND (CASE WHEN d.status = 'won' THEN d.won_s ELSE d.lost_s END) BETWEEN ?3 AND ?4 GROUP BY d.owner_id, m",
         p,
     )?
-    let linked = forecast_linked_won(mut db, p)?
+    let has_linked = false
+    for r in rs.rows {
+        if row_i64(r, 7u64) > 0i64 { has_linked = true }
+    }
+    let linked: Vec<LinkedWonSlot> = if has_linked { forecast_linked_won(mut db, p)? } else { [] }
     let cycle_sum: i64 = 0i64
     for r in rs.rows {
         let owner = row_str(r, 0u64)
+        let month = row_str(r, 1u64)
         let oi = bucket_slot(mut owners, owner.clone())
-        owners[oi].won_count = row_i64(r, 1u64)
-        owners[oi].won_cents = row_i64(r, 2u64) + linked_won_for(linked.view_of(), owner)
-        owners[oi].lost_count = row_i64(r, 4u64)
-        cycle_sum += row_i64(r, 3u64)
+        let mi = bucket_slot(mut months, month.clone())
+        let won_n = row_i64(r, 2u64)
+        let won_c = row_i64(r, 3u64) + (if has_linked { linked_won_for_slot(linked.view_of(), owner, month) } else { 0i64 })
+        let lost_n = row_i64(r, 5u64)
+        let lost_c = row_i64(r, 6u64)
+        add_closed_bucket(mut owners[oi], won_n, won_c, lost_n, lost_c)
+        add_closed_bucket(mut months[mi], won_n, won_c, lost_n, lost_c)
+        cycle_sum += row_i64(r, 4u64)
     }
     cycle_sum
 }
@@ -114,7 +170,7 @@ pub fn sales_forecast(
     let owners: Vec<CrmForecastBucket> = []
     let months: Vec<CrmForecastBucket> = []
     forecast_open_into(mut db, p.view_of(), mut owners, mut months)?
-    let cycle_sum = forecast_closed_into(mut db, p.view_of(), mut owners)?
+    let cycle_sum = forecast_closed_into(mut db, p.view_of(), mut owners, mut months)?
     owners.sort_by(cmp_bucket_key)
     months.sort_by(cmp_bucket_key)
     if !owners.is_empty() && owners[0u64].key.is_empty() { owners[0u64].key = "unassigned" }
@@ -126,12 +182,19 @@ pub fn sales_forecast(
         fc.commit_cents += b.won_cents
         fc.won_count += b.won_count
         fc.lost_count += b.lost_count
+        add_categories(mut fc.categories, b.categories)
     }
     fc.by_owner = owners
     let closed = fc.won_count + fc.lost_count
     if closed > 0i64 { fc.win_rate_pct = .Some(fc.won_count.to_f64() * 100.0 / closed.to_f64()) }
     if fc.won_count > 0i64 { fc.avg_sales_cycle_days = .Some(cycle_sum.to_f64() / fc.won_count.to_f64() / 86400.0) }
     fc
+}
+
+pub fn crm_deal_forecast(
+    mut db: bsqlite.Database, project_id: str, currency: str, from_s: i64, to_s: i64,
+) -> CrmForecast needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    sales_forecast(mut db, project_id, currency, from_s, to_s)?
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +256,7 @@ priv fn deal_input_from(proj: str, c: Option<std.json.Cursor>) -> CrmDealInput {
         owner_id: d_str(c, "owner_id", ""), amount_cents: d_i64(c, "amount_cents", 0i64), currency: d_str(c, "currency", "USD"),
         expected_close_s: d_i64(c, "expected_close_s", 0i64), next_step: d_str(c, "next_step", ""),
         next_step_due_s: d_i64(c, "next_step_due_s", 0i64), source: d_str(c, "source", ""),
+        win_probability_pct: d_i64(c, "win_probability_pct", -1i64),
     }
 }
 
@@ -235,6 +299,7 @@ priv fn apply_deal_update(
     if has_arg(c, "next_step_due_s") && d_i64(c, "next_step_due_s", -1i64) < 0i64 { fail crm_err("next_step_due_s must be >= 0") }
     if has_arg(c, "revenue_event_id") { out = link_deal_revenue(mut db, proj.clone(), did.clone(), d_str(c, "revenue_event_id", ""), now_s)? }
     if has_arg(c, "owner_id") { out = assign_deal_owner(mut db, proj.clone(), did.clone(), d_str(c, "owner_id", ""), now_s)? }
+    if has_arg(c, "win_probability_pct") { out = set_deal_win_probability(mut db, proj.clone(), did.clone(), d_i64(c, "win_probability_pct", -1i64), now_s)? }
     if has_arg(c, "next_step") || has_arg(c, "next_step_due_s") {
         let step = if has_arg(c, "next_step") { d_str(c, "next_step", "") } else { out.next_step.clone() }
         out = set_deal_next_step(mut db, proj, did, step, d_i64(c, "next_step_due_s", out.next_step_due_s), now_s)?
@@ -263,6 +328,10 @@ priv fn sales_read_body(
     if p == "/api/crm/forecast" {
         let to_s = sales_arg_i64(req, c, "to_s", now_s)
         return .Some(std.json.encode(sales_forecast(mut db, proj, sales_arg(req, c, "currency", "USD"), sales_arg_i64(req, c, "from_s", to_s - FORECAST_DEFAULT_WINDOW_S), to_s)?))
+    }
+    if p == "/api/crm/deals/forecast" {
+        let to_s = sales_arg_i64(req, c, "to_s", now_s)
+        return .Some(std.json.encode(crm_deal_forecast(mut db, proj, sales_arg(req, c, "currency", "USD"), sales_arg_i64(req, c, "from_s", to_s - FORECAST_DEFAULT_WINDOW_S), to_s)?))
     }
     .None
 }

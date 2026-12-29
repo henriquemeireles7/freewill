@@ -88,6 +88,9 @@ pub fn crm_is_http_write_path(path: str) -> bool {
         | "/api/crm/deals/reopen"
         | "/api/crm/deals/update"
         | "/api/crm/leads/convert"
+        | "/api/crm/leads/rules"
+        | "/api/crm/leads/score"
+        | "/api/crm/leads/assign"
         | "/api/crm/tickets"
         | "/api/crm/tickets/update"
         | "/api/crm/tickets/approve"
@@ -362,6 +365,15 @@ priv fn route_crm_feedback_ref_content(
     .None
 }
 
+priv fn route_crm_leads_or_sales(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, proj: str, req: HttpRequest, c: Option<std.json.Cursor>, now_s: i64,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if crm_is_scoring_path(req.path) {
+        return route_crm_scoring(mut ops_db, mut crm_db, proj, req, c, now_s)
+    }
+    route_crm_sales(mut ops_db, mut crm_db, proj, req, c, now_s)
+}
+
 priv fn crm_dispatch_http(
     mut ops_db: bsqlite.Database,
     mut crm_db: bsqlite.Database,
@@ -384,7 +396,7 @@ priv fn crm_dispatch_http(
         } else {
             route_crm_contacts(mut crm_db, proj, req, c, now_s)
         }
-        'd' | 'l' | 'p' => route_crm_sales(mut ops_db, mut crm_db, proj, req, c, now_s)
+        'd' | 'l' | 'p' => route_crm_leads_or_sales(mut ops_db, mut crm_db, proj, req, c, now_s)
         'f' => if p.starts_with("/api/crm/fields") {
             route_crm_accounts(mut ops_db, mut crm_db, proj, req, c, now_s)
         } else if p == "/api/crm/forecast" {
@@ -448,6 +460,7 @@ pub fn push_tools_crm(mut tools: Vec<bloodkit.mcp.McpTool>) {
     push_tools_crm_sales(mut tools)
     push_tools_crm_support(mut tools)
     push_tools_crm_kb(mut tools)
+    push_tools_crm_scoring(mut tools)
     add_mcp_tool(mut tools, "freewill.crm_queue_content", "Queue outbound channel content into pending_approval with Four-Stops gate", r#"{"type":"object","properties":{"project_id":{"type":"string"},"channel":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"scheduled_s":{"type":"integer"}},"required":["project_id","channel","title"]}"#, true)
 }
 
@@ -538,6 +551,18 @@ priv fn dispatch_mcp_crm_core(
     } catch { CrmError { message, .. } => .Some((false, message)), e => .Some((false, "${e}")) }
 }
 
+priv fn dispatch_mcp_crm_leads(
+    mut ops_db: bsqlite.Database, mut crm_db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, now_s: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if name == "freewill.crm_lead_score" || name == "freewill.crm_lead_assign" {
+        return dispatch_mcp_crm_scoring(mut ops_db, mut crm_db, name, args, now_s)
+    }
+    if name.starts_with("freewill.crm_lead") {
+        return dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s)
+    }
+    dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s)
+}
+
 pub fn dispatch_mcp_crm(
     mut ops_db: bsqlite.Database,
     mut crm_db: bsqlite.Database,
@@ -552,8 +577,9 @@ pub fn dispatch_mcp_crm(
         'd' | 'p' => dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s)
         'f' => if name == "freewill.crm_forecast" { dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_accounts(mut ops_db, mut crm_db, name, args, now_s) }
         'k' => dispatch_mcp_crm_kb(mut ops_db, mut crm_db, name, args, now_s)
-        'l' => if name.starts_with("freewill.crm_lead") { dispatch_mcp_crm_sales(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s) }
+        'l' => dispatch_mcp_crm_leads(mut ops_db, mut crm_db, name, args, now_s)
         'm' => dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s)
+        's' => dispatch_mcp_crm_scoring(mut ops_db, mut crm_db, name, args, now_s)
         't' => if name.starts_with("freewill.crm_ticket") { dispatch_mcp_crm_support(mut ops_db, mut crm_db, name, args, now_s) } else { dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s) }
         _ => dispatch_mcp_crm_core(mut ops_db, mut crm_db, name, args, now_s)
     }

@@ -1,0 +1,645 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 8 (Salesforce): Rules-Based Lead Scoring & Round-Robin Owner Routing
+// ---------------------------------------------------------------------------
+
+const SCORE_RULE_COLS: str = "id, project_id, name, field, op, value, points, active, created_at, updated_at"
+const SCORE_POINTS_MIN: i64 = -100i64
+const SCORE_POINTS_MAX: i64 = 100i64
+const SCORE_BATCH_MAX: i64 = 2000i64
+
+@derive(std.Json, Eq, Show)
+pub struct CrmScoreRule {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub field: str
+    pub op: str
+    pub value: str = ""
+    pub points: i64 = 0i64
+    pub active: bool = true
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub struct CrmScoreRuleInput {
+    pub project_id: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    pub field: str = ""
+    pub op: str = ""
+    pub value: str = ""
+    pub points: i64 = 0i64
+    pub active: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmScoreBreakdownItem {
+    pub rule_id: str
+    pub name: str
+    pub field: str
+    pub points: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmLeadScore {
+    pub project_id: str
+    pub contact_id: str
+    pub score: i64 = 0i64
+    pub breakdown: Vec<CrmScoreBreakdownItem> = []
+    pub computed_at: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmLeadScoreRow {
+    pub project_id: str
+    pub contact_id: str
+    pub full_name: str = ""
+    pub email_norm: str = ""
+    pub lifecycle_stage: str = "lead"
+    pub ltv_cents: i64 = 0i64
+    pub score: i64 = 0i64
+    pub breakdown_json: str = "[]"
+    pub computed_at: i64 = 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Schema Migration (crm.db)
+// ---------------------------------------------------------------------------
+
+pub fn init_crm_scoring_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_score_rules','fw_lead_scores','fw_routing_cursors','fw_owners','idx_crm_score_rules_proj','idx_crm_lead_scores_rank','idx_crm_owners_pool','idx_crm_deals_forecast')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 8i64 {
+        return
+    }
+    let ddl = """
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS fw_score_rules (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            field TEXT NOT NULL,
+            op TEXT NOT NULL,
+            value TEXT NOT NULL DEFAULT '',
+            points INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_score_rules_proj ON fw_score_rules(project_id, active, id);
+
+        CREATE TABLE IF NOT EXISTS fw_lead_scores (
+            project_id TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            score INTEGER NOT NULL DEFAULT 0,
+            breakdown_json TEXT NOT NULL DEFAULT '[]',
+            computed_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, contact_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_lead_scores_rank ON fw_lead_scores(project_id, score DESC, contact_id ASC);
+
+        CREATE TABLE IF NOT EXISTS fw_routing_cursors (
+            project_id TEXT NOT NULL,
+            pool_key TEXT NOT NULL,
+            last_owner_id TEXT NOT NULL DEFAULT '',
+            assigned_count INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, pool_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS fw_owners (
+            project_id TEXT NOT NULL,
+            pool_key TEXT NOT NULL DEFAULT 'default',
+            owner_id TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (project_id, pool_key, owner_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_crm_owners_pool ON fw_owners(project_id, pool_key, active, owner_id);
+        CREATE INDEX IF NOT EXISTS idx_crm_deals_forecast ON fw_deals(project_id, currency, status);
+        COMMIT;
+    """
+    let _ = db.exec(ddl)?
+}
+
+// ---------------------------------------------------------------------------
+// Validation Helpers
+// ---------------------------------------------------------------------------
+
+pub fn crm_validate_score_field(raw: str) -> str fails { CrmError } {
+    let f = ascii_lower(raw.trim())
+    match f {
+        "stage" | "tag" | "source" | "ltv_cents" | "has_account" => return f
+        _ => {}
+    }
+    if f.starts_with("custom:") {
+        let key = crm_norm_field_key(f[7u64..f.len()].clone())?
+        return "custom:${key}"
+    }
+    fail crm_err("invalid score rule field (expected stage|tag|source|ltv_cents|has_account|custom:<key>)")
+}
+
+pub fn crm_validate_score_op(raw: str) -> str fails { CrmError } {
+    let op = ascii_lower(raw.trim())
+    match op {
+        "eq" | "contains" | "gte" | "exists" => op
+        _ => fail crm_err("invalid score rule op (expected eq|contains|gte|exists)")
+    }
+}
+
+priv fn score_parse_i64(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn score_parse_f64(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn validate_rule_value(field: str, op: str, val: str) fails { CrmError } {
+    if op == "exists" { return }
+    if field == "ltv_cents" && (op == "eq" || op == "gte") {
+        if score_parse_i64(val) is .None { fail crm_err("ltv_cents ${op} rule requires an integer value") }
+    } else if op == "gte" {
+        if !field.starts_with("custom:") { fail crm_err("op gte requires ltv_cents or custom:<key>") }
+        if score_parse_f64(val) is .None { fail crm_err("gte rule requires a numeric value") }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Score Rule CRUD
+// ---------------------------------------------------------------------------
+
+priv fn score_rule_from_row(r: bsqlite.OutRow) -> CrmScoreRule {
+    CrmScoreRule {
+        id: row_str(r, 0u64), project_id: row_str(r, 1u64), name: row_str(r, 2u64),
+        field: row_str(r, 3u64), op: row_str(r, 4u64), value: row_str(r, 5u64),
+        points: row_i64(r, 6u64), active: row_i64(r, 7u64) == 1i64,
+        created_at: row_i64(r, 8u64), updated_at: row_i64(r, 9u64),
+    }
+}
+
+priv fn resolve_rule_id_and_created(
+    mut db: bsqlite.Database, proj: str, req_id: str, name: str, now_s: i64,
+) -> (str, i64, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let cid = crm_clean_text(req_id, 128u64)
+    if !cid.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(cid.clone())]
+        let rs = db.query_params("SELECT project_id, created_at FROM fw_score_rules WHERE id = ?1 LIMIT 1", p.view_of())?
+        if rs.rows.is_empty() { return (cid, now_s, true) }
+        if row_str(rs.rows[0u64], 0u64) != proj { fail crm_err_code(404u16, "score rule not found for project") }
+        return (cid, row_i64(rs.rows[0u64], 1u64), false)
+    }
+    let np: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(name)]
+    let by_name = db.query_params("SELECT id, created_at FROM fw_score_rules WHERE project_id = ?1 AND name = ?2 LIMIT 1", np.view_of())?
+    if !by_name.rows.is_empty() {
+        return (row_str(by_name.rows[0u64], 0u64), row_i64(by_name.rows[0u64], 1u64), false)
+    }
+    (make_id("scr"), now_s, true)
+}
+
+pub fn crm_score_rule_upsert(
+    mut db: bsqlite.Database, inp: CrmScoreRuleInput, now_s: i64,
+) -> CrmScoreRule needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
+    let proj = inp.project_id.trim()
+    validate_crm_project(proj)?
+    let name = crm_clean_text(inp.name, 120u64)
+    if name.is_empty() { fail crm_err("score rule name is required") }
+    let field = crm_validate_score_field(inp.field)?
+    let op = crm_validate_score_op(inp.op)?
+    if inp.points < SCORE_POINTS_MIN || inp.points > SCORE_POINTS_MAX {
+        fail crm_err("points must be between -100 and 100")
+    }
+    let val = crm_clean_text(inp.value, 256u64)
+    validate_rule_value(field.clone(), op.clone(), val.clone())?
+    let (id, created_at, is_new) = resolve_rule_id_and_created(mut db, proj.clone(), inp.id, name.clone(), now_s)?
+    let rule = CrmScoreRule {
+        id: id, project_id: proj, name: name, field: field, op: op, value: val,
+        points: inp.points, active: inp.active, created_at: created_at, updated_at: now_s,
+    }
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(rule.id.clone()), sql_text(rule.project_id.clone()), sql_text(rule.name.clone()),
+        sql_text(rule.field.clone()), sql_text(rule.op.clone()), sql_text(rule.value.clone()),
+        sql_int(rule.points), sql_int(if rule.active { 1i64 } else { 0i64 }),
+        sql_int(rule.created_at), sql_int(rule.updated_at),
+    ]
+    let sql = if is_new {
+        "INSERT INTO fw_score_rules (${SCORE_RULE_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+    } else {
+        "UPDATE fw_score_rules SET name=?3, field=?4, op=?5, value=?6, points=?7, active=?8, updated_at=?10 WHERE project_id=?2 AND id=?1"
+    }
+    let _ = db.exec_params(sql, p.view_of())?
+    rule
+}
+
+pub fn crm_score_rule_list(
+    mut db: bsqlite.Database, project_id: str, active_only: bool,
+) -> Vec<CrmScoreRule> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
+    let sql = if active_only {
+        "SELECT ${SCORE_RULE_COLS} FROM fw_score_rules WHERE project_id = ?1 AND active = 1 ORDER BY id ASC"
+    } else {
+        "SELECT ${SCORE_RULE_COLS} FROM fw_score_rules WHERE project_id = ?1 ORDER BY id ASC"
+    }
+    let rs = db.query_params(sql, p.view_of())?
+    let out: Vec<CrmScoreRule> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(score_rule_from_row(r)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Lead Score Evaluation (Compiled Rules + Batch Upsert)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv enum ScoreFieldKind { Stage, Tag, Source, LtvCents, HasAccount, Custom }
+
+@derive(Eq)
+priv enum ScoreOpKind { Eq, Contains, Gte, Exists }
+
+priv struct CompiledRule {
+    id: str
+    name: str
+    field_raw: str
+    field_kind: ScoreFieldKind
+    custom_key: str
+    op_kind: ScoreOpKind
+    val_lower: str
+    val_i64: i64
+    val_i64_ok: bool
+    val_f64: f64
+    val_f64_ok: bool
+    val_bool: bool
+    val_bool_ok: bool
+    points: i64
+    item_json: str
+}
+
+priv struct LeadRowSlim {
+    id: str
+    lifecycle_stage: str
+    ltv_cents: i64
+    tags_csv: str
+}
+
+priv struct RuleNeeds {
+    sources: bool = false
+    accounts: bool = false
+    custom: bool = false
+}
+
+priv struct ProjectEvalCache {
+    sources: Map<str, str>
+    accounts: Set<str>
+    custom: Map<str, str>
+}
+
+priv fn parse_field_kind(f: str) -> (ScoreFieldKind, str) {
+    match f {
+        "stage" => (.Stage, "")
+        "tag" => (.Tag, "")
+        "source" => (.Source, "")
+        "ltv_cents" => (.LtvCents, "")
+        "has_account" => (.HasAccount, "")
+        _ => (.Custom, if f.starts_with("custom:") { f[7u64..f.len()].clone() } else { "" })
+    }
+}
+
+priv fn parse_op_kind(op: str) -> ScoreOpKind {
+    match op {
+        "eq" => .Eq
+        "contains" => .Contains
+        "gte" => .Gte
+        _ => .Exists
+    }
+}
+
+priv fn parse_bool_val(v: str) -> (bool, bool) {
+    if v == "true" || v == "1" || v == "yes" { return (true, true) }
+    if v == "false" || v == "0" || v == "no" { return (false, true) }
+    (false, false)
+}
+
+priv fn compile_score_rules(rules: [CrmScoreRule]) -> (Vec<CompiledRule>, RuleNeeds) {
+    let out: Vec<CompiledRule> = Vec.with_capacity(rules.len())
+    let nf = RuleNeeds {}
+    for r in rules {
+        let (fk, ckey) = parse_field_kind(r.field)
+        match fk {
+            .Source => { nf.sources = true }
+            .HasAccount => { nf.accounts = true }
+            .Custom => { nf.custom = true }
+            _ => {}
+        }
+        let vl = ascii_lower(r.value.trim())
+        let vi = score_parse_i64(vl)
+        let vf = score_parse_f64(vl)
+        let (vb, vb_ok) = parse_bool_val(vl)
+        let item_js = std.json.encode(CrmScoreBreakdownItem {
+            rule_id: r.id.clone(), name: r.name.clone(), field: r.field.clone(), points: r.points,
+        })
+        out.push(CompiledRule {
+            id: r.id.clone(), name: r.name.clone(), field_raw: r.field.clone(), field_kind: fk,
+            custom_key: ckey, op_kind: parse_op_kind(r.op), val_lower: vl,
+            val_i64: vi ?? 0i64, val_i64_ok: vi is .Some(_),
+            val_f64: vf ?? 0.0, val_f64_ok: vf is .Some(_),
+            val_bool: vb, val_bool_ok: vb_ok, points: r.points, item_json: item_js,
+        })
+    }
+    (out, nf)
+}
+
+priv fn match_text_compiled(actual_raw: str, op: ScoreOpKind, target: str) -> bool {
+    let actual = ascii_lower(actual_raw.trim())
+    match op {
+        .Exists => !actual.is_empty()
+        .Eq => !target.is_empty() && actual == target
+        .Contains => !target.is_empty() && actual.contains(target)
+        .Gte => false
+    }
+}
+
+priv fn match_tag_compiled(tags_csv: str, op: ScoreOpKind, target: str) -> bool {
+    if op == .Exists { return !tags_csv.trim().is_empty() }
+    if target.is_empty() { return false }
+    for part in tags_csv.split(",") {
+        let t = ascii_lower(part.trim())
+        if t.is_empty() { continue }
+        if op == .Eq && t == target { return true }
+        if op == .Contains && t.contains(target) { return true }
+    }
+    false
+}
+
+priv fn match_source_compiled(joined: str, op: ScoreOpKind, target: str) -> bool {
+    if op == .Exists { return !joined.is_empty() }
+    for src in joined.split("\n") {
+        if match_text_compiled(src, op, target) { return true }
+    }
+    false
+}
+
+priv fn match_ltv_compiled(ltv: i64, r: CompiledRule) -> bool {
+    match r.op_kind {
+        .Exists => ltv > 0i64
+        .Contains => !r.val_lower.is_empty() && std.text.show(ltv).contains(r.val_lower)
+        .Eq => r.val_i64_ok && ltv == r.val_i64
+        .Gte => r.val_i64_ok && ltv >= r.val_i64
+    }
+}
+
+priv fn match_account_compiled(has_acc: bool, r: CompiledRule) -> bool {
+    match r.op_kind {
+        .Exists => has_acc
+        .Eq => r.val_bool_ok && has_acc == r.val_bool
+        .Contains => !r.val_lower.is_empty() && (if has_acc { "true" } else { "false" }).contains(r.val_lower)
+        .Gte => false
+    }
+}
+
+priv fn match_custom_compiled(val: str, r: CompiledRule) -> bool {
+    if val.trim().is_empty() { return false }
+    if r.op_kind == .Gte {
+        if !r.val_f64_ok { return false }
+        let .Some(a) = score_parse_f64(val) else { return false }
+        return a >= r.val_f64
+    }
+    match_text_compiled(val, r.op_kind, r.val_lower)
+}
+
+priv fn eval_compiled_rule(row: LeadRowSlim, cache: ProjectEvalCache, r: CompiledRule) -> bool {
+    match r.field_kind {
+        .Stage => match_text_compiled(row.lifecycle_stage, r.op_kind, r.val_lower)
+        .Tag => match_tag_compiled(row.tags_csv, r.op_kind, r.val_lower)
+        .LtvCents => match_ltv_compiled(row.ltv_cents, r)
+        .HasAccount => match_account_compiled(cache.accounts.contains(row.id), r)
+        .Source => match cache.sources.get_view(row.id) {
+            .Some(joined) => match_source_compiled(joined, r.op_kind, r.val_lower)
+            .None => false
+        }
+        .Custom => match cache.custom.get_view("${row.id}\n${r.custom_key}") {
+            .Some(val) => match_custom_compiled(val, r)
+            .None => false
+        }
+    }
+}
+
+priv fn eval_compiled_contact(
+    proj: str, row: LeadRowSlim, cache: ProjectEvalCache, rules: [CompiledRule], now_s: i64,
+) -> (CrmLeadScore, str) {
+    let total: i64 = 0i64
+    let items: Vec<CrmScoreBreakdownItem> = []
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    buf.push_byte('[')
+    for r in rules {
+        if eval_compiled_rule(row, cache, r) {
+            if !items.is_empty() { buf.push_byte(',') }
+            buf.push_str(r.item_json)
+            total += r.points
+            items.push(CrmScoreBreakdownItem {
+                rule_id: r.id.clone(), name: r.name.clone(), field: r.field_raw.clone(), points: r.points,
+            })
+        }
+    }
+    buf.push_byte(']')
+    let ls = CrmLeadScore {
+        project_id: proj.clone(), contact_id: row.id.clone(),
+        score: total, breakdown: items, computed_at: now_s,
+    }
+    (ls, std.bytes.Bytes.into_str_lossy(move buf))
+}
+
+priv fn load_single_eval_cache(
+    mut db: bsqlite.Database, proj: str, cid: str, needs_f: RuleNeeds,
+) -> ProjectEvalCache needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid.clone())]
+    let sources = Map.new<str, str>()
+    if needs_f.sources {
+        let ars = db.query_params("SELECT utm_source FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2 AND utm_source <> ''", p.view_of())?
+        let joined = ""
+        for r in ars.rows {
+            let s = row_str(r, 0u64)
+            joined = if joined.is_empty() { s } else { "${joined}\n${s}" }
+        }
+        if !joined.is_empty() { sources.insert(cid.clone(), joined) }
+    }
+    let accounts = Set.new<str>()
+    if needs_f.accounts {
+        let acc_rs = db.query_params("SELECT 1 FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2 LIMIT 1", p.view_of())?
+        if !acc_rs.rows.is_empty() { let _ = accounts.insert(cid.clone()) }
+    }
+    let custom = Map.new<str, str>()
+    if needs_f.custom {
+        let cf_rs = db.query_params("SELECT key, value_text FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?
+        for r in cf_rs.rows { custom.insert("${cid}\n${row_str(r, 0u64)}", row_str(r, 1u64)) }
+    }
+    ProjectEvalCache { sources: sources, accounts: accounts, custom: custom }
+}
+
+priv fn load_project_eval_cache(
+    mut db: bsqlite.Database, proj: str, needs_f: RuleNeeds,
+) -> ProjectEvalCache needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
+    let sources = Map.new<str, str>()
+    if needs_f.sources {
+        let ars = db.query_params("SELECT contact_id, utm_source FROM fw_attributions WHERE project_id = ?1 AND utm_source <> ''", p.view_of())?
+        for r in ars.rows {
+            let cid = row_str(r, 0u64)
+            let src = row_str(r, 1u64)
+            let next_v = match sources.get_view(cid) {
+                .Some(prev) => "${prev}\n${src}"
+                .None => src
+            }
+            sources.insert(cid, next_v)
+        }
+    }
+    let accounts = Set.new<str>()
+    if needs_f.accounts {
+        let acc_rs = db.query_params("SELECT DISTINCT contact_id FROM fw_contact_accounts WHERE project_id = ?1", p.view_of())?
+        for r in acc_rs.rows { let _ = accounts.insert(row_str(r, 0u64)) }
+    }
+    let custom = Map.new<str, str>()
+    if needs_f.custom {
+        let cf_rs = db.query_params("SELECT record_id, key, value_text FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact'", p.view_of())?
+        for r in cf_rs.rows { custom.insert("${row_str(r, 0u64)}\n${row_str(r, 1u64)}", row_str(r, 2u64)) }
+    }
+    ProjectEvalCache { sources: sources, accounts: accounts, custom: custom }
+}
+
+priv fn persist_lead_score(mut db: bsqlite.Database, ls: CrmLeadScore, bjson: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(ls.project_id.clone()), sql_text(ls.contact_id.clone()),
+        sql_int(ls.score), sql_text(bjson), sql_int(ls.computed_at),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_lead_scores (project_id, contact_id, score, breakdown_json, computed_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project_id, contact_id) DO UPDATE SET score=excluded.score, breakdown_json=excluded.breakdown_json, computed_at=excluded.computed_at",
+        p.view_of(),
+    )?
+}
+
+priv fn upsert_score_chunk(
+    mut db: bsqlite.Database, items: [CrmLeadScore], jsons: [str], from: u64, to: u64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = to - from
+    let sql = std.bytes.Bytes.with_capacity(180u64 + n * 24u64)
+    sql.push_str("INSERT INTO fw_lead_scores (project_id, contact_id, score, breakdown_json, computed_at) VALUES ")
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(n * 5u64)
+    let k: u64 = 0u64
+    while k < n {
+        if k > 0u64 { sql.push_byte(',') }
+        let base = (k * 5u64).to_i64()
+        sql.push_str("(?${base + 1i64},?${base + 2i64},?${base + 3i64},?${base + 4i64},?${base + 5i64})")
+        let ls = items[from + k]
+        params.push(sql_text(ls.project_id.clone()))
+        params.push(sql_text(ls.contact_id.clone()))
+        params.push(sql_int(ls.score))
+        params.push(sql_text(jsons[from + k].clone()))
+        params.push(sql_int(ls.computed_at))
+        k += 1u64
+    }
+    sql.push_str(" ON CONFLICT(project_id, contact_id) DO UPDATE SET score=excluded.score, breakdown_json=excluded.breakdown_json, computed_at=excluded.computed_at")
+    let _ = db.exec_params(std.bytes.Bytes.into_str_lossy(move sql), params.view_of())?
+}
+
+priv fn persist_lead_scores_batch(mut db: bsqlite.Database, items: [CrmLeadScore], jsons: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if items.is_empty() { return }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        let pos: u64 = 0u64
+        while pos < items.len() {
+            let end = if pos + 40u64 < items.len() { pos + 40u64 } else { items.len() }
+            upsert_score_chunk(mut db, items, jsons, pos, end)?
+            pos = end
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+}
+
+pub fn crm_lead_score_compute(
+    mut db: bsqlite.Database, project_id: str, contact_id: str, now_s: i64,
+) -> CrmLeadScore needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let c = get_contact(mut db, project_id, contact_id)?
+    let rules = crm_score_rule_list(mut db, c.project_id.clone(), true)?
+    let (compiled, nf) = compile_score_rules(rules.view_of())
+    let cache = load_single_eval_cache(mut db, c.project_id.clone(), c.id.clone(), nf)?
+    let slim = LeadRowSlim { id: c.id.clone(), lifecycle_stage: c.lifecycle_stage.clone(), ltv_cents: c.ltv_cents, tags_csv: c.tags_csv.clone() }
+    let (ls, bjson) = eval_compiled_contact(c.project_id, slim, cache, compiled.view_of(), now_s)
+    persist_lead_score(mut db, ls.clone(), bjson)?
+    ls
+}
+
+priv fn cmp_lead_score_desc(a: CrmLeadScore, b: CrmLeadScore) -> std.Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.contact_id < b.contact_id { .Less } else if a.contact_id > b.contact_id { .Greater } else { .Equal }
+}
+
+pub fn crm_lead_score_batch(
+    mut db: bsqlite.Database, project_id: str, stage_raw: str, limit: i64, now_s: i64,
+) -> Vec<CrmLeadScore> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let stage = if stage_raw.trim().is_empty() { "" } else { lifecycle_stage_str(parse_lifecycle_stage(stage_raw)?) }
+    let lim = if limit <= 0i64 { 100i64 } else if limit > SCORE_BATCH_MAX { SCORE_BATCH_MAX } else { limit }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(stage), sql_int(lim)]
+    let rs = db.query_params(
+        "SELECT id, lifecycle_stage, ltv_cents, tags_csv FROM fw_contacts WHERE project_id = ?1 AND (?2 = '' OR lifecycle_stage = ?2) ORDER BY created_s DESC, id ASC LIMIT ?3",
+        p.view_of(),
+    )?
+    let rules = crm_score_rule_list(mut db, proj.clone(), true)?
+    let (compiled, nf) = compile_score_rules(rules.view_of())
+    let cache = load_project_eval_cache(mut db, proj.clone(), nf)?
+    let out: Vec<CrmLeadScore> = Vec.with_capacity(rs.rows.len())
+    let jsons: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        let slim = LeadRowSlim { id: row_str(r, 0u64), lifecycle_stage: row_str(r, 1u64), ltv_cents: row_i64(r, 2u64), tags_csv: row_str(r, 3u64) }
+        let (ls, bjson) = eval_compiled_contact(proj.clone(), slim, cache, compiled.view_of(), now_s)
+        out.push(ls)
+        jsons.push(bjson)
+    }
+    persist_lead_scores_batch(mut db, out.view_of(), jsons.view_of())?
+    out.sort_by(cmp_lead_score_desc)
+    out
+}
+
+pub fn crm_lead_scores_list(
+    mut db: bsqlite.Database, project_id: str, min_score: Option<i64>, limit: i64,
+) -> Vec<CrmLeadScoreRow> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    let proj = project_id.trim()
+    validate_crm_project(proj)?
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 500i64 { 500i64 } else { limit }
+    let has_min = if min_score is .Some(_) { 1i64 } else { 0i64 }
+    let min_val = min_score ?? 0i64
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(has_min), sql_int(min_val), sql_int(lim)]
+    let rs = db.query_params(
+        "SELECT s.project_id, s.contact_id, COALESCE(c.full_name, ''), COALESCE(c.email_norm, ''), COALESCE(c.lifecycle_stage, ''), COALESCE(c.ltv_cents, 0), s.score, s.breakdown_json, s.computed_at FROM fw_lead_scores s LEFT JOIN fw_contacts c ON c.project_id = s.project_id AND c.id = s.contact_id WHERE s.project_id = ?1 AND (?2 = 0 OR s.score >= ?3) ORDER BY s.score DESC, s.contact_id ASC LIMIT ?4",
+        p.view_of(),
+    )?
+    let out: Vec<CrmLeadScoreRow> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(CrmLeadScoreRow {
+            project_id: row_str(r, 0u64), contact_id: row_str(r, 1u64), full_name: row_str(r, 2u64),
+            email_norm: row_str(r, 3u64), lifecycle_stage: row_str(r, 4u64), ltv_cents: row_i64(r, 5u64),
+            score: row_i64(r, 6u64), breakdown_json: row_str(r, 7u64), computed_at: row_i64(r, 8u64),
+        })
+    }
+    out
+}
+
+pub fn forget_contact_lead_scores(
+    mut db: bsqlite.Database, project_id: str, contact_id: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
+    db.exec_params("DELETE FROM fw_lead_scores WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+}
