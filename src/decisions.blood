@@ -250,13 +250,20 @@ priv fn compute_shadow_and_uncertainty(
         let sc = score_option_with_rules(opt, rules.view_of(), recommended_id)
         if sc > best { best = sc; pred = opt.id.clone() }
     }
-    let agr_rs = dec_db_query(
+    let agr_dec = dec_db_query(
         mut db,
-        "SELECT COUNT(*), COALESCE(SUM(shadow_agreed), 0) FROM fw_decisions WHERE app_id = ?1 AND bucket = ?2 AND status IN ('decided', 'auto_decided')",
+        "SELECT COUNT(*), COALESCE(SUM(shadow_agreed), 0) FROM fw_decisions WHERE status = 'decided' AND app_id = ?1 AND bucket = ?2",
         rp.view_of(),
     )?
-    let decided_n = if agr_rs.rows.is_empty() { 0i64 } else { row_i64(agr_rs.rows[0u64], 0u64) }
-    let agreed_n = if agr_rs.rows.is_empty() { 0i64 } else { row_i64(agr_rs.rows[0u64], 1u64) }
+    let agr_auto = dec_db_query(
+        mut db,
+        "SELECT COUNT(*), COALESCE(SUM(shadow_agreed), 0) FROM fw_decisions WHERE status = 'auto_decided' AND app_id = ?1 AND bucket = ?2",
+        rp.view_of(),
+    )?
+    let decided_n = (if agr_dec.rows.is_empty() { 0i64 } else { row_i64(agr_dec.rows[0u64], 0u64) })
+        + (if agr_auto.rows.is_empty() { 0i64 } else { row_i64(agr_auto.rows[0u64], 0u64) })
+    let agreed_n = (if agr_dec.rows.is_empty() { 0i64 } else { row_i64(agr_dec.rows[0u64], 1u64) })
+        + (if agr_auto.rows.is_empty() { 0i64 } else { row_i64(agr_auto.rows[0u64], 1u64) })
     let agr = if decided_n > 0i64 { agreed_n.to_f64() / decided_n.to_f64() } else { 0.5 }
     let raw_unc = (1.0 / (1.0 + 0.35 * rules.len().to_f64())) * (1.0 - 0.5 * agr)
     (pred, round4(std.f64.clamp(raw_unc, 0.05, 1.0)))

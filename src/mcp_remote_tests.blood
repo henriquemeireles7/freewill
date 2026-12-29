@@ -487,7 +487,7 @@ test "sec-33: a v5 ops store upgrades to v7 with the token and audit tables, ide
         let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fw_mcp_tokens','fw_mcp_audit','idx_fw_mcp_tokens_digest')")?
         assert row_i64(rs.rows[0u64], 0u64) == 3i64
         let uv = db.query("PRAGMA user_version")?
-        assert row_i64(uv.rows[0u64], 0u64) == 9i64
+        assert row_i64(uv.rows[0u64], 0u64) == 8i64
     }
 }
 
@@ -724,65 +724,5 @@ test "sec-39 bench: mcp_rate_check hot path (same-token, 32-token interleaved, 4
         let d_ns = remote_bench_median(mut deny_runs)
         std.sys.Stdio.eprintln("mcp_rate_bench same_ns=${round4(s_ns)} multi_ns=${round4(m_ns)} deny429_ns=${round4(d_ns)}")
         assert s_ns > 0.0 && m_ns > 0.0 && d_ns > 0.0
-    }
-}
-
-test "sec-40: bloodkit.mcp HTTP transport parity (headers, -32602 id echo, 202 bad notification, 415/400/413)" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        assert bloodkit.mcp.parse_bearer_token("Bearer fwm_abc123") == .Some("fwm_abc123")
-        assert bloodkit.mcp.parse_bearer_token("bearer fwm_abc123") == .Some("fwm_abc123")
-        assert bloodkit.mcp.parse_bearer_token("Basic abc") is .None && bloodkit.mcp.parse_bearer_token("Bearer bad token") is .None
-        assert bloodkit.mcp.is_json_content_type("APPLICATION/JSON; charset=utf-8") && !bloodkit.mcp.is_json_content_type("application/json-evil")
-        assert bloodkit.mcp.validate_mcp_protocol_version("") && bloodkit.mcp.validate_mcp_protocol_version("2025-06-18")
-        assert bloodkit.mcp.validate_mcp_protocol_version("2025-03-26") && bloodkit.mcp.validate_mcp_protocol_version("2024-11-05")
-        assert !bloodkit.mcp.validate_mcp_protocol_version("1999-01-01")
-        let allowed: Vec<str> = ["https://claude.ai"]
-        assert bloodkit.mcp.is_allowed_mcp_origin("", allowed.view_of()) && bloodkit.mcp.is_allowed_mcp_origin("HTTPS://Claude.AI", allowed.view_of())
-        assert !bloodkit.mcp.is_allowed_mcp_origin("https://evil.example", allowed.view_of())
-        let ctl_orig: Vec<str> = ["http://localhost:6274\r\n"]
-        assert !bloodkit.mcp.is_allowed_mcp_origin("http://localhost:6274\r\n", ctl_orig.view_of())
-
-        let db = open_store(":memory:")?
-        defer bsqlite.Database.close(move db)
-        let crm_db = open_crm_store(":memory:")?
-        defer bsqlite.Database.close(move crm_db)
-        let cache = ServerCache {}
-        let now = now_ms()
-        let (_info, tok) = create_mcp_token(mut db, "bk", "crm:read", "eddy", 30i64, now / 1000i64)?
-
-        let ping = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, mcp_rpc_req(11i64, "ping")), now)
-        assert ping.status == 200u16 && ping.cache == "no-store" && ping.extra_headers.contains("MCP-Protocol-Version: 2025-06-18\r\n")
-        assert http_wire_headers(ping).contains("Cache-Control: no-store\r\n")
-
-        let ct_ok = mcp_http_req(tok, mcp_rpc_req(12i64, "ping"))
-        ct_ok.content_type = "APPLICATION/JSON; charset=utf-8"
-        assert route_http_cached_with_crm(mut db, mut crm_db, mut cache, ct_ok, now).status == 200u16
-        let ct_bad = mcp_http_req(tok, mcp_rpc_req(13i64, "ping"))
-        ct_bad.content_type = "application/json-evil"
-        let r_415 = route_http_cached_with_crm(mut db, mut crm_db, mut cache, ct_bad, now)
-        assert r_415.status == 415u16 && r_415.status_text == "Unsupported Media Type"
-
-        let bad_args = "{\"jsonrpc\":\"2.0\",\"id\":\"req-42\",\"method\":\"tools/call\",\"params\":{\"name\":\"freewill_crm_lookup_contact\",\"arguments\":\"not-an-object\"}}"
-        let r_32602 = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, bad_args), now)
-        assert r_32602.status == 400u16 && r_32602.body.contains("\"id\":\"req-42\"") && r_32602.body.contains("-32602") && r_32602.extra_headers.contains("MCP-Protocol-Version: 2025-06-18\r\n")
-
-        let bad_note = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"freewill_crm_lookup_contact\",\"arguments\":42}}"
-        let r_note = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, bad_note), now)
-        assert r_note.status == 202u16 && r_note.status_text == "Accepted" && r_note.body.is_empty()
-
-        let init_25 = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}"
-        let r_init = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, init_25), now)
-        assert r_init.status == 200u16 && r_init.body.contains("\"protocolVersion\":\"2025-03-26\"") && r_init.extra_headers.contains("MCP-Protocol-Version: 2025-03-26\r\n")
-
-        let r_unk = route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, mcp_rpc_req(15i64, "nope/method")), now)
-        assert r_unk.status == 200u16 && r_unk.body.contains("-32601") && r_unk.body.contains("\"id\":15")
-
-        let ctl_req = mcp_http_req(tok, mcp_rpc_req(16i64, "ping"))
-        ctl_req.origin_header = "http://localhost:6274\r\n"
-        assert route_http_cached_with_crm(mut db, mut crm_db, mut cache, ctl_req, now).status == 403u16
-
-        let big = std.bytes.Bytes.with_capacity(bloodkit.mcp.MCP_HTTP_MAX_BODY_BYTES + 16u64)
-        for _ in 0u64..(bloodkit.mcp.MCP_HTTP_MAX_BODY_BYTES + 8u64) { big.push_byte(' ') }
-        assert route_http_cached_with_crm(mut db, mut crm_db, mut cache, mcp_http_req(tok, std.bytes.Bytes.into_str_lossy(move big)), now).status == 413u16
     }
 }

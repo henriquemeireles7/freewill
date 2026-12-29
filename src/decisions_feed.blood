@@ -112,7 +112,7 @@ priv fn compute_bucket_mix_from_counts(settings: DecisionSettingsRecord, f: i64,
 }
 
 priv fn load_feed_meta(mut db: bsqlite.Database) -> FeedMeta needs { std.sys.Fs } fails { DecisionError } {
-    let sql = "SELECT id, target_features, target_quality, target_speed_safety, target_approvals, autonomy_json, updated_at, EXISTS(SELECT 1 FROM fw_approvals a WHERE a.status = 'pending' AND NOT EXISTS (SELECT 1 FROM fw_decisions d WHERE d.approval_id = a.id)), EXISTS(SELECT 1 FROM fw_decisions d JOIN fw_approvals a ON a.id = d.approval_id WHERE d.status = 'open' AND d.approval_id != '' AND a.status != 'pending'), EXISTS(SELECT 1 FROM fw_decision_votes WHERE template_id != ''), EXISTS(SELECT 1 FROM fw_decisions WHERE status IN ('decided', 'auto_decided')) FROM fw_decision_settings WHERE id = 'default' LIMIT 1"
+    let sql = "SELECT id, target_features, target_quality, target_speed_safety, target_approvals, autonomy_json, updated_at, EXISTS(SELECT 1 FROM fw_approvals a WHERE a.status = 'pending' AND NOT EXISTS (SELECT 1 FROM fw_decisions d WHERE d.approval_id = a.id)), EXISTS(SELECT 1 FROM fw_decisions d JOIN fw_approvals a ON a.id = d.approval_id WHERE d.status = 'open' AND d.approval_id != '' AND a.status != 'pending'), EXISTS(SELECT 1 FROM fw_decision_votes WHERE template_id != ''), (EXISTS(SELECT 1 FROM fw_decisions WHERE status = 'decided' ORDER BY decided_at DESC LIMIT 1) OR EXISTS(SELECT 1 FROM fw_decisions WHERE status = 'auto_decided' ORDER BY decided_at DESC LIMIT 1)) FROM fw_decision_settings WHERE id = 'default' LIMIT 1"
     let rs = dec_db_query0(mut db, sql)?
     if rs.rows.is_empty() { return FeedMeta { settings: DecisionSettingsRecord {} } }
     let r = rs.rows[0u64]
@@ -137,44 +137,114 @@ priv fn parse_autonomy_thresholds(settings: DecisionSettingsRecord) -> (i64, f64
     )
 }
 
-pub fn load_mix_and_shadow_stats(
-    mut db: bsqlite.Database, settings: DecisionSettingsRecord,
-) -> (Vec<BucketMixStat>, Vec<ShadowBucketStat>) needs { std.sys.Fs } fails { DecisionError } {
-    let (use_min_dec, use_min_agr) = parse_autonomy_thresholds(settings)
-    let recent_rs = dec_db_query0(
+priv struct ShadowAgg {
+    pub app_id: str
+    pub bucket: str
+    pub tot: i64 = 0i64
+    pub agreed: i64 = 0i64
+}
+
+priv fn pick_dec_before_auto(dec_ts: i64, dec_rid: i64, auto_ts: i64, auto_rid: i64) -> bool {
+    if dec_ts != auto_ts { return dec_ts > auto_ts }
+    dec_rid < auto_rid
+}
+
+priv fn load_recent_bucket_counts(mut db: bsqlite.Database) -> (i64, i64, i64, i64, i64) needs { std.sys.Fs } fails { DecisionError } {
+    let dec_rs = dec_db_query0(
         mut db,
-        "SELECT bucket, COUNT(*) FROM (SELECT bucket FROM fw_decisions WHERE status IN ('decided', 'auto_decided') ORDER BY decided_at DESC LIMIT 20) GROUP BY bucket",
+        "SELECT decided_at, bucket, rowid FROM fw_decisions WHERE status = 'decided' ORDER BY decided_at DESC LIMIT 20",
+    )?
+    let auto_rs = dec_db_query0(
+        mut db,
+        "SELECT decided_at, bucket, rowid FROM fw_decisions WHERE status = 'auto_decided' ORDER BY decided_at DESC LIMIT 20",
     )?
     let f: i64 = 0i64
     let q: i64 = 0i64
     let s: i64 = 0i64
     let a: i64 = 0i64
     let recent_tot: i64 = 0i64
-    for row in recent_rs.rows {
-        let b = row_str(row, 0u64)
-        let n = row_i64(row, 1u64)
-        recent_tot += n
-        if b == "FEATURES" { f = n } else if b == "QUALITY" { q = n } else if b == "SPEED_SAFETY" { s = n } else if b == "APPROVALS" { a = n }
+    let di: u64 = 0u64
+    let ai: u64 = 0u64
+    while recent_tot < 20i64 && (di < dec_rs.rows.len() || ai < auto_rs.rows.len()) {
+        let take_dec = if ai >= auto_rs.rows.len() {
+            true
+        } else if di >= dec_rs.rows.len() {
+            false
+        } else {
+            let dr = dec_rs.rows[di]
+            let ar = auto_rs.rows[ai]
+            pick_dec_before_auto(row_i64(dr, 0u64), row_i64(dr, 2u64), row_i64(ar, 0u64), row_i64(ar, 2u64))
+        }
+        let b = if take_dec {
+            let v = row_str(dec_rs.rows[di], 1u64)
+            di += 1u64
+            v
+        } else {
+            let v = row_str(auto_rs.rows[ai], 1u64)
+            ai += 1u64
+            v
+        }
+        recent_tot += 1i64
+        if b == "FEATURES" { f += 1i64 } else if b == "QUALITY" { q += 1i64 } else if b == "SPEED_SAFETY" { s += 1i64 } else if b == "APPROVALS" { a += 1i64 }
     }
+    (f, q, s, a, recent_tot)
+}
+
+priv fn accum_shadow_rows(mut aggs: Vec<ShadowAgg>, mut idx_map: Map<str, u64>, rs: bsqlite.RowSet) {
+    for row in rs.rows {
+        let st = row_str(row, 0u64)
+        if st != "decided" && st != "auto_decided" { continue }
+        let app = row_str(row, 1u64)
+        let b = row_str(row, 2u64)
+        let tot = row_i64(row, 3u64)
+        let agreed = row_i64(row, 4u64)
+        let key = "${app.len()}:${app}:${b}"
+        match try idx_map.get(key) {
+            .Ok(pos) => {
+                aggs[pos].tot += tot
+                aggs[pos].agreed += agreed
+            }
+            .Err(_) => {
+                let pos = aggs.len()
+                let _ = idx_map.insert(key, pos)
+                aggs.push(ShadowAgg { app_id: app, bucket: b, tot: tot, agreed: agreed })
+            }
+        }
+    }
+}
+
+priv fn cmp_shadow_stat(a: ShadowBucketStat, b: ShadowBucketStat) -> std.Ordering {
+    if a.app_id < b.app_id { return .Less }
+    if a.app_id > b.app_id { return .Greater }
+    if a.bucket < b.bucket { return .Less }
+    if a.bucket > b.bucket { return .Greater }
+    .Equal
+}
+
+pub fn load_mix_and_shadow_stats(
+    mut db: bsqlite.Database, settings: DecisionSettingsRecord,
+) -> (Vec<BucketMixStat>, Vec<ShadowBucketStat>) needs { std.sys.Fs } fails { DecisionError } {
+    let (use_min_dec, use_min_agr) = parse_autonomy_thresholds(settings)
+    let (f, q, s, a, recent_tot) = load_recent_bucket_counts(mut db)?
     let agg_rs = dec_db_query0(
         mut db,
-        "SELECT app_id, bucket, COUNT(*), COALESCE(SUM(shadow_agreed), 0) FROM fw_decisions WHERE status IN ('decided', 'auto_decided') GROUP BY app_id, bucket ORDER BY app_id ASC, bucket ASC",
+        "SELECT status, app_id, bucket, COUNT(*), COALESCE(SUM(shadow_agreed), 0) FROM fw_decisions GROUP BY status, app_id, bucket",
     )?
-    let stats: Vec<ShadowBucketStat> = Vec.with_capacity(agg_rs.rows.len())
-    for row in agg_rs.rows {
-        let app = row_str(row, 0u64)
-        let b = row_str(row, 1u64)
-        let tot = row_i64(row, 2u64)
-        let agreed = row_i64(row, 3u64)
-        let locked = b == "APPROVALS"
-        let pct = if tot > 0i64 { round4((agreed.to_f64() * 100.0) / tot.to_f64()) } else { 0.0 }
+    let aggs: Vec<ShadowAgg> = Vec.with_capacity(agg_rs.rows.len())
+    let idx_map = Map.new<str, u64>()
+    accum_shadow_rows(mut aggs, mut idx_map, agg_rs)
+    let stats: Vec<ShadowBucketStat> = Vec.with_capacity(aggs.len())
+    for g in aggs {
+        let locked = g.bucket == "APPROVALS"
+        let pct = if g.tot > 0i64 { round4((g.agreed.to_f64() * 100.0) / g.tot.to_f64()) } else { 0.0 }
         stats.push(ShadowBucketStat {
-            app_id: app, bucket: b, decided_count: tot, decided: tot,
-            agreed_count: agreed, agreement_pct: pct,
-            autonomy_ready: !locked && tot >= use_min_dec && pct >= use_min_agr,
+            app_id: g.app_id, bucket: g.bucket, decided_count: g.tot, decided: g.tot,
+            agreed_count: g.agreed, agreement_pct: pct,
+            autonomy_ready: !locked && g.tot >= use_min_dec && pct >= use_min_agr,
             locked_human: locked,
         })
     }
+    stats.sort_by(cmp_shadow_stat)
     let mix = compute_bucket_mix_from_counts(settings, f, q, s, a, recent_tot)
     (mix, stats)
 }
@@ -271,75 +341,135 @@ priv fn pick_top_candidates(
     (top, suppressed_count)
 }
 
+priv fn stmt_to_decision(st: bsqlite.Statement) -> DecisionRecord fails { bsqlite.Error } {
+    DecisionRecord {
+        id: bloodkit.sqlite.stmt_col_str(st, 0u32)?,
+        project_id: bloodkit.sqlite.stmt_col_str(st, 1u32)?,
+        app_id: bloodkit.sqlite.stmt_col_str(st, 2u32)?,
+        format: bloodkit.sqlite.stmt_col_str(st, 3u32)?,
+        bucket: bloodkit.sqlite.stmt_col_str(st, 4u32)?,
+        title: bloodkit.sqlite.stmt_col_str(st, 5u32)?,
+        context: bloodkit.sqlite.stmt_col_str(st, 6u32)?,
+        proposer_agent: bloodkit.sqlite.stmt_col_str(st, 7u32)?,
+        template_id: bloodkit.sqlite.stmt_col_str(st, 8u32)?,
+        recommended_option_id: bloodkit.sqlite.stmt_col_str(st, 9u32)?,
+        expected_impact: val_to_f64(st.column(10u32)?),
+        taste_uncertainty: val_to_f64(st.column(11u32)?),
+        status: bloodkit.sqlite.stmt_col_str(st, 12u32)?,
+        chosen_option_id: bloodkit.sqlite.stmt_col_str(st, 13u32)?,
+        founder_why: bloodkit.sqlite.stmt_col_str(st, 14u32)?,
+        shadow_predicted_option_id: bloodkit.sqlite.stmt_col_str(st, 15u32)?,
+        shadow_agreed: bloodkit.sqlite.stmt_col_i64(st, 16u32)?,
+        approval_id: bloodkit.sqlite.stmt_col_str(st, 17u32)?,
+        skip_count: bloodkit.sqlite.stmt_col_i64(st, 18u32)?,
+        created_at: bloodkit.sqlite.stmt_col_i64(st, 19u32)?,
+        updated_at: bloodkit.sqlite.stmt_col_i64(st, 20u32)?,
+        decided_at: bloodkit.sqlite.stmt_col_i64(st, 21u32)?,
+        locked_amount_cents: bloodkit.sqlite.stmt_col_i64(st, 22u32)?,
+        locked_payee: bloodkit.sqlite.stmt_col_str(st, 23u32)?,
+        voided_reason: bloodkit.sqlite.stmt_col_str(st, 24u32)?,
+        superseded_by_id: bloodkit.sqlite.stmt_col_str(st, 25u32)?,
+        supersedes_id: bloodkit.sqlite.stmt_col_str(st, 26u32)?,
+        confidence_pct: bloodkit.sqlite.stmt_col_opt_i64(st, 27u32)?,
+        review_at: bloodkit.sqlite.stmt_col_str(st, 28u32)?,
+        outcome: bloodkit.sqlite.stmt_col_str(st, 29u32)?,
+        outcome_note: bloodkit.sqlite.stmt_col_str(st, 30u32)?,
+        outcome_at: bloodkit.sqlite.stmt_col_str(st, 31u32)?,
+        outcome_by: bloodkit.sqlite.stmt_col_str(st, 32u32)?,
+    }
+}
+
+priv fn stmt_to_option(st: bsqlite.Statement) -> DecisionOptionRecord fails { bsqlite.Error } {
+    DecisionOptionRecord {
+        id: bloodkit.sqlite.stmt_col_str(st, 0u32)?,
+        decision_id: bloodkit.sqlite.stmt_col_str(st, 1u32)?,
+        label: bloodkit.sqlite.stmt_col_str(st, 2u32)?,
+        title: bloodkit.sqlite.stmt_col_str(st, 3u32)?,
+        summary: bloodkit.sqlite.stmt_col_str(st, 4u32)?,
+        evidence_json: bloodkit.sqlite.stmt_col_str(st, 5u32)?,
+        preview_type: bloodkit.sqlite.stmt_col_str(st, 6u32)?,
+        preview_data: bloodkit.sqlite.stmt_col_str(st, 7u32)?,
+        is_recommended: bloodkit.sqlite.stmt_col_i64(st, 8u32)?,
+        spawned_task_title: bloodkit.sqlite.stmt_col_str(st, 9u32)?,
+        spawned_task_tags: bloodkit.sqlite.stmt_col_str(st, 10u32)?,
+    }
+}
+
 priv fn hydrate_top_decisions(
     mut db: bsqlite.Database, top: [ScoredCandidate],
-) -> (Vec<DecisionFeedItem>, Vec<str>) needs { std.sys.Fs } fails { DecisionError } {
-    if top.is_empty() {
-        let empty_items: Vec<DecisionFeedItem> = []
-        let empty_ids: Vec<str> = []
-        return (empty_items, empty_ids)
-    }
-    let phs: Vec<str> = Vec.with_capacity(top.len())
-    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(top.len())
-    let top_ids: Vec<str> = Vec.with_capacity(top.len())
-    for i in 0u64..top.len() {
-        top_ids.push(top[i].id.clone())
-        params.push(sql_text(top[i].id.clone()))
-        phs.push("?${i + 1u64}")
-    }
-    let rs = dec_db_query(
-        mut db,
-        "SELECT ${DECISION_COLS} FROM fw_decisions WHERE id IN (${std.text.join(phs, ",")})",
-        params.view_of(),
-    )?
-    let by_id: Vec<DecisionRecord> = Vec.with_capacity(rs.rows.len())
-    for row in rs.rows { by_id.push(row_to_decision(row)) }
+) -> Vec<DecisionFeedItem> needs { std.sys.Fs } fails { DecisionError } {
+    if top.is_empty() { return [] }
     let items: Vec<DecisionFeedItem> = Vec.with_capacity(top.len())
-    for c in top {
-        for d in by_id {
-            if d.id == c.id {
+    let st = try {
+        db.prepare("SELECT ${DECISION_COLS} FROM fw_decisions WHERE id = ?1")?
+    } catch {
+        e => fail dec_err("db_error", bsqlite.error_text(e), "Retry or inspect freewill SQLite state")
+    }
+    let res: Result<(), bsqlite.Error> = try {
+        for c in top {
+            st.bind(1u32, sql_text(c.id.clone()))?
+            if st.step(mut db)? == .Row {
+                let d = stmt_to_decision(st)?
                 items.push(DecisionFeedItem {
-                    decision: d.clone(), options: [], score: c.score,
+                    decision: d, options: [], score: c.score,
                     score_breakdown: c.breakdown.clone(), suppressed: c.suppressed,
                     auto_delegatable: c.suppressed, locked_human: c.locked,
                 })
-                break
             }
+            st.reset(mut db)?
         }
+        ()
     }
-    (items, top_ids)
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    if res is .Err(e) {
+        fail dec_err("db_error", bsqlite.error_text(e), "Retry or inspect freewill SQLite state")
+    }
+    items
 }
 
 priv fn fetch_and_attach_options(
-    mut db: bsqlite.Database, mut items: Vec<DecisionFeedItem>, top_ids: [str],
+    mut db: bsqlite.Database, mut items: Vec<DecisionFeedItem>,
 ) needs { std.sys.Fs } fails { DecisionError } {
-    if top_ids.is_empty() { return }
-    let phs: Vec<str> = Vec.with_capacity(top_ids.len())
-    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(top_ids.len())
-    for i in 0u64..top_ids.len() {
-        params.push(sql_text(top_ids[i].clone()))
-        phs.push("?${i + 1u64}")
+    if items.is_empty() { return }
+    let st = try {
+        db.prepare("SELECT ${OPTION_COLS} FROM fw_decision_options WHERE decision_id = ?1 ORDER BY label ASC")?
+    } catch {
+        e => fail dec_err("db_error", bsqlite.error_text(e), "Retry or inspect freewill SQLite state")
     }
-    let rs = dec_db_query(
-        mut db,
-        "SELECT ${OPTION_COLS} FROM fw_decision_options WHERE decision_id IN (${std.text.join(phs, ",")}) ORDER BY decision_id ASC, label ASC",
-        params.view_of(),
-    )?
-    let last_idx: u64 = 0u64
-    for row in rs.rows {
-        let o = row_to_option(row)
-        if last_idx < items.len() && items[last_idx].decision.id == o.decision_id {
-            items[last_idx].options.push(o)
-            continue
-        }
+    let res: Result<(), bsqlite.Error> = try {
         for i in 0u64..items.len() {
-            if items[i].decision.id == o.decision_id {
-                last_idx = i
-                items[i].options.push(o)
-                break
+            st.bind(1u32, sql_text(items[i].decision.id.clone()))?
+            while st.step(mut db)? == .Row {
+                items[i].options.push(stmt_to_option(st)?)
             }
+            st.reset(mut db)?
         }
+        ()
     }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    if res is .Err(e) {
+        fail dec_err("db_error", bsqlite.error_text(e), "Retry or inspect freewill SQLite state")
+    }
+}
+
+priv fn read_decisions_feed_snapshot(
+    mut db: bsqlite.Database, meta: FeedMeta, clean_app: str, clean_bucket: str,
+    cap: u64, include_suppressed: bool,
+) -> (Vec<DecisionFeedItem>, i64, i64, Vec<BucketMixStat>, Vec<ShadowBucketStat>) needs { std.sys.Fs } fails { DecisionError } {
+    let (bucket_mix, shadow_stats) = if meta.has_decided || meta.has_open_apr {
+        load_mix_and_shadow_stats(mut db, meta.settings)?
+    } else {
+        let empty_shadow: Vec<ShadowBucketStat> = []
+        (compute_bucket_mix_from_counts(meta.settings, 0i64, 0i64, 0i64, 0i64, 0i64), empty_shadow)
+    }
+    let vote_aggs: Vec<TemplateVoteAgg> = if meta.has_votes { load_template_vote_aggs(mut db)? } else { [] }
+    let (sql, params) = build_open_decisions_query(clean_app, clean_bucket)
+    let rs = if params.is_empty() { dec_db_query0(mut db, sql)? } else { dec_db_query(mut db, sql, params.view_of())? }
+    let total_open = rs.rows.len().to_i64()
+    let (top, suppressed_count) = pick_top_candidates(rs, bucket_mix.view_of(), vote_aggs.view_of(), cap, include_suppressed)
+    let items = hydrate_top_decisions(mut db, top.view_of())?
+    fetch_and_attach_options(mut db, mut items)?
+    (items, total_open, suppressed_count, bucket_mix, shadow_stats)
 }
 
 pub fn get_decisions_feed(
@@ -354,19 +484,13 @@ pub fn get_decisions_feed(
     if meta.has_pending_apr || meta.has_open_apr {
         sync_approvals_work(mut db, meta.has_pending_apr, meta.has_open_apr, now)?
     }
-    let (bucket_mix, shadow_stats) = if meta.has_decided || meta.has_open_apr {
-        load_mix_and_shadow_stats(mut db, meta.settings)?
-    } else {
-        let empty_shadow: Vec<ShadowBucketStat> = []
-        (compute_bucket_mix_from_counts(meta.settings, 0i64, 0i64, 0i64, 0i64, 0i64), empty_shadow)
+    let started_rx = !db.is_in_transaction()
+    if started_rx { let _ = dec_db_exec(mut db, "BEGIN", [])? }
+    let snap = try read_decisions_feed_snapshot(mut db, meta, clean_app, clean_bucket, cap, include_suppressed)
+    if started_rx {
+        let _ = if snap is .Ok(_) { try db.exec("COMMIT") } else { try db.exec("ROLLBACK") }
     }
-    let vote_aggs: Vec<TemplateVoteAgg> = if meta.has_votes { load_template_vote_aggs(mut db)? } else { [] }
-    let (sql, params) = build_open_decisions_query(clean_app, clean_bucket)
-    let rs = if params.is_empty() { dec_db_query0(mut db, sql)? } else { dec_db_query(mut db, sql, params.view_of())? }
-    let total_open = rs.rows.len().to_i64()
-    let (top, suppressed_count) = pick_top_candidates(rs, bucket_mix.view_of(), vote_aggs.view_of(), cap, include_suppressed)
-    let (items, top_ids) = hydrate_top_decisions(mut db, top.view_of())?
-    fetch_and_attach_options(mut db, mut items, top_ids.view_of())?
+    let (items, total_open, suppressed_count, bucket_mix, shadow_stats) = snap?
     DecisionFeedResult {
         ok: true, items: items, total_open: total_open, suppressed_count: suppressed_count,
         bucket_mix: bucket_mix, shadow_stats: shadow_stats, query_ms: timer.elapsed_ms().to_i64(),

@@ -332,27 +332,23 @@ pub fn api_host_allowed(host_header: str, port: u16, bind_host: str, extra_csv: 
     bloodkit.http.is_allowed_host(host_header, port, bind_host, extra_csv)
 }
 
-/// Verifies HMAC-SHA256 webhook signature (constant-time) with +-5m replay window.
-/// Signed message format: "${ts_header}.${body}" when ts_header is present,
-/// or raw "${body}" when ts_header is absent (unless timestamp is malformed).
+/// Keep the signed timestamp text intact. Freewill accepts seconds or milliseconds
+/// and checks either against the server clock in milliseconds. No timestamp signs the raw body.
 pub fn verify_webhook_signature(secret: str, sig_header: str, ts_header: str, body: str, now: i64) -> bool {
-    let sec = secret.trim()
-    if sec.is_empty() { return true }
-    let sig_raw = ascii_lower(sig_header.trim())
-    let sig_hex = if sig_raw.starts_with("sha256=") { sig_raw[7u64..sig_raw.len()].clone() } else { sig_raw }
-    if sig_hex.len() != 64u64 { return false }
-    let ts_trim = ts_header.trim()
-    let payload = if ts_trim.is_empty() {
-        body.clone()
-    } else {
-        let ts_val = try { std.num.parse_i64(ts_trim)? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
-        let ts_ms = if ts_val < 10_000_000_000i64 { ts_val * 1000i64 } else { ts_val }
-        let delta = if now >= ts_ms { now - ts_ms } else { ts_ms - now }
-        if delta > 300_000i64 { return false }
-        "${ts_trim}.${body}"
+    let ts = ts_header.trim()
+    if !ts.is_empty() {
+        let value = try { std.num.parse_i64(ts)? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        if value < 10_000_000_000i64 {
+            // Round away from the timestamp so a 300001 ms gap never becomes 300 s.
+            let seconds = now / 1000i64
+            let fraction = now % 1000i64
+            let clock = if value < seconds && fraction > 0i64 { seconds + 1i64 }
+                else if value > seconds && fraction < 0i64 { seconds - 1i64 }
+                else { seconds }
+            return bloodkit.http.verify_hmac_webhook(secret, sig_header, ts, body, clock, 300i64) is .Ok(())
+        }
     }
-    let expected = hmac_sha256_hex(sec, payload)
-    ct_eq(sig_hex, expected)
+    bloodkit.http.verify_hmac_webhook(secret, sig_header, ts, body, now, 300_000i64) is .Ok(())
 }
 
 priv fn is_valid_port_digits(s: str) -> bool {

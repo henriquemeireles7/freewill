@@ -68,8 +68,8 @@ const KB_DRAFT_COLS: str = "id, project_id, ticket_id, article_ids_json, draft_b
 // ---------------------------------------------------------------------------
 
 pub fn init_crm_kb_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('fw_kb_articles','fw_kb_drafts')) OR (type = 'index' AND name IN ('idx_crm_kb_drafts_proj_created','idx_crm_kb_articles_status_proj'))")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 4i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('fw_kb_articles','fw_kb_drafts')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 2i64 {
         return
     }
     let ddl = """
@@ -91,7 +91,6 @@ pub fn init_crm_kb_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
         );
         CREATE INDEX IF NOT EXISTS idx_crm_kb_articles_proj_status ON fw_kb_articles(project_id, status, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_crm_kb_articles_proj_cat ON fw_kb_articles(project_id, status, category, updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_crm_kb_articles_status_proj ON fw_kb_articles(status, project_id);
 
         CREATE TABLE IF NOT EXISTS fw_kb_drafts (
             id TEXT PRIMARY KEY,
@@ -106,7 +105,6 @@ pub fn init_crm_kb_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
             created_at INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_crm_kb_drafts_ticket ON fw_kb_drafts(project_id, ticket_id, created_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_crm_kb_drafts_proj_created ON fw_kb_drafts(project_id, created_at DESC, id ASC);
         COMMIT;
     """
     let _ = db.exec(ddl)?
@@ -284,18 +282,21 @@ pub fn kb_upsert_article(
     kb_get_article(mut db, proj, slug)?
 }
 
-pub fn kb_get_article(mut db: bsqlite.Database, project_id: str, slug_or_id: str) -> CrmKbArticle needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
-    let proj = project_id.trim()
-    validate_crm_project(proj)?
+pub fn kb_get_article(
+    mut db: bsqlite.Database,
+    project_id: str,
+    slug_or_id: str,
+) -> CrmKbArticle needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
     let key = slug_or_id.trim()
     if key.is_empty() { fail crm_err("slug or article_id is required") }
-    let p_id: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(key.clone())]
-    let rs = db.query_params("SELECT ${KB_ARTICLE_COLS} FROM fw_kb_articles WHERE project_id = ?1 AND id = ?2 LIMIT 1", p_id.view_of())?
-    if !rs.rows.is_empty() { return kb_article_from_row(rs.rows[0u64]) }
-    let p_slug: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(ascii_lower(key))]
-    let rs2 = db.query_params("SELECT ${KB_ARTICLE_COLS} FROM fw_kb_articles WHERE project_id = ?1 AND slug = ?2 LIMIT 1", p_slug.view_of())?
-    if rs2.rows.is_empty() { fail crm_err_code(404u16, "kb article not found") }
-    kb_article_from_row(rs2.rows[0u64])
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(key.clone()), sql_text(ascii_lower(key))]
+    let rs = db.query_params(
+        "SELECT ${KB_ARTICLE_COLS} FROM fw_kb_articles WHERE project_id = ?1 AND (id = ?2 OR slug = ?3) LIMIT 1",
+        p.view_of(),
+    )?
+    if rs.rows.is_empty() { fail crm_err_code(404u16, "kb article not found") }
+    kb_article_from_row(rs.rows[0u64])
 }
 
 pub fn kb_get_published_article(
@@ -391,21 +392,9 @@ pub fn kb_list_published_cards(
 }
 
 pub fn kb_list_published_projects(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let first = db.query("SELECT project_id FROM fw_kb_articles WHERE status = 'published' ORDER BY project_id ASC LIMIT 1")?
-    if first.rows.is_empty() { return [] }
-    let out: Vec<str> = [row_str(first.rows[0u64], 0u64)]
-    let st = db.prepare("SELECT project_id FROM fw_kb_articles WHERE status = 'published' AND project_id > ?1 ORDER BY project_id ASC LIMIT 1")?
-    let res: Result<(), bsqlite.Error> = try {
-        while out.len() < 100u64 {
-            st.bind(1u32, sql_text(out[out.len() - 1u64].clone()))?
-            if st.step(mut db)? != .Row { break }
-            out.push(bloodkit.sqlite.stmt_col_str(st, 0u32)?)
-            st.reset(mut db)?
-        }
-        .Ok(())
-    } catch { e => .Err(e) }
-    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
-    res?
+    let rs = db.query("SELECT DISTINCT project_id FROM fw_kb_articles WHERE status = 'published' ORDER BY project_id ASC LIMIT 100")?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(row_str(r, 0u64)) }
     out
 }
 
@@ -420,32 +409,24 @@ pub fn kb_list_categories(mut db: bsqlite.Database, project_id: str) -> Vec<str>
     out
 }
 
-priv fn kb_find_published_rowid(mut db: bsqlite.Database, proj: str, key: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p_id: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(key.clone())]
-    let rs = db.query_params("SELECT rowid FROM fw_kb_articles WHERE project_id = ?1 AND id = ?2 AND status = 'published' LIMIT 1", p_id.view_of())?
-    if !rs.rows.is_empty() { return .Some(row_i64(rs.rows[0u64], 0u64)) }
-    let p_slug: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(ascii_lower(key))]
-    let rs2 = db.query_params("SELECT rowid FROM fw_kb_articles WHERE project_id = ?1 AND slug = ?2 AND status = 'published' LIMIT 1", p_slug.view_of())?
-    if rs2.rows.is_empty() { .None } else { .Some(row_i64(rs2.rows[0u64], 0u64)) }
-}
-
-pub fn kb_vote_article(mut db: bsqlite.Database, project_id: str, slug_or_id: str, helpful: bool) -> CrmKbArticle needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
-    let proj = project_id.trim()
-    validate_crm_project(proj)?
+pub fn kb_vote_article(
+    mut db: bsqlite.Database,
+    project_id: str,
+    slug_or_id: str,
+    helpful: bool,
+) -> CrmKbArticle needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
     let key = slug_or_id.trim()
     if key.is_empty() { fail crm_err("slug or article_id is required") }
-    let .Some(rid) = kb_find_published_rowid(mut db, proj.clone(), key)? else { fail crm_err_code(404u16, "published kb article not found") }
-    let up: Vec<bsqlite.OwnedVal> = [sql_int(rid), sql_text(proj)]
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(key.clone()), sql_text(ascii_lower(key))]
     let sql = if helpful {
-        "UPDATE fw_kb_articles SET helpful_count = helpful_count + 1 WHERE rowid = ?1 AND project_id = ?2 AND status = 'published'"
+        "UPDATE fw_kb_articles SET helpful_count = helpful_count + 1 WHERE project_id = ?1 AND status = 'published' AND (id = ?2 OR slug = ?3)"
     } else {
-        "UPDATE fw_kb_articles SET unhelpful_count = unhelpful_count + 1 WHERE rowid = ?1 AND project_id = ?2 AND status = 'published'"
+        "UPDATE fw_kb_articles SET unhelpful_count = unhelpful_count + 1 WHERE project_id = ?1 AND status = 'published' AND (id = ?2 OR slug = ?3)"
     }
-    let changed = db.exec_params(sql, up.view_of())?
+    let changed = db.exec_params(sql, p.view_of())?
     if changed == 0i64 { fail crm_err_code(404u16, "published kb article not found") }
-    let rs = db.query_params("SELECT ${KB_ARTICLE_COLS} FROM fw_kb_articles WHERE rowid = ?1 AND project_id = ?2 LIMIT 1", up.view_of())?
-    if rs.rows.is_empty() { fail crm_err_code(404u16, "kb article not found") }
-    kb_article_from_row(rs.rows[0u64])
+    kb_get_article(mut db, project_id, slug_or_id)?
 }
 
 // ---------------------------------------------------------------------------
@@ -751,18 +732,19 @@ pub fn kb_draft_ticket_answer(
     }
 }
 
-pub fn kb_list_drafts(mut crm_db: bsqlite.Database, project_id: str, ticket_id: str, limit: i64) -> Vec<CrmKbDraft> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
-    let proj = project_id.trim()
-    validate_crm_project(proj)?
+pub fn kb_list_drafts(
+    mut crm_db: bsqlite.Database,
+    project_id: str,
+    ticket_id: str,
+    limit: i64,
+) -> Vec<CrmKbDraft> needs { std.sys.Fs } fails { bsqlite.Error, CrmError } {
+    validate_crm_project(project_id)?
     let lim = if limit <= 0i64 { 20i64 } else if limit > 100i64 { 100i64 } else { limit }
-    let tid = ticket_id.trim()
-    let rs = if tid.is_empty() {
-        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_int(lim)]
-        crm_db.query_params("SELECT ${KB_DRAFT_COLS} FROM fw_kb_drafts WHERE project_id = ?1 ORDER BY created_at DESC, id ASC LIMIT ?2", p.view_of())?
-    } else {
-        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(tid), sql_int(lim)]
-        crm_db.query_params("SELECT ${KB_DRAFT_COLS} FROM fw_kb_drafts WHERE project_id = ?1 AND ticket_id = ?2 ORDER BY created_at DESC, id ASC LIMIT ?3", p.view_of())?
-    }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id.trim()), sql_text(ticket_id.trim()), sql_int(lim)]
+    let rs = crm_db.query_params(
+        "SELECT ${KB_DRAFT_COLS} FROM fw_kb_drafts WHERE project_id = ?1 AND (?2 = '' OR ticket_id = ?2) ORDER BY created_at DESC, id ASC LIMIT ?3",
+        p.view_of(),
+    )?
     let out: Vec<CrmKbDraft> = Vec.with_capacity(rs.rows.len())
     for r in rs.rows { out.push(kb_draft_from_row(r)) }
     out

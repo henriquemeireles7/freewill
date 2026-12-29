@@ -29,12 +29,12 @@
   `bloodflows` is **not** forbidden; running `sh scripts/check-layer-wall.sh` passes (`layer-wall: OK`).
 - `Shared/AGENTS.md` §2 explicitly designates `bloodflows` as a Layer 2 shared OSS kit ("usable by both OSS repos and commercial apps").
 - `clot fleet deps --repo bloodflows --json` confirms L2 -> L2 imports produce `layer_violations: []` (e.g., `bloodflows` imports L2 `bloodui.core`/`bloodui.themes` in `packages/ui` with zero violations).
-- Acyclicity verified: `grep -rn "freewill" /home/user/OpenBot/Shared/repos/bloodflows/packages/` returns **0 matches**.
+- Acyclicity verified: `grep -rn "freewill" ../bloodflows/packages/` returns **0 matches**.
 - **Layer-wall verdict:** **ALLOWED** (acyclic L2 -> L2 import; zero script or fleet violations).
 
 ### 2.2 Headless Verification (`bloodflows:cl-3425`)
 - `bloodflows:cl-3425` landed in `a51553fb6919` (`refactor: move bloodui renderers to bloodflows.ui; adapters is headless`).
-- `grep -rn "bloodui" /home/user/OpenBot/Shared/repos/bloodflows/packages/adapters/` returns **0 matches**.
+- `grep -rn "bloodui" ../bloodflows/packages/adapters/` returns **0 matches**.
 - Headless consumers no longer pull `bloodui.core` or `bloodui.themes`.
 
 ### 2.3 Capability, Transitive Dependency & Pin Compatibility Matrix

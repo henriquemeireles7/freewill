@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "freewill": {
+      "command": "/path/to/freewill/build/freewill",
+      "args": ["mcp"],
+      "env": {
+        "FREEWILL_DB": "/tmp/freewill-demo/freewill.db"
+      }
+    }
+  }
+}

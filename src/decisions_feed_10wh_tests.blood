@@ -1,0 +1,192 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Round 15 10WH Parity & Edge-Case Tests for decisions_feed & shadow stats
+// ---------------------------------------------------------------------------
+
+priv fn seed_dec_row(
+    mut db: bsqlite.Database, id: str, app: str, bucket: str, status: str,
+    agreed: i64, created_at: i64, decided_at: i64, impact: f64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(id), sql_text(app.clone()), sql_text(app), sql_text(bucket),
+        sql_text(status), sql_int(agreed), sql_int(created_at), sql_int(decided_at),
+        sql_real(impact),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fw_decisions (id, project_id, app_id, format, bucket, title, context, status, shadow_agreed, created_at, updated_at, decided_at, expected_impact) VALUES (?1, ?2, ?3, 'CHOICE', ?4, 'Title', 'Context', ?5, ?6, ?7, ?7, ?8, ?9)",
+        p.view_of(),
+    )?
+}
+
+priv fn seed_opt_row(
+    mut db: bsqlite.Database, id: str, dec_id: str, label: str, title: str, is_rec: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(id), sql_text(dec_id), sql_text(label), sql_text(title), sql_int(is_rec)]
+    let _ = db.exec_params(
+        "INSERT INTO fw_decision_options (id, decision_id, label, title, is_recommended) VALUES (?1, ?2, ?3, ?4, ?5)",
+        p.view_of(),
+    )?
+}
+
+test "10wh r15: empty feed and auto_decided-only feed_meta detection" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        // Completely empty DB -> empty items, empty shadow_stats, default bucket_mix (boost = 0)
+        let f0 = get_decisions_feed(mut db, "", "", 10i64, false, ts)?
+        assert f0.ok && f0.items.is_empty() && f0.total_open == 0i64 && f0.suppressed_count == 0i64
+        assert f0.shadow_stats.is_empty()
+        assert f0.bucket_mix.len() == 4u64
+        for m in f0.bucket_mix {
+            assert m.recent_count == 0i64 && m.balance_boost == 0.0
+        }
+
+        // Only auto_decided rows (zero 'decided' rows) -> load_feed_meta detects has_decided = true
+        seed_dec_row(mut db, "dec_only_auto", "eddy", "QUALITY", "auto_decided", 1i64, ts, ts + 10i64, 1.0)?
+        let f1 = get_decisions_feed(mut db, "", "", 10i64, false, ts + 20i64)?
+        assert f1.items.is_empty() && f1.total_open == 0i64
+        assert f1.shadow_stats.len() == 1u64
+        assert f1.shadow_stats[0u64].app_id == "eddy" && f1.shadow_stats[0u64].bucket == "QUALITY"
+        assert f1.shadow_stats[0u64].decided_count == 1i64 && f1.shadow_stats[0u64].agreed_count == 1i64
+        assert f1.bucket_mix[1u64].bucket == "QUALITY" && f1.bucket_mix[1u64].recent_count == 1i64
+    }
+}
+
+test "10wh r15: mixed decided and auto_decided top-20 merge tie-breaking matches exact SQL order" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        // Seed 25 rows with interleaved timestamps + an exact decided_at tie right across the rank-20 boundary!
+        // Top 19 strictly newer rows: 10 decided (FEATURES) + 9 auto_decided (QUALITY)
+        for i in 0i64..10i64 {
+            seed_dec_row(mut db, "dec_top_d_${i}", "eddy", "FEATURES", "decided", 1i64, ts + i, ts + 10_000i64 + i * 2i64, 1.0)?
+        }
+        for i in 0i64..9i64 {
+            seed_dec_row(mut db, "dec_top_a_${i}", "eddy", "QUALITY", "auto_decided", 1i64, ts + i, ts + 10_000i64 + i * 2i64 + 1i64, 1.0)?
+        }
+        // Boundary tie at decided_at = ts + 5000: auto_decided inserted FIRST (smaller rowid -> wins rank 20!)
+        seed_dec_row(mut db, "dec_tie_auto", "eddy", "SPEED_SAFETY", "auto_decided", 0i64, ts, ts + 5_000i64, 1.0)?
+        seed_dec_row(mut db, "dec_tie_dec", "eddy", "APPROVALS", "decided", 0i64, ts, ts + 5_000i64, 1.0)?
+        // Older rows that must be excluded from top 20
+        for i in 0i64..4i64 {
+            seed_dec_row(mut db, "dec_old_${i}", "eddy", "APPROVALS", "decided", 0i64, ts, ts + 1_000i64 + i, 1.0)?
+        }
+
+        let settings = get_decision_settings(mut db)?
+        let (mix, _) = load_mix_and_shadow_stats(mut db, settings)?
+        // Expected top 20: 10 FEATURES, 9 QUALITY, 1 SPEED_SAFETY (tie winner via smaller rowid), 0 APPROVALS
+        assert mix[0u64].bucket == "FEATURES" && mix[0u64].recent_count == 10i64
+        assert mix[1u64].bucket == "QUALITY" && mix[1u64].recent_count == 9i64
+        assert mix[2u64].bucket == "SPEED_SAFETY" && mix[2u64].recent_count == 1i64
+        assert mix[3u64].bucket == "APPROVALS" && mix[3u64].recent_count == 0i64
+
+        // Cross-check directly against the reference SQL IN(...) query
+        let ref_rs = db.query("SELECT bucket, COUNT(*) FROM (SELECT bucket FROM fw_decisions WHERE status IN ('decided', 'auto_decided') ORDER BY decided_at DESC LIMIT 20) GROUP BY bucket")?
+        let rf: i64 = 0i64
+        let rq: i64 = 0i64
+        let rs_c: i64 = 0i64
+        let ra: i64 = 0i64
+        for row in ref_rs.rows {
+            let b = row_str(row, 0u64)
+            let n = row_i64(row, 1u64)
+            if b == "FEATURES" { rf = n } else if b == "QUALITY" { rq = n } else if b == "SPEED_SAFETY" { rs_c = n } else if b == "APPROVALS" { ra = n }
+        }
+        assert mix[0u64].recent_count == rf && mix[1u64].recent_count == rq && mix[2u64].recent_count == rs_c && mix[3u64].recent_count == ra
+    }
+}
+
+test "10wh r15: prepared hydration preserves ranking order and label ASC option order" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        // Insert 3 open decisions with distinct impacts and out-of-order option labels (C, A, B) plus 0-option card
+        seed_dec_row(mut db, "dec_high", "eddy", "FEATURES", "open", 0i64, ts + 1i64, 0i64, 9.0)?
+        seed_dec_row(mut db, "dec_mid", "eddy", "FEATURES", "open", 0i64, ts + 2i64, 0i64, 5.0)?
+        seed_dec_row(mut db, "dec_low", "eddy", "FEATURES", "open", 0i64, ts + 3i64, 0i64, 1.0)?
+
+        seed_opt_row(mut db, "o_hc", "dec_high", "C", "Third", 0i64)?
+        seed_opt_row(mut db, "o_ha", "dec_high", "A", "First", 1i64)?
+        seed_opt_row(mut db, "o_hb", "dec_high", "B", "Second", 0i64)?
+
+        seed_opt_row(mut db, "o_mb", "dec_mid", "B", "Mid B", 0i64)?
+        seed_opt_row(mut db, "o_ma", "dec_mid", "A", "Mid A", 1i64)?
+        // dec_low intentionally has 0 options
+
+        let feed = get_decisions_feed(mut db, "", "", 10i64, false, ts + 100i64)?
+        assert feed.total_open == 3i64 && feed.items.len() == 3u64
+        assert feed.items[0u64].decision.id == "dec_high"
+        assert feed.items[1u64].decision.id == "dec_mid"
+        assert feed.items[2u64].decision.id == "dec_low"
+
+        // Options attached in exact label ASC order per item
+        assert feed.items[0u64].options.len() == 3u64
+        assert feed.items[0u64].options[0u64].label == "A" && feed.items[0u64].options[0u64].id == "o_ha"
+        assert feed.items[0u64].options[1u64].label == "B" && feed.items[0u64].options[1u64].id == "o_hb"
+        assert feed.items[0u64].options[2u64].label == "C" && feed.items[0u64].options[2u64].id == "o_hc"
+        assert feed.items[1u64].options.len() == 2u64
+        assert feed.items[1u64].options[0u64].label == "A" && feed.items[1u64].options[1u64].label == "B"
+        assert feed.items[2u64].options.is_empty()
+    }
+}
+
+test "10wh r15: shadow stats merge decided and auto_decided across apps and feed exact propose uncertainty" {
+    provide { std.sys.Host } {
+        let db = open_store(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let ts = 1_700_000_000_000i64
+
+        // Seed mixed statuses across multiple apps/buckets (open & voided MUST be excluded)
+        // scaly/FEATURES: 6 decided (5 agreed) + 4 auto_decided (4 agreed) = 10 total, 9 agreed (90%)
+        for i in 0i64..6i64 {
+            seed_dec_row(mut db, "dec_sf_d_${i}", "scaly", "FEATURES", "decided", if i < 5i64 { 1i64 } else { 0i64 }, ts + i, ts + 100i64 + i, 1.0)?
+        }
+        for i in 0i64..4i64 {
+            seed_dec_row(mut db, "dec_sf_a_${i}", "scaly", "FEATURES", "auto_decided", 1i64, ts + i, ts + 200i64 + i, 1.0)?
+        }
+        // eddy/QUALITY: 8 decided (8 agreed) + 2 auto_decided (2 agreed) = 10 total, 10 agreed (100% -> autonomy_ready=true)
+        for i in 0i64..8i64 {
+            seed_dec_row(mut db, "dec_eq_d_${i}", "eddy", "QUALITY", "decided", 1i64, ts + i, ts + 300i64 + i, 1.0)?
+        }
+        for i in 0i64..2i64 {
+            seed_dec_row(mut db, "dec_eq_a_${i}", "eddy", "QUALITY", "auto_decided", 1i64, ts + i, ts + 400i64 + i, 1.0)?
+        }
+        // eddy/APPROVALS: 10 decided (10 agreed) -> locked_human=true, autonomy_ready=false
+        for i in 0i64..10i64 {
+            seed_dec_row(mut db, "dec_ea_d_${i}", "eddy", "APPROVALS", "decided", 1i64, ts + i, ts + 500i64 + i, 1.0)?
+        }
+        // open & voided rows must NOT count toward shadow stats or propose uncertainty
+        seed_dec_row(mut db, "dec_open_ign", "scaly", "FEATURES", "open", 1i64, ts, 0i64, 1.0)?
+        seed_dec_row(mut db, "dec_void_ign", "scaly", "FEATURES", "voided", 0i64, ts, ts + 600i64, 1.0)?
+
+        let settings = get_decision_settings(mut db)?
+        let (_, stats) = load_mix_and_shadow_stats(mut db, settings)?
+        // Lexicographical ORDER BY app_id ASC, bucket ASC: eddy/APPROVALS, eddy/QUALITY, scaly/FEATURES
+        assert stats.len() == 3u64
+        assert stats[0u64].app_id == "eddy" && stats[0u64].bucket == "APPROVALS"
+        assert stats[0u64].decided_count == 10i64 && stats[0u64].agreed_count == 10i64 && stats[0u64].locked_human && !stats[0u64].autonomy_ready
+        assert stats[1u64].app_id == "eddy" && stats[1u64].bucket == "QUALITY"
+        assert stats[1u64].decided_count == 10i64 && stats[1u64].agreed_count == 10i64 && stats[1u64].agreement_pct == 100.0 && stats[1u64].autonomy_ready
+        assert stats[2u64].app_id == "scaly" && stats[2u64].bucket == "FEATURES"
+        assert stats[2u64].decided_count == 10i64 && stats[2u64].agreed_count == 9i64 && stats[2u64].agreement_pct == 90.0 && !stats[2u64].autonomy_ready
+
+        // Seed 1 taste rule for scaly/FEATURES so propose_decision computes uncertainty from 9/10 = 0.9 agreement
+        let _ = db.exec(
+            "INSERT INTO fw_taste_rules (id, project_id, app_id, bucket, template_id, rule_text, chosen_summary, rejected_summary, confidence, created_at) VALUES ('tst_sf_1', 'scaly', 'scaly', 'FEATURES', '', 'Prefer fast native', 'fast native instant', 'heavy modal', 0.85, 1700000000000)",
+        )?
+        let opts: Vec<DecisionOptionInput> = [
+            DecisionOptionInput { id: "sf_a", label: "A", title: "Fast native flow", summary: "Instant UX" },
+            DecisionOptionInput { id: "sf_b", label: "B", title: "Heavy modal flow", summary: "Slow dialog" },
+        ]
+        let prop = propose_decision(mut db, "scaly", "scaly", "CHOICE", "FEATURES", "Check shadow math", "Verifying merged decided + auto_decided", "scaly-ceo", "tpl_sf", "sf_b", 1.0, opts.view_of(), "", ts + 900i64)?
+        // Expected: (1.0 / (1.0 + 0.35 * 1)) * (1.0 - 0.5 * 0.9) = (1 / 1.35) * 0.55 = 0.407407... -> round4 = 0.4074
+        assert prop.decision.shadow_predicted_option_id == "sf_a"
+        assert f64_abs(prop.decision.taste_uncertainty - 0.4074) < 1.0e-6
+    }
+}

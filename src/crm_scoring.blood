@@ -782,10 +782,6 @@ pub fn crm_lead_scores_list(
 pub fn forget_contact_lead_scores(
     mut db: bsqlite.Database, project_id: str, contact_id: str,
 ) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    gdpr_del_rowid_guarded2(
-        mut db,
-        "SELECT rowid FROM fw_lead_scores WHERE project_id = ?1 AND contact_id = ?2",
-        "DELETE FROM fw_lead_scores WHERE rowid = ?1 AND project_id = ?2 AND contact_id = ?3",
-        project_id, contact_id,
-    )?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(project_id), sql_text(contact_id)]
+    db.exec_params("DELETE FROM fw_lead_scores WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
 }

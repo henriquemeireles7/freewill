@@ -12,20 +12,15 @@ priv fn scrub_contact_suppressions(mut db: bsqlite.Database, c: CrmContact) -> i
     for addr in addrs {
         if addr.is_empty() { continue }
         let qp: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(addr.clone())]
-        let rs = db.query_params("SELECT rowid, channel FROM fw_suppressions WHERE project_id = ?1 AND address_norm = ?2", qp.view_of())?
+        let rs = db.query_params("SELECT channel FROM fw_suppressions WHERE project_id = ?1 AND address_norm = ?2", qp.view_of())?
         if rs.rows.is_empty() { continue }
         let hashed = "sha256:${sha256_hex(addr)}"
         for r in rs.rows {
-            let rid = row_i64(r, 0u64)
-            let ch = row_str(r, 1u64)
-            let up: Vec<bsqlite.OwnedVal> = [sql_text(hashed.clone()), sql_int(rid), sql_text(c.project_id.clone()), sql_text(ch.clone()), sql_text(addr.clone())]
-            let u = db.exec_params("UPDATE OR IGNORE fw_suppressions SET address_norm = ?1 WHERE rowid = ?2 AND project_id = ?3 AND channel = ?4 AND address_norm = ?5", up.view_of())?
-            if u > 0i64 {
-                n += u
-            } else {
-                let dp: Vec<bsqlite.OwnedVal> = [sql_int(rid), sql_text(c.project_id.clone()), sql_text(ch), sql_text(addr.clone())]
-                n += db.exec_params("DELETE FROM fw_suppressions WHERE rowid = ?1 AND project_id = ?2 AND channel = ?3 AND address_norm = ?4", dp.view_of())?
-            }
+            let ch = row_str(r, 0u64)
+            let up: Vec<bsqlite.OwnedVal> = [sql_text(hashed.clone()), sql_text(c.project_id.clone()), sql_text(ch.clone()), sql_text(addr.clone())]
+            n += db.exec_params("UPDATE OR IGNORE fw_suppressions SET address_norm = ?1 WHERE project_id = ?2 AND channel = ?3 AND address_norm = ?4", up.view_of())?
+            let dp: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(ch), sql_text(addr.clone())]
+            n += db.exec_params("DELETE FROM fw_suppressions WHERE project_id = ?1 AND channel = ?2 AND address_norm = ?3", dp.view_of())?
         }
     }
     n
@@ -33,160 +28,6 @@ priv fn scrub_contact_suppressions(mut db: bsqlite.Database, c: CrmContact) -> i
 
 pub fn gdpr_section_count(section: str, n: i64) -> CrmGdprSectionCount {
     CrmGdprSectionCount { section: section.clone(), count: if n > 0i64 { n.to_u64() } else { 0u64 } }
-}
-
-// Shared rowid-guarded delete/update helpers: skip writes when 0 rows match,
-// target rowid directly (zero bsqlite mu_certify_index scans on cold WAL DBs),
-// and reuse one prepared statement when >1 row matches.
-priv fn gdpr_step_rowid_id_rows(
-    mut st: bsqlite.Statement, mut db: bsqlite.Database, rows: [bsqlite.OutRow],
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let n = 0i64
-    for r in rows {
-        st.bind(1u32, sql_int(row_i64(r, 0u64)))?
-        st.bind(2u32, sql_text(row_str(r, 1u64)))?
-        let _ = st.step(mut db)?
-        n += db.changes()
-        st.reset(mut db)?
-    }
-    n
-}
-
-pub fn gdpr_exec_rowid_id_rows(
-    mut db: bsqlite.Database, sql: str, rows: [bsqlite.OutRow],
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    if rows.is_empty() { return 0i64 }
-    if rows.len() == 1u64 {
-        let p: Vec<bsqlite.OwnedVal> = [sql_int(row_i64(rows[0u64], 0u64)), sql_text(row_str(rows[0u64], 1u64))]
-        return db.exec_params(sql, p.view_of())?
-    }
-    let st = db.prepare(sql)?
-    let res: Result<i64, bsqlite.Error> = try { .Ok(gdpr_step_rowid_id_rows(mut st, mut db, rows)?) } catch { e => .Err(e) }
-    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
-    res?
-}
-
-pub fn gdpr_exec_rowid_id_val_rows(
-    mut db: bsqlite.Database, sql: str, rows: [bsqlite.OutRow], extra: str,
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    if rows.is_empty() { return 0i64 }
-    if rows.len() == 1u64 {
-        let p: Vec<bsqlite.OwnedVal> = [sql_int(row_i64(rows[0u64], 0u64)), sql_text(row_str(rows[0u64], 1u64)), sql_text(extra)]
-        return db.exec_params(sql, p.view_of())?
-    }
-    let st = db.prepare(sql)?
-    let res: Result<i64, bsqlite.Error> = try {
-        st.bind(3u32, sql_text(extra))?
-        .Ok(gdpr_step_rowid_id_rows(mut st, mut db, rows)?)
-    } catch { e => .Err(e) }
-    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
-    res?
-}
-
-pub fn gdpr_del_rowid_guarded2(
-    mut db: bsqlite.Database, sel_sql: str, del_sql: str, a: str, b: str,
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let sp: Vec<bsqlite.OwnedVal> = [sql_text(a.clone()), sql_text(b.clone())]
-    let rs = db.query_params(sel_sql, sp.view_of())?
-    if rs.rows.is_empty() { return 0i64 }
-    if rs.rows.len() == 1u64 {
-        let dp: Vec<bsqlite.OwnedVal> = [sql_int(row_i64(rs.rows[0u64], 0u64)), sql_text(a), sql_text(b)]
-        return db.exec_params(del_sql, dp.view_of())?
-    }
-    let st = db.prepare(del_sql)?
-    let res: Result<i64, bsqlite.Error> = try {
-        let n = 0i64
-        st.bind(2u32, sql_text(a))?
-        st.bind(3u32, sql_text(b))?
-        for r in rs.rows {
-            st.bind(1u32, sql_int(row_i64(r, 0u64)))?
-            let _ = st.step(mut db)?
-            n += db.changes()
-            st.reset(mut db)?
-        }
-        .Ok(n)
-    } catch { e => .Err(e) }
-    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
-    res?
-}
-
-pub fn gdpr_del_rowid_col_guarded2(
-    mut db: bsqlite.Database, sel_sql: str, del_sql: str, a: str, b: str,
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let sp: Vec<bsqlite.OwnedVal> = [sql_text(a.clone()), sql_text(b.clone())]
-    let rs = db.query_params(sel_sql, sp.view_of())?
-    if rs.rows.is_empty() { return 0i64 }
-    if rs.rows.len() == 1u64 {
-        let dp: Vec<bsqlite.OwnedVal> = [sql_int(row_i64(rs.rows[0u64], 0u64)), sql_text(a), sql_text(b), sql_text(row_str(rs.rows[0u64], 1u64))]
-        return db.exec_params(del_sql, dp.view_of())?
-    }
-    let st = db.prepare(del_sql)?
-    let res: Result<i64, bsqlite.Error> = try {
-        let n = 0i64
-        st.bind(2u32, sql_text(a))?
-        st.bind(3u32, sql_text(b))?
-        for r in rs.rows {
-            st.bind(1u32, sql_int(row_i64(r, 0u64)))?
-            st.bind(4u32, sql_text(row_str(r, 1u64)))?
-            let _ = st.step(mut db)?
-            n += db.changes()
-            st.reset(mut db)?
-        }
-        .Ok(n)
-    } catch { e => .Err(e) }
-    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
-    res?
-}
-
-pub fn gdpr_exec_rowid_id_pairs(
-    mut db: bsqlite.Database, sql: str, items: [(i64, str)],
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    if items.is_empty() { return 0i64 }
-    if items.len() == 1u64 {
-        let (rid, id) = items[0u64]
-        let p: Vec<bsqlite.OwnedVal> = [sql_int(rid), sql_text(id)]
-        return db.exec_params(sql, p.view_of())?
-    }
-    let st = db.prepare(sql)?
-    let res: Result<i64, bsqlite.Error> = try {
-        let n = 0i64
-        for (rid, id) in items {
-            st.bind(1u32, sql_int(rid))?
-            st.bind(2u32, sql_text(id))?
-            let _ = st.step(mut db)?
-            n += db.changes()
-            st.reset(mut db)?
-        }
-        .Ok(n)
-    } catch { e => .Err(e) }
-    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
-    res?
-}
-
-priv fn gdpr_exec_rowid_pair_const(
-    mut db: bsqlite.Database, sql: str, items: [(i64, str)], extra: str,
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    if items.is_empty() { return 0i64 }
-    if items.len() == 1u64 {
-        let (rid, s) = items[0u64]
-        let p: Vec<bsqlite.OwnedVal> = [sql_int(rid), sql_text(s), sql_text(extra)]
-        return db.exec_params(sql, p.view_of())?
-    }
-    let st = db.prepare(sql)?
-    let res: Result<i64, bsqlite.Error> = try {
-        let n = 0i64
-        st.bind(3u32, sql_text(extra))?
-        for (rid, s) in items {
-            st.bind(1u32, sql_int(rid))?
-            st.bind(2u32, sql_text(s))?
-            let _ = st.step(mut db)?
-            n += db.changes()
-            st.reset(mut db)?
-        }
-        .Ok(n)
-    } catch { e => .Err(e) }
-    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
-    res?
 }
 
 // Revenue events on forget (cl-b584). An event linked as a won deal's
@@ -204,119 +45,115 @@ pub const GDPR_FORGOTTEN_EVENT_PREFIX: str = "forgotten:"
 
 // Fetches the contact's revenue events via idx_crm_rev_contact, checks deal
 // links via idx_crm_deals_revenue, then deletes unlinked events and anonymizes
-// linked ones by rowid + PK guard (zero mu_certify_index scans on cold WAL DBs).
+// linked ones by PRIMARY KEY (bsqlite scans the table on DELETE ... NOT EXISTS).
 priv fn forget_contact_revenue_events(
     mut db: bsqlite.Database, proj: str, cid: str,
 ) -> (i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid)]
-    let rs = db.query_params("SELECT rowid, id FROM fw_revenue_events WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-    if rs.rows.is_empty() { return (0i64, 0i64) }
-    let to_del: Vec<(i64, str)> = []
-    let to_anon: Vec<(i64, str)> = []
+    let rs = db.query_params("SELECT id FROM fw_revenue_events WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let to_del: Vec<str> = []
+    let to_anon: Vec<str> = []
     for r in rs.rows {
-        let rid = row_i64(r, 0u64)
-        let rev_id = row_str(r, 1u64)
+        let rev_id = row_str(r, 0u64)
         let dp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(rev_id.clone())]
         let linked = db.query_params("SELECT 1 FROM fw_deals WHERE project_id = ?1 AND revenue_event_id = ?2 LIMIT 1", dp.view_of())?
-        if linked.rows.is_empty() { to_del.push((rid, rev_id)) } else { to_anon.push((rid, rev_id)) }
+        if linked.rows.is_empty() { to_del.push(rev_id) } else { to_anon.push(rev_id) }
     }
-    let deleted = gdpr_exec_rowid_id_pairs(mut db, "DELETE FROM fw_revenue_events WHERE rowid = ?1 AND id = ?2", to_del.view_of())?
-    let anonymized = gdpr_exec_rowid_id_pairs(
-        mut db,
-        "UPDATE fw_revenue_events SET contact_id = '', external_event_id = 'forgotten:' || id WHERE rowid = ?1 AND id = ?2",
-        to_anon.view_of(),
-    )?
+    let deleted = 0i64
+    for id in to_del {
+        let rp: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+        deleted += db.exec_params("DELETE FROM fw_revenue_events WHERE id = ?1", rp.view_of())?
+    }
+    let anonymized = 0i64
+    for id in to_anon {
+        let rp: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+        anonymized += db.exec_params("UPDATE fw_revenue_events SET contact_id = '', external_event_id = 'forgotten:' || id WHERE id = ?1", rp.view_of())?
+    }
     (deleted, anonymized)
 }
 
-// Fetches (rowid, id) through the secondary index and deletes each row by rowid + id guard.
+// bsqlite scans the table on DELETE with a non-unique secondary index, so
+// forget fetches keys through the secondary index and deletes each row by PK.
 priv fn gdpr_del_by_id(
     mut db: bsqlite.Database, sel_sql: str, del_sql: str, p: [bsqlite.OwnedVal],
 ) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params(sel_sql, p)?
-    gdpr_exec_rowid_id_rows(mut db, del_sql, rs.rows.view_of())?
+    let n = 0i64
+    for r in rs.rows {
+        let kp: Vec<bsqlite.OwnedVal> = [sql_text(row_str(r, 0u64))]
+        n += db.exec_params(del_sql, kp.view_of())?
+    }
+    n
 }
 
 priv fn forget_contact_identities(mut db: bsqlite.Database, proj: str, cid: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid)]
-    let rs = db.query_params("SELECT rowid, kind, value_norm FROM fw_identities WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-    if rs.rows.is_empty() { return 0i64 }
-    let del_sql = "DELETE FROM fw_identities WHERE rowid = ?1 AND project_id = ?2 AND kind = ?3 AND value_norm = ?4"
-    if rs.rows.len() == 1u64 {
-        let r = rs.rows[0u64]
-        let kp: Vec<bsqlite.OwnedVal> = [sql_int(row_i64(r, 0u64)), sql_text(proj), sql_text(row_str(r, 1u64)), sql_text(row_str(r, 2u64))]
-        return db.exec_params(del_sql, kp.view_of())?
+    let rs = db.query_params("SELECT kind, value_norm FROM fw_identities WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let n = 0i64
+    for r in rs.rows {
+        let kp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(row_str(r, 0u64)), sql_text(row_str(r, 1u64))]
+        n += db.exec_params("DELETE FROM fw_identities WHERE project_id = ?1 AND kind = ?2 AND value_norm = ?3", kp.view_of())?
     }
-    let st = db.prepare(del_sql)?
-    let res: Result<i64, bsqlite.Error> = try {
-        let n = 0i64
-        st.bind(2u32, sql_text(proj))?
-        for r in rs.rows {
-            st.bind(1u32, sql_int(row_i64(r, 0u64)))?
-            st.bind(3u32, sql_text(row_str(r, 1u64)))?
-            st.bind(4u32, sql_text(row_str(r, 2u64)))?
-            let _ = st.step(mut db)?
-            n += db.changes()
-            st.reset(mut db)?
-        }
-        .Ok(n)
-    } catch { e => .Err(e) }
-    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
-    res?
+    n
 }
 
 priv fn forget_contact_referrals(mut db: bsqlite.Database, proj: str, cid: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid)]
-    let rs = db.query_params("SELECT rowid, code FROM fw_referrals WHERE project_id = ?1 AND owner_contact_id = ?2", p.view_of())?
-    gdpr_exec_rowid_id_val_rows(mut db, "DELETE FROM fw_referrals WHERE rowid = ?1 AND code = ?2 AND project_id = ?3", rs.rows.view_of(), proj)?
+    let rs = db.query_params("SELECT code FROM fw_referrals WHERE project_id = ?1 AND owner_contact_id = ?2", p.view_of())?
+    let n = 0i64
+    for r in rs.rows {
+        let kp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(row_str(r, 0u64))]
+        n += db.exec_params("DELETE FROM fw_referrals WHERE project_id = ?1 AND code = ?2", kp.view_of())?
+    }
+    n
 }
 
 priv fn forget_contact_attributions(mut db: bsqlite.Database, proj: str, cid: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    gdpr_del_rowid_col_guarded2(
-        mut db,
-        "SELECT rowid, touch_kind FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2",
-        "DELETE FROM fw_attributions WHERE rowid = ?1 AND project_id = ?2 AND contact_id = ?3 AND touch_kind = ?4",
-        proj, cid,
-    )?
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid.clone())]
+    let rs = db.query_params("SELECT touch_kind FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
+    let n = 0i64
+    for r in rs.rows {
+        let kp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid.clone()), sql_text(row_str(r, 0u64))]
+        n += db.exec_params("DELETE FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2 AND touch_kind = ?3", kp.view_of())?
+    }
+    n
 }
 
 // fw_feedback_votes has no project_id, so cast votes are checked against
-// fw_feedback by PK before deleting by rowid + (feedback_id, contact_id).
-// Votes on the contact's own items are deleted before the items themselves so
-// every delete fires trg_crm_fbt_del and a failure on fw_feedback rolls them back.
+// fw_feedback by PK before deleting by (feedback_id, contact_id). Votes on
+// the contact's own items are deleted before the items themselves so every
+// delete fires trg_crm_fbt_del and a failure on fw_feedback rolls them back.
 priv fn forget_contact_feedback(
     mut db: bsqlite.Database, proj: str, cid: str,
 ) -> (i64, i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let cp: Vec<bsqlite.OwnedVal> = [sql_text(cid.clone())]
-    let cast_rows = db.query_params("SELECT rowid, feedback_id FROM fw_feedback_votes WHERE contact_id = ?1", cp.view_of())?
-    let cast_del: Vec<(i64, str)> = []
+    let cast_rows = db.query_params("SELECT feedback_id FROM fw_feedback_votes WHERE contact_id = ?1", cp.view_of())?
+    let cast = 0i64
     for r in cast_rows.rows {
-        let rid = row_i64(r, 0u64)
-        let fb_id = row_str(r, 1u64)
+        let fb_id = row_str(r, 0u64)
         let fp: Vec<bsqlite.OwnedVal> = [sql_text(fb_id.clone()), sql_text(proj.clone())]
         let own = db.query_params("SELECT 1 FROM fw_feedback WHERE id = ?1 AND project_id = ?2 LIMIT 1", fp.view_of())?
-        if !own.rows.is_empty() { cast_del.push((rid, fb_id)) }
+        if own.rows.is_empty() { continue }
+        let vp: Vec<bsqlite.OwnedVal> = [sql_text(fb_id), sql_text(cid.clone())]
+        cast += db.exec_params("DELETE FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2", vp.view_of())?
     }
-    let cast = gdpr_exec_rowid_pair_const(
-        mut db,
-        "DELETE FROM fw_feedback_votes WHERE rowid = ?1 AND feedback_id = ?2 AND contact_id = ?3",
-        cast_del.view_of(), cid.clone(),
-    )?
     let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
-    let items = db.query_params("SELECT rowid, id FROM fw_feedback WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
-    if items.rows.is_empty() { return (cast, 0i64, 0i64) }
+    let items = db.query_params("SELECT id FROM fw_feedback WHERE project_id = ?1 AND contact_id = ?2", p.view_of())?
     let recv = 0i64
     for r in items.rows {
-        let fb_id = row_str(r, 1u64)
+        let fb_id = row_str(r, 0u64)
         let fp: Vec<bsqlite.OwnedVal> = [sql_text(fb_id.clone())]
-        let voters = db.query_params("SELECT rowid, contact_id FROM fw_feedback_votes WHERE feedback_id = ?1", fp.view_of())?
-        recv += gdpr_exec_rowid_id_val_rows(
-            mut db,
-            "DELETE FROM fw_feedback_votes WHERE rowid = ?1 AND contact_id = ?2 AND feedback_id = ?3",
-            voters.rows.view_of(), fb_id,
-        )?
+        let voters = db.query_params("SELECT contact_id FROM fw_feedback_votes WHERE feedback_id = ?1", fp.view_of())?
+        for vr in voters.rows {
+            let vp: Vec<bsqlite.OwnedVal> = [sql_text(fb_id.clone()), sql_text(row_str(vr, 0u64))]
+            recv += db.exec_params("DELETE FROM fw_feedback_votes WHERE feedback_id = ?1 AND contact_id = ?2", vp.view_of())?
+        }
     }
-    let fb_del = gdpr_exec_rowid_id_rows(mut db, "DELETE FROM fw_feedback WHERE rowid = ?1 AND id = ?2", items.rows.view_of())?
+    let fb_del = 0i64
+    for r in items.rows {
+        let fp: Vec<bsqlite.OwnedVal> = [sql_text(row_str(r, 0u64))]
+        fb_del += db.exec_params("DELETE FROM fw_feedback WHERE id = ?1", fp.view_of())?
+    }
     (cast, recv, fb_del)
 }
 
@@ -326,10 +163,10 @@ priv fn forget_contact_rows(mut db: bsqlite.Database, c: CrmContact) -> Vec<CrmG
     let p: Vec<bsqlite.OwnedVal> = [sql_text(c.project_id.clone()), sql_text(c.id.clone())]
     let out: Vec<CrmGdprSectionCount> = [
         gdpr_section_count("identities", forget_contact_identities(mut db, c.project_id.clone(), c.id.clone())?),
-        gdpr_section_count("consents", gdpr_del_by_id(mut db, "SELECT rowid, id FROM fw_consents WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_consents WHERE rowid = ?1 AND id = ?2", p.view_of())?),
-        gdpr_section_count("messages", gdpr_del_by_id(mut db, "SELECT rowid, id FROM fw_messages WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_messages WHERE rowid = ?1 AND id = ?2", p.view_of())?),
-        gdpr_section_count("threads", gdpr_del_by_id(mut db, "SELECT rowid, id FROM fw_threads WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_threads WHERE rowid = ?1 AND id = ?2", p.view_of())?),
-        gdpr_section_count("timeline", gdpr_del_by_id(mut db, "SELECT rowid, id FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_timeline WHERE rowid = ?1 AND id = ?2", p.view_of())?),
+        gdpr_section_count("consents", gdpr_del_by_id(mut db, "SELECT id FROM fw_consents WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_consents WHERE id = ?1", p.view_of())?),
+        gdpr_section_count("messages", gdpr_del_by_id(mut db, "SELECT id FROM fw_messages WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_messages WHERE id = ?1", p.view_of())?),
+        gdpr_section_count("threads", gdpr_del_by_id(mut db, "SELECT id FROM fw_threads WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_threads WHERE id = ?1", p.view_of())?),
+        gdpr_section_count("timeline", gdpr_del_by_id(mut db, "SELECT id FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_timeline WHERE id = ?1", p.view_of())?),
         gdpr_section_count("attributions", forget_contact_attributions(mut db, c.project_id.clone(), c.id.clone())?),
     ]
     let (rev_del, rev_anon) = forget_contact_revenue_events(mut db, c.project_id.clone(), c.id.clone())?
@@ -339,7 +176,7 @@ priv fn forget_contact_rows(mut db: bsqlite.Database, c: CrmContact) -> Vec<CrmG
     out.push(gdpr_section_count("feedback_votes_cast", fb_cast))
     out.push(gdpr_section_count("feedback_votes_received", fb_recv))
     out.push(gdpr_section_count("feedback", fb_del))
-    out.push(gdpr_section_count("deliveries", gdpr_del_by_id(mut db, "SELECT rowid, id FROM fw_deliveries WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_deliveries WHERE rowid = ?1 AND id = ?2", p.view_of())?))
+    out.push(gdpr_section_count("deliveries", gdpr_del_by_id(mut db, "SELECT id FROM fw_deliveries WHERE project_id = ?1 AND contact_id = ?2", "DELETE FROM fw_deliveries WHERE id = ?1", p.view_of())?))
     out.push(gdpr_section_count("referrals", forget_contact_referrals(mut db, c.project_id.clone(), c.id.clone())?))
     out.push(gdpr_section_count("suppressions", scrub_contact_suppressions(mut db, c.clone())?))
     // Must run before forget_contact_deals: it finds the deal/ticket custom
@@ -348,13 +185,8 @@ priv fn forget_contact_rows(mut db: bsqlite.Database, c: CrmContact) -> Vec<CrmG
     out.push(gdpr_section_count("tickets", scrub_contact_tickets(mut db, c.project_id.clone(), c.id.clone())?))
     out.push(gdpr_section_count("deals", forget_contact_deals(mut db, c.project_id.clone(), c.id.clone())?))
     let _ = forget_contact_lead_scores(mut db, c.project_id.clone(), c.id.clone())?
-    let contact_del = gdpr_del_rowid_guarded2(
-        mut db,
-        "SELECT rowid FROM fw_contacts WHERE id = ?1 AND project_id = ?2 LIMIT 1",
-        "DELETE FROM fw_contacts WHERE rowid = ?1 AND id = ?2 AND project_id = ?3",
-        c.id.clone(), c.project_id.clone(),
-    )?
-    out.push(gdpr_section_count("contact", contact_del))
+    let idp: Vec<bsqlite.OwnedVal> = [sql_text(c.id.clone())]
+    out.push(gdpr_section_count("contact", db.exec_params("DELETE FROM fw_contacts WHERE id = ?1", idp.view_of())?))
     out
 }
 

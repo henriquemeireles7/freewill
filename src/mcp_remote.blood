@@ -14,12 +14,11 @@ const MCP_RATE_WINDOW_SECS: i64 = 60i64
 const MCP_RATE_MAX_TOKENS: u64 = 4096u64
 const MCP_RATE_DEFAULT_PER_MIN: u64 = 120u64
 const MCP_LAST_USED_STALE_S: i64 = 60i64
-const MCP_LATEST_PROTOCOL: str = bloodkit.mcp.MCP_HTTP_LATEST_PROTOCOL_VERSION
-const MCP_PROTOCOL_HEADER: str = "MCP-Protocol-Version: 2025-06-18\r\n"
-pub const MCP_FORBIDDEN_CODE: i64 = bloodkit.mcp.MCP_FORBIDDEN_ERROR_CODE
+const MCP_LATEST_PROTOCOL: str = "2025-06-18"
+const MCP_PROTOCOLS: str = "2025-06-18,2025-03-26,2024-11-05"
+pub const MCP_FORBIDDEN_CODE: i64 = -32003i64
 pub const MCP_DENY_HUMAN_ONLY: str = "Forbidden: approval decisions are human-only"
 const MCP_DENY_TOOL: str = "Forbidden: tool not permitted for this token"
-const MCP_DENY_PROJECT: str = "Forbidden: project not permitted for this token"
 
 pub const MCP_SCOPE_CRM_READ: u64 = 1u64
 pub const MCP_SCOPE_CRM_WRITE: u64 = 2u64
@@ -83,9 +82,7 @@ pub struct McpRemoteState {
     priv unlock_ms: Vec<u64> = []
     priv last_idx: u64 = 0u64
     priv evict_cursor: u64 = 0u64
-    priv origins_src: str = ""
-    priv origins_list: Vec<str> = []
-    priv scoped_servers: Map<u64, bloodkit.mcp.McpServer> = Map.new()
+    priv tools_list_cache: Map<u64, str> = Map.new()
 }
 
 pub fn mcp_remote_state_from_env() -> McpRemoteState needs { std.sys.Env } {
@@ -103,9 +100,9 @@ pub fn mcp_remote_state_from_env() -> McpRemoteState needs { std.sys.Env } {
 
 priv fn csv_contains_exact(csv: str, item: str) -> bool {
     if item.is_empty() { return false }
-    if csv == item { return true }
-    if !csv.contains(",") { return false }
-    for part in csv.split(",") { if part == item { return true } }
+    for part in csv.split(",") {
+        if part == item { return true }
+    }
     false
 }
 
@@ -119,8 +116,6 @@ priv fn mcp_scope_bit(scope: str) -> u64 {
 
 /// Parses a scope CSV into a bitmask; any unknown scope or an empty list yields `.None`.
 pub fn mcp_scope_mask(scopes_csv: str) -> Option<u64> {
-    let fast = mcp_scope_bit(scopes_csv)
-    if fast != 0u64 { return .Some(fast) }
     let mask: u64 = 0u64
     for part in scopes_csv.split(",") {
         let bit = mcp_scope_bit(part.trim())
@@ -213,26 +208,14 @@ pub fn mcp_project_permitted(projects_csv: str, args_json: str) -> bool {
     true
 }
 
-priv fn split_allowed_origins(allowed_csv: str) -> Vec<str> {
-    let out: Vec<str> = []
+pub fn mcp_origin_allowed(origin: str, allowed_csv: str) -> bool {
+    let o = ascii_lower(origin.trim())
+    if o.is_empty() || is_local_decisions_origin(o) { return true }
     for part in allowed_csv.split(",") {
-        let p = part.trim()
-        if !p.is_empty() { out.push(p) }
+        let a = ascii_lower(part.trim())
+        if !a.is_empty() && a == o { return true }
     }
-    out
-}
-
-priv fn mcp_origin_ok(mut st: McpRemoteState, origin: str) -> bool {
-    if origin.is_empty() { return true }
-    if is_local_decisions_origin(origin) {
-        let local: Vec<str> = [origin.clone()]
-        return bloodkit.mcp.is_allowed_mcp_origin(origin, local.view_of())
-    }
-    if st.origins_src != st.allowed_origins {
-        st.origins_list = split_allowed_origins(st.allowed_origins)
-        st.origins_src = st.allowed_origins.clone()
-    }
-    bloodkit.mcp.is_allowed_mcp_origin(origin, st.origins_list.view_of())
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -312,8 +295,15 @@ priv fn is_mcp_token_shape(tok: str) -> bool {
     true
 }
 
+priv fn bearer_of(auth_header: str) -> str {
+    let t = auth_header.trim()
+    if t.len() < 7u64 || ascii_lower(t[0u64..7u64].clone()) != "bearer " { return "" }
+    t[7u64..t.len()].trim()
+}
+
 pub fn mcp_authenticate(mut db: bsqlite.Database, auth_header: str, now_s: i64) -> McpAuthResult needs { std.sys.Fs } {
-    let .Some(tok) = bloodkit.mcp.parse_bearer_token(auth_header) else { return .Missing }
+    let tok = bearer_of(auth_header)
+    if tok.is_empty() { return .Missing }
     if !is_mcp_token_shape(tok) { return .Invalid }
     let digest = sha256_hex(tok)
     let p: Vec<bsqlite.OwnedVal> = [sql_text(digest)]
@@ -423,149 +413,135 @@ priv fn mcp_audit_label(tool: str, need: u64) -> str {
     if need != 0u64 || tool == "approval_decide" || tool == "freewill_decide" || tool == "freewill.decide" { tool.clone() } else { "unlisted" }
 }
 
-priv fn mcp_light_server(proto_version: str) -> bloodkit.mcp.McpServer {
-    let empty: Vec<bloodkit.mcp.McpTool> = []
-    bloodkit.mcp.new_mcp_server(bloodkit.mcp.McpServerInfo { name: "freewill", version: "0.1.0", protocol_version: proto_version.clone() }, empty)
-}
-
-priv fn ensure_scoped_mcp_server(mut st: McpRemoteState, mask: u64) {
-    if st.scoped_servers.contains(mask) { return }
+priv fn ensure_mcp_server(mut st: McpRemoteState, mask: u64) {
+    if st.tools_list_cache.contains(mask) { return }
     let full = build_freewill_mcp_server()
     let tools: Vec<bloodkit.mcp.McpTool> = []
     for t in full.tools {
         if mcp_tool_permitted(t.name, mask) { tools.push(t.clone()) }
     }
-    let info = bloodkit.mcp.McpServerInfo { name: full.info.name.clone(), version: full.info.version.clone(), protocol_version: MCP_LATEST_PROTOCOL }
-    st.scoped_servers.insert(mask, bloodkit.mcp.new_mcp_server(info, tools))
+    let srv = bloodkit.mcp.new_mcp_server(full.info.clone(), tools)
+    let list_raw = match bloodkit.mcp.dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"tools/list\"}", |_, _| bloodkit.mcp.mcp_tool_err("noop")) {
+        .Some(resp) => try { std.text.from_utf8_lossy(std.json.Cursor.new(resp).field("result")?.raw()?) } catch { std.json.Bad { .. } => "{\"tools\":[]}" }
+        .None => "{\"tools\":[]}"
+    }
+    st.tools_list_cache.insert(mask, list_raw)
 }
 
 // ---------------------------------------------------------------------------
-// POST /mcp Route (Backed by bloodkit.mcp Streamable HTTP Transport)
+// POST /mcp Route
 // ---------------------------------------------------------------------------
 
-priv fn mcp_status_reason(status: u16) -> str {
-    if status == 202u16 { return "Accepted" }
-    if status == 415u16 { return "Unsupported Media Type" }
-    bloodkit.http.status_reason(status)
+priv fn mcp_reply(status: u16, body: str) -> HttpResponse {
+    http_json(status, bloodkit.http.status_reason(status), body)
 }
 
-priv fn mcp_reply(status: u16, move body: str) -> HttpResponse {
-    HttpResponse { status: status, status_text: mcp_status_reason(status), body: move body, cache: "no-store", extra_headers: MCP_PROTOCOL_HEADER }
+priv fn mcp_with_header(status: u16, msg: str, header: str) -> HttpResponse {
+    let res = http_error(status, msg)
+    res.extra_headers = header.clone()
+    res
 }
 
-priv fn mcp_http_response_from_bk(resp: (u16, str, Vec<(str, str)>), presented_token: bool) -> HttpResponse {
-    let (status, body, headers) = resp
-    if headers.len() == 3u64 && headers[0u64].0 == "Content-Type" && headers[1u64].1 == MCP_LATEST_PROTOCOL && headers[2u64].1 == "no-store" {
-        return mcp_reply(status, move body)
+priv fn mcp_unauthorized(presented: bool) -> HttpResponse {
+    if presented {
+        return mcp_with_header(401u16, "invalid, expired or revoked MCP token", "WWW-Authenticate: Bearer realm=\"freewill-mcp\", error=\"invalid_token\"\r\n")
     }
-    let extra = std.bytes.Bytes.with_capacity(96u64)
-    let cache = "no-store"
-    for (k, v) in headers {
-        if k == "Content-Type" { continue }
-        if k == "Cache-Control" { cache = v.clone(); continue }
-        if k == "WWW-Authenticate" {
-            extra.push_str(if presented_token { "WWW-Authenticate: Bearer realm=\"freewill-mcp\", error=\"invalid_token\"\r\n" } else { "WWW-Authenticate: Bearer realm=\"freewill-mcp\"\r\n" })
-            continue
-        }
-        extra.push_str(k); extra.push_str(": "); extra.push_str(v); extra.push_str("\r\n")
-    }
-    HttpResponse { status: status, status_text: mcp_status_reason(status), body: move body, cache: move cache, extra_headers: std.bytes.Bytes.into_str_lossy(move extra) }
+    mcp_with_header(401u16, "MCP bearer token required", "WWW-Authenticate: Bearer realm=\"freewill-mcp\"\r\n")
 }
 
-priv fn mcp_bk_noop(_name: str, _args: str) -> bloodkit.mcp.McpResponse {
-    bloodkit.mcp.mcp_tool_err("handled out-of-band")
-}
-
-priv fn mcp_negotiated_init_protocol(body: str) -> str {
-    if !body.contains("protocolVersion") { return MCP_LATEST_PROTOCOL }
+priv fn mcp_initialize_result(body: str) -> str {
     let requested = try { std.json.Cursor.new(body).field("params")?.str_or("protocolVersion", "")? } catch { std.json.Bad { .. } => "" }
-    let trimmed = requested.trim()
-    if !trimmed.is_empty() && bloodkit.mcp.validate_mcp_protocol_version(trimmed) { return trimmed }
-    MCP_LATEST_PROTOCOL
-}
-
-priv fn mcp_bk_transport_reject(req: HttpRequest, origin_ok: bool, decision: bloodkit.mcp.McpAuthDecision, presented: bool) -> HttpResponse {
-    let origins: Vec<str> = if origin_ok && !req.origin_header.is_empty() { [req.origin_header.clone()] } else { [] }
-    let bk_req = bloodkit.mcp.McpHttpRequest {
-        method: req.method.clone(), origin: req.origin_header.clone(), authorization: req.auth_header.clone(),
-        content_type: req.content_type.clone(), mcp_protocol_version: req.mcp_protocol.clone(), body: req.body.clone(),
-    }
-    let resp = bloodkit.mcp.handle_http_request(mcp_light_server(MCP_LATEST_PROTOCOL), bk_req, origins.view_of(), |_| decision.clone(), |_| false, mcp_bk_noop)
-    mcp_http_response_from_bk(resp, presented)
-}
-
-priv fn mcp_auth_and_rate_decision(
-    mut db: bsqlite.Database, mut st: McpRemoteState, auth_header: str, now: i64,
-) -> (bloodkit.mcp.McpAuthDecision, bool, Option<McpAuth>) needs { std.sys.Fs } {
-    let auth = match mcp_authenticate(mut db, auth_header, now / 1000i64) {
-        .Granted(a) => a
-        .Missing => return (.Unauthorized("MCP bearer token required"), false, .None)
-        .Invalid => return (.Unauthorized("invalid, expired or revoked MCP token"), true, .None)
-        .Unavailable => return (.Unavailable("token store unavailable"), false, .None)
-    }
-    let retry_s = mcp_rate_check(mut st, auth.token_id, now)
-    if retry_s > 0i64 { return (.RateLimited(retry_s), false, .None) }
-    (.Allow, false, .Some(auth))
+    let w = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_str("protocolVersion", if csv_contains_exact(MCP_PROTOCOLS, requested) { requested } else { MCP_LATEST_PROTOCOL })
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "freewill")
+    w.field_str("version", "0.1.0")
+    w.end_object()
+    w.end_object()
+    w.finish()
 }
 
 priv fn mcp_remote_tool_call(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, auth: McpAuth, rpc: bloodkit.mcp.McpRequest, now: i64,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
     let started = now_ms()
-    let dotted = is_legacy_dotted_mcp_tool(rpc.tool_name)
-    let canon = if dotted { canonical_mcp_tool_name(rpc.tool_name) } else { rpc.tool_name.clone() }
+    let canon = canonical_mcp_tool_name(rpc.tool_name)
     let need = mcp_tool_scope_canon(canon)
     let label = mcp_audit_label(canon, need)
     let tool_denial = mcp_scoped_denial(canon, need, auth.scope_mask)
-    let denial = if !tool_denial.is_empty() { tool_denial } else if !mcp_project_permitted(auth.projects_csv, rpc.args_json) { MCP_DENY_PROJECT } else { "" }
+    let denial = if !tool_denial.is_empty() {
+        tool_denial
+    } else if !mcp_project_permitted(auth.projects_csv, rpc.args_json) {
+        "Forbidden: project not permitted for this token"
+    } else {
+        ""
+    }
     if !denial.is_empty() {
         mcp_audit(mut db, auth.token_id, label, false, MCP_FORBIDDEN_CODE, now_ms() - started, now / 1000i64)
-        return mcp_reply(200u16, move bloodkit.mcp.encode_jsonrpc_error(rpc.id_raw, MCP_FORBIDDEN_CODE, denial))
+        return mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_error(rpc.id_raw, MCP_FORBIDDEN_CODE, denial))
     }
     let (reply, ok) = mcp_tool_call_reply(mut db, mut crm_db, rpc.id_raw, canon, rpc.args_json)
     mcp_audit(mut db, auth.token_id, label, ok, 0i64, now_ms() - started, now / 1000i64)
-    mcp_reply(200u16, move reply)
-}
-
-priv fn mcp_remote_rpc_via_bk(mut st: McpRemoteState, auth: McpAuth, body: str) -> HttpResponse {
-    let proto = mcp_negotiated_init_protocol(body)
-    if proto != MCP_LATEST_PROTOCOL {
-        return mcp_http_response_from_bk(bloodkit.mcp.handle_http_rpc(mcp_light_server(proto), body, .Allow, |_| false, mcp_bk_noop), false)
-    }
-    ensure_scoped_mcp_server(mut st, auth.scope_mask)
-    let .Some(srv) = st.scoped_servers.get_view(auth.scope_mask) else { return http_error(500u16, "MCP server unavailable") }
-    mcp_http_response_from_bk(bloodkit.mcp.handle_http_rpc(srv, body, .Allow, |_| true, mcp_bk_noop), false)
+    mcp_reply(200u16, reply)
 }
 
 priv fn mcp_remote_rpc(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut st: McpRemoteState, auth: McpAuth, body: str, now: i64,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
-    if !body.contains("\"tools/call\"") && !body.contains("\\/") && !body.contains("\\u") {
-        return mcp_remote_rpc_via_bk(mut st, auth, body)
+    if body.trim().starts_with("[") {
+        return mcp_reply(400u16, bloodkit.mcp.encode_jsonrpc_error("null", -32600i64, "Invalid Request: batch requests are not supported"))
     }
     let rpc = match bloodkit.mcp.parse_rpc_line_detailed(body) {
         .Ok(r) => r
-        .Err(f) => {
-            let res = mcp_remote_rpc_via_bk(mut st, auth, body)
-            if !f.is_notification && f.error.error_code == -32602i64 { return mcp_reply(400u16, move res.body) }
-            return res
+        .Err(f) => return match bloodkit.mcp.encode_rpc_parse_error(f) {
+            .Some(s) => mcp_reply(400u16, s)
+            .None => HttpResponse { status: 202u16, status_text: "Accepted", body: "" }
         }
     }
-    if rpc.method != "tools/call" || !rpc.has_id { return mcp_remote_rpc_via_bk(mut st, auth, body) }
-    mcp_remote_tool_call(mut db, mut crm_db, auth, rpc, now)
+    if rpc.method.starts_with("notifications/") || !rpc.has_id {
+        return HttpResponse { status: 202u16, status_text: "Accepted", body: "" }
+    }
+    if rpc.method == "initialize" {
+        return mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_result(rpc.id_raw, mcp_initialize_result(body)))
+    }
+    if rpc.method == "ping" {
+        return mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_result(rpc.id_raw, "{}"))
+    }
+    if rpc.method == "tools/list" {
+        ensure_mcp_server(mut st, auth.scope_mask)
+        let .Some(cached) = st.tools_list_cache.get_view(auth.scope_mask) else { return http_error(500u16, "MCP server unavailable") }
+        return mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_result(rpc.id_raw, cached))
+    }
+    if rpc.method == "tools/call" {
+        return mcp_remote_tool_call(mut db, mut crm_db, auth, rpc, now)
+    }
+    mcp_reply(200u16, bloodkit.mcp.encode_jsonrpc_error(rpc.id_raw, -32601i64, "Method not found: ${rpc.method}"))
 }
 
 pub fn route_mcp_remote(
     mut db: bsqlite.Database, mut crm_db: bsqlite.Database, mut st: McpRemoteState, req: HttpRequest, now: i64,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
-    if req.method != "POST" { return mcp_bk_transport_reject(req, true, .Allow, false) }
-    if !mcp_origin_ok(mut st, req.origin_header) { return mcp_bk_transport_reject(req, false, .Allow, false) }
-    let (decision, presented, auth_opt) = mcp_auth_and_rate_decision(mut db, mut st, req.auth_header, now)
-    let .Some(auth) = auth_opt else { return mcp_bk_transport_reject(req, true, decision, presented) }
-    if !bloodkit.mcp.is_json_content_type(req.content_type)
-        || !bloodkit.mcp.validate_mcp_protocol_version(req.mcp_protocol)
-        || req.body.len() > bloodkit.mcp.MCP_HTTP_MAX_BODY_BYTES {
-        return mcp_bk_transport_reject(req, true, .Allow, false)
+    if req.method != "POST" { return mcp_with_header(405u16, "Use POST for MCP JSON-RPC", "Allow: POST\r\n") }
+    if !mcp_origin_allowed(req.origin_header, st.allowed_origins) { return http_error(403u16, "Forbidden: untrusted Origin") }
+    let auth = match mcp_authenticate(mut db, req.auth_header, now / 1000i64) {
+        .Granted(a) => a
+        .Missing => return mcp_unauthorized(false)
+        .Invalid => return mcp_unauthorized(true)
+        .Unavailable => return http_error(503u16, "token store unavailable")
+    }
+    let retry_s = mcp_rate_check(mut st, auth.token_id, now)
+    if retry_s > 0i64 { return mcp_with_header(429u16, "MCP rate limit exceeded", "Retry-After: ${retry_s}\r\n") }
+    if !req.content_type.starts_with("application/json") { return http_error(415u16, "Content-Type must be application/json") }
+    if !req.mcp_protocol.is_empty() && !csv_contains_exact(MCP_PROTOCOLS, req.mcp_protocol) {
+        return http_error(400u16, "Unsupported MCP-Protocol-Version")
     }
     mcp_remote_rpc(mut db, mut crm_db, mut st, auth, req.body, now)
 }

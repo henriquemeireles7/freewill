@@ -4,10 +4,10 @@ Lock {
       name: "bloodkit.http"
       url: "https://github.com/henriquemeireles7/bloodkit.git"
       version: "0.1.0"
-      commit: "c21e5bb1d5e919e62b739b048f2c2b58888883b1"
-      hash: "blake3:6fe4e59795b5232933323a4782a11d6e19867c766823ba5e8b00393e16bcc227"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:f14a2c99f9282937e65608bb164044bbc7f21f9103327491d4b4758d075c1bdc"
       path: "packages/http"
-      deps: ["brotli", "tls", "tls.io"]
+      deps: ["brotli", "clot.lib", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     }
     LockedDep {

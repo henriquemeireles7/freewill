@@ -119,7 +119,7 @@
     <text x="42" y="236" class="sans" font-size="12.5" fill="#B4C1D4">Gen 3 &amp; Health</text>
 
     <line x1="14" y1="334" x2="178" y2="334" stroke="#2B3648"/>
-    <text x="14" y="356" class="mono" font-size="11" fill="#8E9EB5">Engine  <tspan fill="#B4C1D4">freewill 0.1.0</tspan></text>
+    <text x="14" y="356" class="mono" font-size="11" fill="#8E9EB5">Engine  <tspan fill="#B4C1D4">freewill</tspan></text>
     <text x="14" y="375" class="mono" font-size="11" fill="#8E9EB5">Store   <tspan fill="#B4C1D4">bsqlite WAL</tspan></text>
     <text x="14" y="394" class="mono" font-size="11" fill="#8E9EB5">Mode    <tspan fill="#5EEAD4">Zero-CDN UI</tspan></text>
     <text x="14" y="411" class="sans" font-size="10" fill="#8E9EB5">Synthetic demo snapshot</text>

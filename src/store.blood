@@ -194,30 +194,17 @@ priv fn upgrade_decisions_v8(mut db: bsqlite.Database) needs { std.sys.Fs, std.s
     }?
 }
 
-// v9: adds project-scoped due-review index behind user_version = 9
-// so already-migrated DBs execute 0 write-lock DDLs on open_store().
-priv fn upgrade_decisions_v9(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let tx_stats = bloodkit.sqlite.BusyStats {}
-    bloodkit.sqlite.with_immediate_tx(mut db, mut tx_stats) { mut d =>
-        let _ = d.exec("CREATE INDEX IF NOT EXISTS idx_fw_dec_review_proj ON fw_decisions(project_id, outcome, review_at, decided_at)")?
-        let _ = d.exec("PRAGMA user_version = 9")?
-    }?
-}
-
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let uv = db.query("PRAGMA user_version")?
     let ver = if !uv.rows.is_empty() { row_i64(uv.rows[0u64], 0u64) } else { 0i64 }
-    if ver >= 9i64 {
+    if ver >= 8i64 {
         return
     }
     if ver < 7i64 {
         init_schema_v6(mut db, ver)?
         upgrade_otel_watermark(mut db)?
     }
-    if ver < 8i64 {
-        upgrade_decisions_v8(mut db)?
-    }
-    upgrade_decisions_v9(mut db)?
+    upgrade_decisions_v8(mut db)?
 }
 
 priv fn init_schema_v6(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -583,7 +570,6 @@ priv fn init_schema_v6(mut db: bsqlite.Database, ver: i64) needs { std.sys.Fs } 
         CREATE INDEX IF NOT EXISTS idx_fw_dec_supersedes ON fw_decisions(supersedes_id) WHERE supersedes_id != '';
         CREATE INDEX IF NOT EXISTS idx_fw_dec_calib_outcome ON fw_decisions(project_id, outcome, confidence_pct) WHERE outcome != '';
         CREATE INDEX IF NOT EXISTS idx_fw_dec_review_range ON fw_decisions(outcome, review_at, project_id, status);
-        CREATE INDEX IF NOT EXISTS idx_fw_dec_review_proj ON fw_decisions(project_id, outcome, review_at, decided_at);
 
         CREATE TABLE IF NOT EXISTS fw_decision_options (
             id TEXT NOT NULL,

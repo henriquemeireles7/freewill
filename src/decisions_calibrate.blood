@@ -383,10 +383,10 @@ priv fn count_due_for_review(mut db: bsqlite.Database, proj: str, now_iso: str) 
             p.view_of(),
         )?
     } else {
-        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(now_iso)]
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(now_iso), sql_text(proj)]
         dec_db_query(
             mut db,
-            "SELECT COUNT(*) FROM fw_decisions WHERE project_id = ?1 AND outcome = '' AND review_at >= '1' AND review_at <= ?2 AND status IN ('decided', 'auto_decided')",
+            "SELECT COUNT(*) FROM fw_decisions WHERE outcome = '' AND review_at >= '1' AND review_at <= ?1 AND project_id = ?2 AND status IN ('decided', 'auto_decided')",
             p.view_of(),
         )?
     }
@@ -492,10 +492,10 @@ pub fn list_due_review_decisions(
             p.view_of(),
         )?
     } else {
-        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(as_of.clone()), sql_int(lim)]
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(as_of.clone()), sql_text(proj), sql_int(lim)]
         dec_db_query(
             mut db,
-            "SELECT ${DECISION_COLS} FROM fw_decisions WHERE project_id = ?1 AND outcome = '' AND review_at >= '1' AND review_at <= ?2 AND status IN ('decided', 'auto_decided') ORDER BY review_at ASC, decided_at ASC LIMIT ?3",
+            "SELECT ${DECISION_COLS} FROM fw_decisions WHERE outcome = '' AND review_at >= '1' AND review_at <= ?1 AND project_id = ?2 AND status IN ('decided', 'auto_decided') ORDER BY review_at ASC, decided_at ASC LIMIT ?3",
             p.view_of(),
         )?
     }

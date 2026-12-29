@@ -1,0 +1,23 @@
+namespace freewill
+
+test "cl-6791: shared verifier preserves raw body and timestamped signing formats" {
+    let fixture = "local-webhook-fixture"
+    let body = " { \"state\": \"prêt\" }\n"
+    let now = 1_760_000_000_000i64
+    let raw = hmac_sha256_hex(fixture, body)
+    assert verify_webhook_signature(fixture, raw, "", body, now)
+    assert verify_webhook_signature(fixture, "SHA256=$raw", " ", body, now)
+    assert !verify_webhook_signature(fixture, raw, "", body.trim(), now)
+    assert !verify_webhook_signature(fixture, raw, "1760000000", body, now)
+    assert !verify_webhook_signature("", raw, "", body, now)
+    for ts in ["1760000000", "1760000000000", "01760000000"] {
+        let signature = "sha256=${hmac_sha256_hex(fixture, "${ts}.${body}")}"
+        assert verify_webhook_signature(fixture, signature, " $ts ", body, now)
+        assert !verify_webhook_signature(fixture, signature, "", body, now)
+        assert !verify_webhook_signature(fixture, signature, "oops", body, now)
+        assert verify_webhook_signature(fixture, signature, ts, body, now - 300_000i64)
+        assert verify_webhook_signature(fixture, signature, ts, body, now + 300_000i64)
+        assert !verify_webhook_signature(fixture, signature, ts, body, now - 300_001i64)
+        assert !verify_webhook_signature(fixture, signature, ts, body, now + 300_001i64)
+    }
+}
