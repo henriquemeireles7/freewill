@@ -79,6 +79,40 @@ pub struct LoopTickSummary {
 // Row Hydrators & Deterministic Step Helpers
 // ---------------------------------------------------------------------------
 
+@derive(Eq, Show)
+pub enum WorkflowRunStatus {
+    Queued,
+    RetryWait,
+    Succeeded,
+    DeadLetter,
+}
+
+pub fn parse_workflow_run_status(raw: str) -> WorkflowRunStatus fails { LoopError } {
+    match ascii_lower(raw.trim()) {
+        "queued" => .Queued
+        "retry_wait" => .RetryWait
+        "succeeded" => .Succeeded
+        "dead_letter" => .DeadLetter
+        _ => fail LoopError { message: "invalid workflow run status: ${raw}" }
+    }
+}
+
+pub fn workflow_run_status_str(s: WorkflowRunStatus) -> str {
+    match s {
+        .Queued => "queued"
+        .RetryWait => "retry_wait"
+        .Succeeded => "succeeded"
+        .DeadLetter => "dead_letter"
+    }
+}
+
+pub fn can_transition_workflow_run(from: WorkflowRunStatus, to: WorkflowRunStatus) -> bool {
+    match from {
+        .Queued | .RetryWait => to == .Succeeded || to == .RetryWait || to == .DeadLetter
+        .Succeeded | .DeadLetter => false
+    }
+}
+
 priv fn workflow_from_row(row: bsqlite.OutRow) -> WorkflowRecord {
     WorkflowRecord {
         id: row_str(row, 0u64), project_id: row_str(row, 1u64), name: row_str(row, 2u64),
@@ -406,18 +440,22 @@ priv fn process_due_retry(
     if wf.paused || wf.money_gated || is_kill_switch_active(mut db, wf.project_id)? { return .None }
     let (ok, output_text, error_msg) = execute_workflow_step(wf.step_spec, run.payload_json)
     let next_attempt = run.attempt + 1i64
-    let is_dlq = !ok && next_attempt >= run.max_retries
-    let status = if ok { "succeeded" } else if is_dlq { "dead_letter" } else { "retry_wait" }
-    let next_retry = if !ok && !is_dlq { now + retry_backoff_ms(next_attempt) } else { 0i64 }
-    let ended = if ok || is_dlq { now } else { 0i64 }
+    let target: WorkflowRunStatus = if ok { .Succeeded } else if next_attempt >= run.max_retries { .DeadLetter } else { .RetryWait }
+    let from_opt: Option<WorkflowRunStatus> = try parse_workflow_run_status(run.status.clone())
+    if from_opt is .Some(from_st) && !can_transition_workflow_run(from_st, target) { return .None }
+    let status = workflow_run_status_str(target)
+    let is_dlq = target == .DeadLetter
+    let next_retry = if target == .RetryWait { now + retry_backoff_ms(next_attempt) } else { 0i64 }
+    let ended = if target == .Succeeded || is_dlq { now } else { 0i64 }
     let upd: Vec<bsqlite.OwnedVal> = [
         sql_text(status.clone()), sql_int(next_attempt), sql_text(output_text),
         sql_text(error_msg.clone()), sql_int(next_retry), sql_int(ended), sql_text(run.id.clone()),
     ]
-    let _ = db.exec_params(
-        "UPDATE fw_workflow_runs SET status = ?1, attempt = ?2, output_text = ?3, error_msg = ?4, next_retry_ms = ?5, ended_ms = ?6 WHERE id = ?7",
+    let changed = db.exec_params(
+        "UPDATE fw_workflow_runs SET status = ?1, attempt = ?2, output_text = ?3, error_msg = ?4, next_retry_ms = ?5, ended_ms = ?6 WHERE id = ?7 AND status = 'retry_wait'",
         upd.view_of(),
     )?
+    if changed == 0i64 { return .None }
     if is_dlq {
         let _ = insert_dead_letter(mut db, run.id.clone(), run.workflow_id.clone(), run.project_id.clone(), run.payload_json.clone(), error_msg, now)?
     }
@@ -507,11 +545,22 @@ pub fn replay_dead_letter(
             fail LoopError { message: "money_gated dead letter cannot auto-replay; trigger with a fresh approval_token" }
         }
     }
+    let upd: Vec<bsqlite.OwnedVal> = [sql_text(dlq.id.clone())]
+    let changed = db.exec_params("UPDATE fw_dead_letters SET replayed = 1 WHERE id = ?1 AND replayed = 0", upd.view_of())?
+    if changed == 0i64 { fail LoopError { message: "dead letter already replayed" } }
     let replay_key = "replay:${dlq.id}:${make_id("rp")}"
-    let run = trigger_workflow(mut db, dlq.workflow_id, replay_key, dlq.payload_json, now)?
-    let upd: Vec<bsqlite.OwnedVal> = [sql_text(dlq.id)]
-    let _ = db.exec_params("UPDATE fw_dead_letters SET replayed = 1 WHERE id = ?1", upd.view_of())?
-    run
+    try {
+        trigger_workflow(mut db, dlq.workflow_id, replay_key, dlq.payload_json, now)?
+    } catch {
+        LoopError { message } => {
+            let _ = try db.exec_params("UPDATE fw_dead_letters SET replayed = 0 WHERE id = ?1", upd.view_of())
+            fail LoopError { message: message }
+        }
+        e => {
+            let _ = try db.exec_params("UPDATE fw_dead_letters SET replayed = 0 WHERE id = ?1", upd.view_of())
+            fail e
+        }
+    }
 }
 
 pub fn list_workflow_runs(

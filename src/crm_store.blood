@@ -539,7 +539,7 @@ priv fn crm_write_txn(mut db: bsqlite.Database, upgrade: bool) needs { std.sys.F
         .Ok(())
     } catch { e => .Err(e) }
     match res {
-        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
 }
@@ -588,7 +588,7 @@ pub fn crm_feedback_flush_ltv(mut db: bsqlite.Database) -> bool needs { std.sys.
     if probe.rows.is_empty() { return false }
     let _ = db.exec("BEGIN IMMEDIATE")?
     match try crm_feedback_apply_ltv(mut db) {
-        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
     true

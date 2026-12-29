@@ -589,7 +589,7 @@ pub fn open_ticket(
         .Ok(())
     } catch { e => .Err(e) }
     match res {
-        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
     let mg_s = if t.money_gated { "true" } else { "false" }
@@ -628,7 +628,7 @@ pub fn persist_ticket_state(
         .Ok(())
     } catch { e => .Err(e) }
     match res {
-        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
 }

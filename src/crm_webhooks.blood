@@ -130,210 +130,6 @@ pub fn init_crm_webhooks_schema(mut db: bsqlite.Database) needs { std.sys.Fs } f
 }
 
 // ---------------------------------------------------------------------------
-// URL SSRF Guard, Event Subscriptions & HMAC-SHA256 Signing
-// ---------------------------------------------------------------------------
-
-pub fn webhook_allow_local_env() -> bool needs { std.sys.Env } {
-    let raw = ascii_lower((std.sys.Env.var("FREEWILL_WEBHOOK_ALLOW_LOCAL") ?? "").trim())
-    raw == "1" || raw == "true" || raw == "yes"
-}
-
-pub fn validate_webhook_url_with(raw_url: str, allow_local: bool) -> str fails { CrmError } {
-    let u = raw_url.trim()
-    if u.is_empty() || u.len() > 2048u64 {
-        fail crm_err("webhook url must be 1..2048 characters")
-    }
-    let .Some(parsed_ng) = clot.lib.netguard.parse_url(u.clone()) else {
-        fail crm_err("invalid webhook url")
-    }
-    if parsed_ng.has_userinfo {
-        fail crm_err("webhook url must not contain userinfo")
-    }
-    if parsed_ng.scheme != "https" && !(allow_local && parsed_ng.scheme == "http") {
-        fail crm_err("webhook url must use https:// (or loopback http:// only when FREEWILL_WEBHOOK_ALLOW_LOCAL=1)")
-    }
-    if parsed_ng.scheme == "http" && !clot.lib.netguard.is_loopback_host(parsed_ng.host) {
-        fail crm_err("plain http:// webhook url is only allowed for loopback hosts when FREEWILL_WEBHOOK_ALLOW_LOCAL=1")
-    }
-    if !allow_local && !clot.lib.netguard.is_safe_http_url(u.clone()) {
-        fail crm_err("webhook url blocked by SSRF policy")
-    }
-    if bloodkit.http.parse_client_url_parts(u.clone(), allow_local) is .Err(msg) {
-        fail crm_err("webhook url blocked by SSRF policy: ${msg}")
-    }
-    u
-}
-
-priv fn is_valid_event_pattern(s: str) -> bool {
-    if s == "*" { return true }
-    if s.is_empty() || s.len() > 64u64 { return false }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
-        if !ok { return false }
-    }
-    true
-}
-
-priv fn push_event_pattern(mut out: Vec<str>, raw: str) fails { CrmError } {
-    let p = ascii_lower(raw.trim())
-    if p.is_empty() { return }
-    if !is_valid_event_pattern(p.clone()) {
-        fail crm_err("invalid webhook event_type: ${raw}")
-    }
-    if !out.contains(p.clone()) { out.push(p) }
-}
-
-pub fn normalize_webhook_events(raw_events: [str]) -> str fails { CrmError } {
-    let out: Vec<str> = []
-    for ev in raw_events { push_event_pattern(mut out, ev)? }
-    if out.is_empty() { return "[\"*\"]" }
-    std.json.encode(out)
-}
-
-pub fn webhook_events_match(event_types_json: str, event_type: str) -> bool {
-    if event_types_json == "[\"*\"]" || event_types_json.contains("\"*\"") { return true }
-    event_types_json.contains("\"${event_type}\"")
-}
-
-pub fn crm_webhook_sign_parts(secret: str, ts_s: i64, payload_json: str) -> (str, str) {
-    let mac = hmac_sha256_hex(secret, "${ts_s}.${payload_json}")
-    ("t=${ts_s},v1=${mac}", mac)
-}
-
-pub fn crm_webhook_verify_signature(secret: str, sig_header: str, payload_json: str) -> bool {
-    let raw = sig_header.trim()
-    if !raw.starts_with("t=") { return false }
-    let comma = try { raw.find(",v1=")? } catch { std.NotFound { .. } => return false }
-    let ts_str = raw[2u64..comma].clone()
-    let got_hex = raw[(comma + 4u64)..raw.len()].clone()
-    if ts_str.is_empty() || got_hex.len() != 64u64 { return false }
-    let ts_s = try { std.num.parse_i64(ts_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
-    let expected = hmac_sha256_hex(secret, "${ts_s}.${payload_json}")
-    ct_eq(got_hex, expected)
-}
-
-priv fn generate_webhook_secret() -> str needs { std.sys.Clock, std.sys.Random } {
-    let raw = try {
-        let bs = std.sys.Random.bytes(32u64)?
-        bytes_to_hex(bs.view_of())
-    } catch {
-        std.os.Errno { .. } => sha256_hex("${std.sys.Clock.wall().ns}|whsec")
-    }
-    "whsec_${raw}"
-}
-
-priv fn validate_webhook_secret(raw: str) -> str needs { std.sys.Clock, std.sys.Random } fails { CrmError } {
-    let s = raw.trim()
-    if s.is_empty() { return generate_webhook_secret() }
-    if s.len() < 8u64 || s.len() > 256u64 {
-        fail crm_err("webhook secret must be 8..256 characters")
-    }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b <= 32u8 || b >= 127u8 { fail crm_err("webhook secret must contain printable non-space ASCII") }
-    }
-    s
-}
-
-// ---------------------------------------------------------------------------
-// PII-Free Default Payload Builder & Secret Redaction
-// ---------------------------------------------------------------------------
-
-priv fn fast_clean_str(s: str, max_len: u64) -> str {
-    let n = s.len()
-    if n == 0u64 { return "" }
-    if n <= max_len {
-        let bs: [u8] = s
-        let clean = true
-        let i: u64 = 0u64
-        while i < n {
-            let b = bs[i]
-            if b < 32u8 || b >= 127u8 { clean = false; break }
-            i += 1u64
-        }
-        if clean && bs[0u64] > 32u8 && bs[n - 1u64] > 32u8 { return s.clone() }
-    }
-    crm_clean_text(s, max_len)
-}
-
-priv fn redact_webhook_text(s: str, include_pii: bool) -> str {
-    if s.is_empty() { return "" }
-    if include_pii {
-        if !clot.lib.redact.has_secret(s) { return s.clone() }
-        return clot.lib.redact.redact(s)
-    }
-    if !contains_sensitive_data(s) { return s.clone() }
-    bloodkit.vault.redact_secrets(clot.lib.redact.redact(s))
-}
-
-priv fn write_safe_meta_field(mut w: std.json.Writer, c: std.json.Cursor, key: str) {
-    let f_opt: Option<std.json.Cursor> = try { c.get_field(key.clone())? } catch { std.json.Bad { .. } => .None }
-    let .Some(f) = f_opt else { return }
-    let s_opt: Option<str> = try { .Some(f.as_str()?) } catch { std.json.Bad { .. } => .None }
-    if s_opt is .Some(s) {
-        w.field_str(key, fast_clean_str(s, 256u64))
-        return
-    }
-    let n_opt: Option<i64> = try { .Some(f.as_i64()?) } catch { std.json.Bad { .. } => .None }
-    if n_opt is .Some(n) {
-        w.field_i64(key, n)
-        return
-    }
-    let b_opt: Option<bool> = try { .Some(f.as_bool()?) } catch { std.json.Bad { .. } => .None }
-    if b_opt is .Some(b) {
-        w.field_bool(key, b)
-    }
-}
-
-priv fn filter_non_pii_meta(meta_json: str) -> str {
-    let trimmed = meta_json.trim()
-    if trimmed.is_empty() || trimmed == "{}" { return "{}" }
-    let c = std.json.Cursor.new(trimmed)
-    let w = std.json.Writer.with_capacity(trimmed.len() + 16u64)
-    w.begin_object()
-    let keys: [str; 19] = [
-        "deal_id", "ticket_id", "contact_id", "stage", "status", "amount_cents",
-        "currency", "priority", "category", "from_stage", "to_stage", "breach_kind",
-        "money_gated", "account_id", "owner_id", "pipeline_id",
-        "first_response_due_s", "resolution_due_s", "win_probability_pct",
-    ]
-    for k in keys {
-        if trimmed.contains(k) { write_safe_meta_field(mut w, c, k) }
-    }
-    w.end_object()
-    w.finish()
-}
-
-pub fn build_webhook_payload(
-    project_id: str,
-    event_type: str,
-    entity_id: str,
-    idempotency_key: str,
-    occurred_at: i64,
-    meta_json: str,
-    include_pii: bool,
-) -> str {
-    let safe_meta = if include_pii {
-        let trimmed = meta_json.trim()
-        if trimmed.is_empty() { "{}" } else { fast_clean_str(trimmed, 4096u64) }
-    } else {
-        filter_non_pii_meta(meta_json)
-    }
-    let w = std.json.Writer.with_capacity(safe_meta.len() + 192u64)
-    w.begin_object()
-    w.field_str("event_type", event_type)
-    w.field_str("project_id", project_id)
-    w.field_str("entity_id", entity_id)
-    w.field_str("idempotency_key", idempotency_key)
-    w.field_i64("occurred_at", occurred_at)
-    w.end_object()
-    let head = w.finish()
-    let raw = "${head[0u64..(head.len() - 1u64)]},\"meta\":${safe_meta}}"
-    redact_webhook_text(raw, include_pii)
-}
-
-// ---------------------------------------------------------------------------
 // Endpoint CRUD (Secrets Always Masked Outside Register)
 // ---------------------------------------------------------------------------
 
@@ -497,16 +293,49 @@ pub fn crm_webhook_enqueue_event(
     enqueued
 }
 
+priv fn enqueue_sla_breach_batch(
+    mut db: bsqlite.Database, proj: str, eps: [(str, str, bool)], ids: [str], kind: str, now_s: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for id in ids {
+        let meta = "{\"ticket_id\":\"${id}\",\"breach_kind\":\"${kind}\"}"
+        let idem = "ticket.sla_breached:${id}:${kind}"
+        let safe_p = ""
+        let pii_p = ""
+        for (ep_id, secret_hmac, inc_pii) in eps {
+            let payload = if inc_pii {
+                if pii_p.is_empty() { pii_p = build_webhook_payload(proj.clone(), "ticket.sla_breached", id.clone(), idem.clone(), now_s, meta.clone(), true) }
+                pii_p.clone()
+            } else {
+                if safe_p.is_empty() { safe_p = build_webhook_payload(proj.clone(), "ticket.sla_breached", id.clone(), idem.clone(), now_s, meta.clone(), false) }
+                safe_p.clone()
+            }
+            let _ = enqueue_one_endpoint(mut db, proj.clone(), ep_id.clone(), secret_hmac.clone(), "ticket.sla_breached", idem.clone(), payload, now_s)?
+        }
+    }
+}
+
 pub fn crm_webhook_emit_sla_breaches(
     mut db: bsqlite.Database, proj: str, fr_ids: [str], res_ids: [str], now_s: i64,
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for id in fr_ids {
-        let meta = "{\"ticket_id\":\"${id}\",\"breach_kind\":\"first_response\"}"
-        let _ = crm_webhook_enqueue_event(mut db, proj.clone(), "ticket.sla_breached", id.clone(), "ticket.sla_breached:${id}:first_response", meta, now_s)?
+    if fr_ids.is_empty() && res_ids.is_empty() { return }
+    let qp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone())]
+    let rs = db.query_params("SELECT id, event_types_json, secret_hmac, include_pii FROM fw_webhook_endpoints WHERE project_id = ?1 AND enabled = 1", qp.view_of())?
+    let eps: Vec<(str, str, bool)> = []
+    for r in rs.rows {
+        if webhook_events_match(row_str(r, 1u64), "ticket.sla_breached") {
+            eps.push((row_str(r, 0u64), row_str(r, 2u64), row_i64(r, 3u64) != 0i64))
+        }
     }
-    for id in res_ids {
-        let meta = "{\"ticket_id\":\"${id}\",\"breach_kind\":\"resolution\"}"
-        let _ = crm_webhook_enqueue_event(mut db, proj.clone(), "ticket.sla_breached", id.clone(), "ticket.sla_breached:${id}:resolution", meta, now_s)?
+    if eps.is_empty() { return }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res: Result<(), bsqlite.Error> = try {
+        enqueue_sla_breach_batch(mut db, proj.clone(), eps.view_of(), fr_ids, "first_response", now_s)?
+        enqueue_sla_breach_batch(mut db, proj, eps.view_of(), res_ids, "resolution", now_s)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
+        .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
 }
 
@@ -521,11 +350,8 @@ priv fn webhook_backoff_s(attempts: i64) -> i64 {
 }
 
 priv fn validate_delivery_status_filter(raw: str) -> str fails { CrmError } {
-    let s = ascii_lower(raw.trim())
-    if s.is_empty() || s == "pending" || s == "retry_wait" || s == "delivered" || s == "dead_letter" {
-        return s
-    }
-    fail crm_err("invalid delivery status filter (expected pending|retry_wait|delivered|dead_letter)")
+    if raw.trim().is_empty() { return "" }
+    webhook_delivery_status_str(parse_webhook_delivery_status(raw)?)
 }
 
 pub fn crm_webhook_list_deliveries(
@@ -593,17 +419,21 @@ priv fn record_delivery_attempt(
 ) -> (str, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let next_attempts = d.attempts + 1i64
     let ok = status_code >= 200i64 && status_code < 300i64 && err_msg.is_empty()
-    let is_dlq = !ok && next_attempts >= d.max_attempts
-    let next_status = if ok { "delivered" } else if is_dlq { "dead_letter" } else { "retry_wait" }
-    let next_at = if !ok && !is_dlq { now_s + webhook_backoff_s(next_attempts) } else { 0i64 }
+    let target: WebhookDeliveryStatus = if ok { .Delivered } else if next_attempts >= d.max_attempts { .DeadLetter } else { .RetryWait }
+    let from_opt: Option<WebhookDeliveryStatus> = try { .Some(parse_webhook_delivery_status(d.status.clone())?) } catch { _ => .None }
+    if from_opt is .Some(from_st) && !can_transition_webhook_delivery(from_st, target) {
+        return (d.status.clone(), d.attempts)
+    }
+    let next_status = webhook_delivery_status_str(target)
+    let next_at = if target == .RetryWait { now_s + webhook_backoff_s(next_attempts) } else { 0i64 }
     let clean_err = if ok { "" } else { sanitize_text(err_msg, 240u64) }
     let p: Vec<bsqlite.OwnedVal> = [
         sql_text(next_status.clone()), sql_int(next_attempts), sql_int(next_at),
         sql_int(status_code), sql_text(clean_err), sql_int(now_s),
-        sql_text(d.project_id.clone()), sql_text(d.id.clone()),
+        sql_text(d.project_id.clone()), sql_text(d.id.clone()), sql_text(d.status.clone()),
     ]
     let _ = db.exec_params(
-        "UPDATE fw_webhook_deliveries SET status = ?1, attempts = ?2, next_attempt_at = ?3, last_status_code = ?4, last_error = ?5, updated_at = ?6 WHERE project_id = ?7 AND id = ?8",
+        "UPDATE fw_webhook_deliveries SET status = ?1, attempts = ?2, next_attempt_at = ?3, last_status_code = ?4, last_error = ?5, updated_at = ?6 WHERE project_id = ?7 AND id = ?8 AND status = ?9",
         p.view_of(),
     )?
     (next_status, next_attempts)
@@ -698,14 +528,18 @@ pub fn crm_webhook_replay(
     let rs = db.query_params("SELECT ${WH_DEL_COLS} FROM fw_webhook_deliveries WHERE project_id = ?1 AND id = ?2 LIMIT 1", qp.view_of())?
     if rs.rows.is_empty() { fail crm_err_code(404u16, "webhook delivery not found for project") }
     let cur = webhook_delivery_from_row(rs.rows[0u64])
-    if cur.status == "delivered" {
-        fail crm_err_code(409u16, "webhook delivery already delivered; replay is for dead_letter or failed deliveries")
+    let cur_st = parse_webhook_delivery_status(cur.status.clone())?
+    if !can_transition_webhook_delivery(cur_st, .Pending) {
+        fail crm_err_code(409u16, "cannot replay webhook delivery in status ${cur.status}; replay is for dead_letter or retry_wait deliveries")
     }
-    let up: Vec<bsqlite.OwnedVal> = [sql_int(now_s), sql_text(proj), sql_text(did)]
-    let _ = db.exec_params(
-        "UPDATE fw_webhook_deliveries SET status = 'pending', attempts = 0, next_attempt_at = ?1, last_error = '', updated_at = ?1 WHERE project_id = ?2 AND id = ?3",
+    let up: Vec<bsqlite.OwnedVal> = [sql_int(now_s), sql_text(proj), sql_text(did), sql_text(cur.status.clone())]
+    let changed = db.exec_params(
+        "UPDATE fw_webhook_deliveries SET status = 'pending', attempts = 0, next_attempt_at = ?1, last_error = '', updated_at = ?1 WHERE project_id = ?2 AND id = ?3 AND status = ?4",
         up.view_of(),
     )?
+    if changed == 0i64 {
+        fail crm_err_code(409u16, "webhook delivery status changed concurrently; retry replay")
+    }
     let next = cur.clone()
     next.status = "pending"
     next.attempts = 0i64

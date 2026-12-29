@@ -114,11 +114,47 @@ pub fn init_crm_kb_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
 // Validation, Normalization & Row Mappers
 // ---------------------------------------------------------------------------
 
+@derive(Eq, Show)
+pub enum KbArticleStatus {
+    Draft,
+    Published,
+    Archived,
+}
+
+pub fn parse_kb_article_status(raw: str) -> KbArticleStatus fails { CrmError } {
+    match ascii_lower(raw.trim()) {
+        "" | "draft" => .Draft
+        "published" => .Published
+        "archived" => .Archived
+        _ => fail crm_err("invalid article status: ${raw} (expected draft|published|archived)")
+    }
+}
+
+pub fn kb_article_status_str(s: KbArticleStatus) -> str {
+    match s {
+        .Draft => "draft"
+        .Published => "published"
+        .Archived => "archived"
+    }
+}
+
+@derive(Eq, Show)
+pub enum KbDraftStatus {
+    PendingReview,
+    Approved,
+    Rejected,
+}
+
+pub fn kb_draft_status_str(s: KbDraftStatus) -> str {
+    match s {
+        .PendingReview => "pending_review"
+        .Approved => "approved"
+        .Rejected => "rejected"
+    }
+}
+
 pub fn kb_validate_status(raw: str) -> str fails { CrmError } {
-    let s = ascii_lower(raw.trim())
-    if s.is_empty() { return "draft" }
-    if s == "draft" || s == "published" || s == "archived" { return s }
-    fail crm_err("invalid article status: ${raw} (expected draft|published|archived)")
+    kb_article_status_str(parse_kb_article_status(raw)?)
 }
 
 priv fn is_slug_alnum(b: u8) -> bool {
@@ -457,30 +493,29 @@ pub fn kb_clean_snippet_slice(body_md: str, raw_start: u64, max_bytes: u64) -> s
     std.bytes.Bytes.into_str_lossy(move out).trim()
 }
 
-priv fn kb_make_snippet(body_md: str, tokens: [str]) -> str {
-    let pos: u64 = 0u64
-    for tok in tokens {
-        if kb_find_ci(body_md, tok) is .Some(p) {
-            pos = if p > 40u64 { p - 40u64 } else { 0u64 }
-            break
-        }
-    }
-    kb_clean_snippet_slice(body_md, pos, 180u64)
-}
-
-priv fn kb_score_fields(title: str, body_md: str, cat: str, tags: str, helpful: i64, unhelpful: i64, q_lo: str, tokens: [str]) -> f64 {
+priv fn kb_score_fields(title: str, body_md: str, cat: str, tags: str, helpful: i64, unhelpful: i64, q_lo: str, tokens: [str]) -> (f64, u64) {
     let score: f64 = 0.0
+    let first_body_pos: u64 = 0u64
+    let found_pos = false
     if q_lo.len() >= 3u64 {
         if kb_contains_ci(title, q_lo) { score += 8.0 }
-        if kb_contains_ci(body_md, q_lo) { score += 2.5 }
+        if kb_find_ci(body_md, q_lo) is .Some(p) {
+            score += 2.5
+            first_body_pos = p
+            found_pos = true
+        }
     }
     for tok in tokens {
         if kb_contains_ci(title, tok) { score += 4.0 }
         if kb_contains_ci(cat, tok) || kb_contains_ci(tags, tok) { score += 2.5 }
-        if kb_contains_ci(body_md, tok) { score += 1.5 }
+        if kb_find_ci(body_md, tok) is .Some(p) {
+            score += 1.5
+            if !found_pos { first_body_pos = p; found_pos = true }
+        }
     }
-    if score <= 0.0 { return 0.0 }
-    round4(score + helpful.to_f64() / (helpful + unhelpful + 5i64).to_f64())
+    if score <= 0.0 { return (0.0, 0u64) }
+    let snip_start = if found_pos && first_body_pos > 40u64 { first_body_pos - 40u64 } else { 0u64 }
+    (round4(score + helpful.to_f64() / (helpful + unhelpful + 5i64).to_f64()), snip_start)
 }
 
 priv struct KbScoredRow {
@@ -488,6 +523,7 @@ priv struct KbScoredRow {
     pub score: f64
     pub helpful: i64
     pub updated_at: i64
+    pub snip_start: u64
 }
 
 priv fn kb_scored_better(a: KbScoredRow, b: KbScoredRow) -> bool {
@@ -518,11 +554,7 @@ priv fn kb_fetch_search_candidates(
     tokens: [str],
 ) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
     let base = "SELECT id, slug, title, body_md, category, tags_json, helpful_count, unhelpful_count, updated_at FROM fw_kb_articles WHERE project_id = ?1 AND status = 'published'"
-    if tokens.len() > 4u64 {
-        let p: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
-        return db.query_params(base, p.view_of())?
-    }
-    let sql = std.bytes.Bytes.with_capacity(420u64)
+    let sql = std.bytes.Bytes.with_capacity(240u64 + tokens.len() * 80u64)
     sql.push_str(base)
     sql.push_str(" AND (")
     let p: Vec<bsqlite.OwnedVal> = [sql_text(proj)]
@@ -555,9 +587,9 @@ pub fn kb_search_articles(
         let r = rs.rows[i]
         let helpful = row_i64(r, 6u64)
         let unhelpful = row_i64(r, 7u64)
-        let sc = kb_score_fields(row_str(r, 2u64), row_str(r, 3u64), row_str(r, 4u64), row_str(r, 5u64), helpful, unhelpful, q_lo, tokens.view_of())
+        let (sc, snip_start) = kb_score_fields(row_str(r, 2u64), row_str(r, 3u64), row_str(r, 4u64), row_str(r, 5u64), helpful, unhelpful, q_lo, tokens.view_of())
         if sc > 0.0 {
-            kb_insert_top_k(mut top, move KbScoredRow { row_idx: i, score: sc, helpful: helpful, updated_at: row_i64(r, 8u64) }, cap)
+            kb_insert_top_k(mut top, move KbScoredRow { row_idx: i, score: sc, helpful: helpful, updated_at: row_i64(r, 8u64), snip_start: snip_start }, cap)
         }
     }
     let out: Vec<CrmKbSearchHit> = Vec.with_capacity(top.len())
@@ -566,7 +598,7 @@ pub fn kb_search_articles(
         out.push(CrmKbSearchHit {
             id: row_str(r, 0u64), project_id: proj.clone(), slug: row_str(r, 1u64),
             title: row_str(r, 2u64), category: row_str(r, 4u64),
-            snippet: kb_make_snippet(row_str(r, 3u64), tokens.view_of()),
+            snippet: kb_clean_snippet_slice(row_str(r, 3u64), item.snip_start, 180u64),
             score: item.score, helpful_count: item.helpful,
             unhelpful_count: row_i64(r, 7u64), updated_at: item.updated_at,
         })
@@ -681,11 +713,12 @@ pub fn kb_draft_ticket_answer(
     } else {
         ""
     }
+    let draft_status = kb_draft_status_str(.PendingReview)
     let p: Vec<bsqlite.OwnedVal> = [
         sql_text(draft_id.clone()), sql_text(proj.clone()), sql_text(t.id.clone()),
         sql_text(art_ids_json.clone()), sql_text(draft_body.clone()), sql_text(intent.clone()),
         sql_int(if money_gated { 1i64 } else { 0i64 }), sql_text(dec_id.clone()),
-        sql_text("pending_review"), sql_int(now_s),
+        sql_text(draft_status.clone()), sql_int(now_s),
     ]
     let _ = crm_db.exec_params(
         "INSERT INTO fw_kb_drafts (${KB_DRAFT_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -694,7 +727,7 @@ pub fn kb_draft_ticket_answer(
     CrmKbDraft {
         id: draft_id, project_id: proj, ticket_id: t.id, article_ids_json: art_ids_json,
         draft_body: draft_body, intent: intent, money_gated: money_gated,
-        auto_send_allowed: false, decision_id: dec_id, status: "pending_review",
+        auto_send_allowed: false, decision_id: dec_id, status: draft_status,
         created_at: now_s,
     }
 }

@@ -230,7 +230,7 @@ priv fn persist_pipeline(mut db: bsqlite.Database, pl: CrmPipeline) needs { std.
         .Ok(())
     } catch { e => .Err(e) }
     match res {
-        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
 }
@@ -444,7 +444,7 @@ pub fn create_deal(mut db: bsqlite.Database, inp: CrmDealInput, now_s: i64) -> C
         .Ok(())
     } catch { e => .Err(e) }
     match res {
-        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
     deal
@@ -561,7 +561,7 @@ priv fn apply_deal_move(
                 let _ = try db.exec("ROLLBACK")
                 fail crm_err_code(409u16, "deal stage changed concurrently; reload and retry")
             }
-            let _ = db.exec("COMMIT")?
+            gdpr_commit_or_rollback(mut db)?
         }
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
@@ -674,7 +674,7 @@ pub fn link_deal_revenue(
                 let _ = try db.exec("ROLLBACK")
                 fail crm_err_code(code, refusal)
             }
-            let _ = db.exec("COMMIT")?
+            gdpr_commit_or_rollback(mut db)?
         }
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }

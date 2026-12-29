@@ -554,7 +554,7 @@ priv fn persist_lead_scores_batch(mut db: bsqlite.Database, items: [CrmLeadScore
     let res: Result<(), bsqlite.Error> = try {
         let pos: u64 = 0u64
         while pos < items.len() {
-            let end = if pos + 40u64 < items.len() { pos + 40u64 } else { items.len() }
+            let end = if pos + 120u64 < items.len() { pos + 120u64 } else { items.len() }
             upsert_score_chunk(mut db, items, jsons, pos, end)?
             pos = end
         }

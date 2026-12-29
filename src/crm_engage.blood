@@ -214,7 +214,7 @@ pub fn ingest_channel_message(
         })
     } catch { e => .Err(e) }
     match out_res {
-        .Ok(val) => { let _ = db.exec("COMMIT")?; val }
+        .Ok(val) => { gdpr_commit_or_rollback(mut db)?; val }
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
 }
@@ -434,6 +434,46 @@ pub fn evaluate_segment(
 // Campaigns, Four-Stops Safety Gate & Deliverability Spam Circuit Breaker
 // ---------------------------------------------------------------------------
 
+@derive(Eq, Show)
+pub enum CampaignStatus {
+    Draft,
+    PendingApproval,
+    Approved,
+    Sending,
+    PausedSpam,
+}
+
+pub fn parse_campaign_status(raw: str) -> CampaignStatus fails { CrmError } {
+    match ascii_lower(raw.trim()) {
+        "draft" => .Draft
+        "pending_approval" => .PendingApproval
+        "approved" => .Approved
+        "sending" => .Sending
+        "paused_spam" => .PausedSpam
+        _ => fail crm_err("invalid campaign status: ${raw}")
+    }
+}
+
+pub fn campaign_status_str(s: CampaignStatus) -> str {
+    match s {
+        .Draft => "draft"
+        .PendingApproval => "pending_approval"
+        .Approved => "approved"
+        .Sending => "sending"
+        .PausedSpam => "paused_spam"
+    }
+}
+
+pub fn can_transition_campaign(from: CampaignStatus, to: CampaignStatus) -> bool {
+    match from {
+        .Draft => to == .PendingApproval || to == .Sending
+        .PendingApproval => to == .PendingApproval || to == .Approved || to == .PausedSpam
+        .Approved => to == .Sending || to == .PausedSpam
+        .Sending => to == .Sending || to == .PausedSpam
+        .PausedSpam => false
+    }
+}
+
 priv fn campaign_from_row(r: bsqlite.OutRow) -> CrmCampaign {
     CrmCampaign {
         id: row_str(r, 0u64), project_id: row_str(r, 1u64), name: row_str(r, 2u64),
@@ -538,14 +578,18 @@ pub fn queue_campaign_send(
     now_s: i64,
 ) -> CrmCampaignQueueResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
     let camp = get_campaign(mut crm_db, project_id, campaign_id)?
-    if camp.status == "paused_spam" {
+    let cur_st = parse_campaign_status(camp.status.clone())?
+    if cur_st == .PausedSpam {
         fail crm_err_code(409u16, "campaign is paused_spam by deliverability circuit breaker")
     }
     let recipients = resolve_campaign_recipients(mut crm_db, camp.clone())?
     let rec_count = recipients.len().to_i64()
     let needs_approval = rec_count > 1i64 || is_cold_outbound
-    let already_approved = camp.status == "approved" && is_ops_approval_granted(mut ops_db, camp.project_id.clone(), camp.approval_id.clone())?
+    let already_approved = (cur_st == .Approved || cur_st == .Sending) && is_ops_approval_granted(mut ops_db, camp.project_id.clone(), camp.approval_id.clone())?
     if needs_approval && !already_approved {
+        if !can_transition_campaign(cur_st, .PendingApproval) {
+            fail crm_err_code(409u16, "invalid campaign transition: ${camp.status} -> pending_approval")
+        }
         let apr_id = if !camp.approval_id.is_empty() {
             camp.approval_id.clone()
         } else {
@@ -553,16 +597,20 @@ pub fn queue_campaign_send(
             let safe_detail = sanitize_text("channel=${camp.channel} cold=${is_cold_outbound} recipients=${rec_count}", 240u64)
             create_pending_approval(mut ops_db, camp.project_id.clone(), camp.id.clone(), "crm_campaign_send", safe_title, safe_detail, now_s * 1000i64)?
         }
-        let up: Vec<bsqlite.OwnedVal> = [sql_text("pending_approval"), sql_text(apr_id.clone()), sql_text(camp.project_id.clone()), sql_text(camp.id.clone())]
+        let pend_s = campaign_status_str(.PendingApproval)
+        let up: Vec<bsqlite.OwnedVal> = [sql_text(pend_s.clone()), sql_text(apr_id.clone()), sql_text(camp.project_id.clone()), sql_text(camp.id.clone())]
         let _ = crm_db.exec_params("UPDATE fw_campaigns SET status = ?1, approval_id = ?2 WHERE project_id = ?3 AND id = ?4", up.view_of())?
         let updated = camp.clone()
-        updated.status = "pending_approval"
+        updated.status = pend_s
         updated.approval_id = apr_id.clone()
         return CrmCampaignQueueResult {
             ok: true, campaign: updated, recipients_count: rec_count, queued_count: 0i64,
             money_gated: true, auto_heal_allowed: false, approval_id: apr_id,
             reason: "four_stops_approval_required",
         }
+    }
+    if !can_transition_campaign(cur_st, .Sending) {
+        fail crm_err_code(409u16, "invalid campaign transition: ${camp.status} -> sending")
     }
     let queued: i64 = 0i64
     let _ = crm_db.exec("BEGIN IMMEDIATE")?
@@ -586,7 +634,7 @@ pub fn queue_campaign_send(
         .Ok(next_sent)
     } catch { e => .Err(e) }
     let final_sent = match q_res {
-        .Ok(n) => { let _ = crm_db.exec("COMMIT")?; n }
+        .Ok(n) => { gdpr_commit_or_rollback(mut crm_db)?; n }
         .Err(e) => { let _ = try crm_db.exec("ROLLBACK"); fail e }
     }
     let updated = camp.clone()
@@ -608,6 +656,10 @@ pub fn approve_campaign(
     now_ms_val: i64,
 ) -> CrmCampaign needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, CrmError } {
     let camp = get_campaign(mut crm_db, project_id, campaign_id)?
+    let cur_st = parse_campaign_status(camp.status.clone())?
+    if !can_transition_campaign(cur_st, .Approved) {
+        fail crm_err_code(409u16, "cannot approve campaign in status ${camp.status}")
+    }
     if camp.approval_id.is_empty() {
         fail crm_err("campaign has no pending approval_id")
     }
@@ -620,10 +672,14 @@ pub fn approve_campaign(
     if apr_res.status != "approved" {
         fail crm_err_code(403u16, "approval was not granted")
     }
-    let up: Vec<bsqlite.OwnedVal> = [sql_text("approved"), sql_text(camp.project_id.clone()), sql_text(camp.id.clone())]
-    let _ = crm_db.exec_params("UPDATE fw_campaigns SET status = ?1 WHERE project_id = ?2 AND id = ?3", up.view_of())?
+    let appr_s = campaign_status_str(.Approved)
+    let up: Vec<bsqlite.OwnedVal> = [sql_text(appr_s.clone()), sql_text(camp.project_id.clone()), sql_text(camp.id.clone())]
+    let changed = crm_db.exec_params("UPDATE fw_campaigns SET status = ?1 WHERE project_id = ?2 AND id = ?3 AND status = 'pending_approval'", up.view_of())?
+    if changed == 0i64 {
+        fail crm_err_code(409u16, "campaign status changed concurrently; reload and retry")
+    }
     let updated = camp.clone()
-    updated.status = "approved"
+    updated.status = appr_s
     updated
 }
 
@@ -643,30 +699,34 @@ pub fn record_delivery_feedback(
     let camp = get_campaign(mut crm_db, project_id, campaign_id)?
     let c = get_contact(mut crm_db, project_id, contact_id)?
     let addr = contact_channel_address(c.clone(), camp.channel.clone())
-    if !addr.is_empty() {
-        let sup_reason = if reason.trim().is_empty() { "delivery_${kind}" } else { reason.clone() }
-        let _ = add_suppression(mut crm_db, camp.project_id.clone(), camp.channel.clone(), addr, sup_reason, now_s)?
-    }
-    let dp: Vec<bsqlite.OwnedVal> = [sql_text(kind.clone()), sql_text(camp.project_id.clone()), sql_text(camp.id.clone()), sql_text(c.id.clone())]
-    let _ = crm_db.exec_params(
-        "UPDATE fw_deliveries SET status = ?1 WHERE project_id = ?2 AND campaign_id = ?3 AND contact_id = ?4",
-        dp.view_of(),
-    )?
+    let sup_reason = if reason.trim().is_empty() { "delivery_${kind}" } else { reason.clone() }
     let next_bounce = if kind == "bounce" { camp.bounce_count + 1i64 } else { camp.bounce_count }
     let next_complaint = if kind == "complaint" { camp.complaint_count + 1i64 } else { camp.complaint_count }
     let trip_spam = kind == "complaint" && (
         (camp.sent_count >= 10i64 && next_complaint * 1000i64 >= camp.sent_count)
         || (camp.sent_count < 10i64 && next_complaint >= 2i64)
     )
-    let next_status = if trip_spam { "paused_spam" } else { camp.status.clone() }
-    let up: Vec<bsqlite.OwnedVal> = [
-        sql_int(next_bounce), sql_int(next_complaint), sql_text(next_status.clone()),
-        sql_text(camp.project_id.clone()), sql_text(camp.id.clone()),
-    ]
-    let _ = crm_db.exec_params(
-        "UPDATE fw_campaigns SET bounce_count = ?1, complaint_count = ?2, status = ?3 WHERE project_id = ?4 AND id = ?5",
-        up.view_of(),
-    )?
+    let next_status = if trip_spam { campaign_status_str(.PausedSpam) } else { camp.status.clone() }
+    let _ = crm_db.exec("BEGIN IMMEDIATE")?
+    let f_res: Result<(), bsqlite.Error> = try {
+        if !addr.is_empty() {
+            let clean_r = crm_clean_text(sup_reason, 160u64)
+            let sp: Vec<bsqlite.OwnedVal> = [sql_text(camp.project_id.clone()), sql_text(camp.channel.clone()), sql_text(addr), sql_text(clean_r), sql_int(now_s)]
+            let _ = crm_db.exec_params("INSERT OR REPLACE INTO fw_suppressions (project_id, channel, address_norm, reason, created_s) VALUES (?1, ?2, ?3, ?4, ?5)", sp.view_of())?
+        }
+        let dp: Vec<bsqlite.OwnedVal> = [sql_text(kind.clone()), sql_text(camp.project_id.clone()), sql_text(camp.id.clone()), sql_text(c.id.clone())]
+        let _ = crm_db.exec_params("UPDATE fw_deliveries SET status = ?1 WHERE project_id = ?2 AND campaign_id = ?3 AND contact_id = ?4", dp.view_of())?
+        let up: Vec<bsqlite.OwnedVal> = [
+            sql_int(next_bounce), sql_int(next_complaint), sql_text(next_status.clone()),
+            sql_text(camp.project_id.clone()), sql_text(camp.id.clone()),
+        ]
+        let _ = crm_db.exec_params("UPDATE fw_campaigns SET bounce_count = ?1, complaint_count = ?2, status = ?3 WHERE project_id = ?4 AND id = ?5", up.view_of())?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match f_res {
+        .Ok(()) => gdpr_commit_or_rollback(mut crm_db)?
+        .Err(e) => { let _ = try crm_db.exec("ROLLBACK"); fail e }
+    }
     CrmDeliveryFeedbackResult {
         ok: true, campaign_id: camp.id, contact_id: c.id, kind: kind,
         suppressed: true, paused_spam: trip_spam || next_status == "paused_spam",

@@ -66,6 +66,57 @@ pub fn gdpr_export_cap(raw: i64) -> u64 {
     if v < GDPR_EXPORT_MIN_BYTES { GDPR_EXPORT_MIN_BYTES } else if v > GDPR_EXPORT_MAX_BYTES { GDPR_EXPORT_MAX_BYTES } else { v }
 }
 
+priv fn gdpr_min_bundle_bytes(
+    mut db: bsqlite.Database, proj: str, cid: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
+    let rs = db.query_params(
+        "SELECT COALESCE((SELECT SUM(LENGTH(body_text)) FROM fw_messages WHERE project_id=?1 AND contact_id=?2), 0) + COALESCE((SELECT SUM(LENGTH(summary) + LENGTH(meta_json)) FROM fw_timeline WHERE project_id=?1 AND contact_id=?2), 0)",
+        p.view_of(),
+    )?
+    let n = if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+    if n > 0i64 { n.to_u64() } else { 0u64 }
+}
+
+priv fn gdpr_count_sql(mut db: bsqlite.Database, sql: str, p: [bsqlite.OwnedVal]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(sql, p)?
+    let n = if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+    if n > 0i64 { n.to_u64() } else { 0u64 }
+}
+
+priv fn gdpr_sql_section_counts(
+    mut db: bsqlite.Database, proj: str, cid: str,
+) -> Vec<CrmGdprSectionCount> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid)]
+    let pv = p.view_of()
+    let deal_cf = gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_deals d JOIN fw_custom_field_values v ON v.project_id = d.project_id AND v.record_kind = 'deal' AND v.record_id = d.id WHERE d.project_id = ?1 AND d.contact_id = ?2", pv)?
+    let tkt_cf = gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_tickets t JOIN fw_custom_field_values v ON v.project_id = t.project_id AND v.record_kind = 'ticket' AND v.record_id = t.id WHERE t.project_id = ?1 AND t.contact_id = ?2", pv)?
+    [
+        CrmGdprSectionCount { section: "contact", count: 1u64 },
+        CrmGdprSectionCount { section: "consents", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_consents WHERE project_id = ?1 AND contact_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "messages", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_messages WHERE project_id = ?1 AND contact_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "timeline", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_timeline WHERE project_id = ?1 AND contact_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "attributions", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_attributions WHERE project_id = ?1 AND contact_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "revenue_events", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_revenue_events WHERE project_id = ?1 AND contact_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "feedback", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_feedback WHERE project_id = ?1 AND contact_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "account_links", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_contact_accounts WHERE project_id = ?1 AND contact_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "record_owners", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "custom_fields", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "deals", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_deals WHERE project_id = ?1 AND contact_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "deal_history", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_deals d JOIN fw_deal_stage_history h ON h.project_id = d.project_id AND h.deal_id = d.id WHERE d.project_id = ?1 AND d.contact_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "tickets", count: gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_tickets WHERE project_id = ?1 AND contact_id = ?2", pv)? },
+        CrmGdprSectionCount { section: "deal_ticket_custom_fields", count: deal_cf + tkt_cf },
+    ]
+}
+
+priv fn gdpr_too_large(proj: str, cid: str, bytes: u64, max_bytes: u64, counts: Vec<CrmGdprSectionCount>) -> CrmGdprHttpExport {
+    .TooLarge(CrmGdprExportTooLarge {
+        message: "export is ${bytes} bytes, over the ${max_bytes} byte cap; nothing was sent or recorded. Fetch each of page_sections with section=<name>&offset=<n> until complete is true",
+        project_id: proj.clone(), contact_id: cid.clone(), bytes: bytes, max_bytes: max_bytes,
+        sections: counts.clone(), page_sections: gdpr_page_sections(),
+    })
+}
+
 // One snapshot transaction reads every section and builds the receipt; the
 // receipt is stored only when the encoded bundle fits max_bytes.
 pub fn export_contact_json_capped(
@@ -74,19 +125,21 @@ pub fn export_contact_json_capped(
     let c = get_contact(mut db, project_id, contact_id)?
     let _ = db.exec("BEGIN IMMEDIATE")?
     let res: Result<CrmGdprHttpExport, bsqlite.Error> = try {
-        let exp = gdpr_read_export_bundle(mut db, c.clone())?
-        let counts = gdpr_export_section_counts(exp)
-        exp.receipt = gdpr_new_receipt(c.project_id.clone(), c.id.clone(), "export", counts.clone(), now_s)
-        let js = std.json.encode(exp)
-        if js.len() > max_bytes {
-            .Ok(.TooLarge(CrmGdprExportTooLarge {
-                message: "export is ${js.len()} bytes, over the ${max_bytes} byte cap; nothing was sent or recorded. Fetch each of page_sections with section=<name>&offset=<n> until complete is true",
-                project_id: c.project_id.clone(), contact_id: c.id.clone(), bytes: js.len(), max_bytes: max_bytes,
-                sections: counts, page_sections: gdpr_page_sections(),
-            }))
+        let min_bytes = gdpr_min_bundle_bytes(mut db, c.project_id.clone(), c.id.clone())?
+        if min_bytes > max_bytes {
+            let counts = gdpr_sql_section_counts(mut db, c.project_id.clone(), c.id.clone())?
+            .Ok(gdpr_too_large(c.project_id.clone(), c.id.clone(), min_bytes, max_bytes, counts))
         } else {
-            gdpr_insert_receipt(mut db, exp.receipt)?
-            .Ok(.Full(js))
+            let exp = gdpr_read_export_bundle(mut db, c.clone())?
+            let counts = gdpr_export_section_counts(exp)
+            exp.receipt = gdpr_new_receipt(c.project_id.clone(), c.id.clone(), "export", counts.clone(), now_s)
+            let js = std.json.encode(exp)
+            if js.len() > max_bytes {
+                .Ok(gdpr_too_large(c.project_id.clone(), c.id.clone(), js.len(), max_bytes, counts))
+            } else {
+                gdpr_insert_receipt(mut db, exp.receipt)?
+                .Ok(.Full(js))
+            }
         }
     } catch { e => .Err(e) }
     match res {
@@ -191,48 +244,141 @@ priv fn gdpr_page_tickets(
     gdpr_enc_all(tickets_query(mut db, "SELECT ${ticket_cols()} FROM fw_tickets WHERE project_id = ?1 AND contact_id = ?2 ORDER BY created_s ASC, id ASC LIMIT ?3 OFFSET ?4", p.view_of())?)
 }
 
+priv fn gdpr_page_consents(
+    mut db: bsqlite.Database, proj: str, cid: str, lim: i64, off: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_int(lim), sql_int(off)]
+    let rs = db.query_params(
+        "SELECT id, project_id, contact_id, channel, status, source, proof_hash, updated_s FROM fw_consents WHERE project_id=?1 AND contact_id=?2 ORDER BY id ASC LIMIT ?3 OFFSET ?4",
+        p.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(std.json.encode(CrmConsent {
+            id: row_str(r, 0u64), project_id: row_str(r, 1u64), contact_id: row_str(r, 2u64),
+            channel: row_str(r, 3u64), status: row_str(r, 4u64), source: row_str(r, 5u64),
+            proof_hash: row_str(r, 6u64), updated_s: row_i64(r, 7u64),
+        }))
+    }
+    out
+}
+
+priv fn gdpr_page_attributions(
+    mut db: bsqlite.Database, proj: str, cid: str, lim: i64, off: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_int(lim), sql_int(off)]
+    let rs = db.query_params(
+        "SELECT contact_id, project_id, touch_kind, utm_source, utm_medium, utm_campaign, fbclid, gclid, ref_code, created_s FROM fw_attributions WHERE project_id=?1 AND contact_id=?2 ORDER BY touch_kind ASC LIMIT ?3 OFFSET ?4",
+        p.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(std.json.encode(attribution_from_row(r))) }
+    out
+}
+
+priv fn gdpr_page_account_links(
+    mut db: bsqlite.Database, proj: str, cid: str, lim: i64, off: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_int(lim), sql_int(off)]
+    let rs = db.query_params(
+        "SELECT l.project_id, l.contact_id, l.account_id, COALESCE(a.name, ''), l.role, l.is_primary, l.created_s FROM fw_contact_accounts l LEFT JOIN fw_accounts a ON a.project_id = l.project_id AND a.id = l.account_id WHERE l.project_id = ?1 AND l.contact_id = ?2 ORDER BY l.is_primary DESC, l.created_s ASC, l.account_id ASC LIMIT ?3 OFFSET ?4",
+        p.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(std.json.encode(link_from_row(r))) }
+    out
+}
+
+priv fn gdpr_page_record_owners(
+    mut db: bsqlite.Database, proj: str, cid: str, lim: i64, off: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_int(lim), sql_int(off)]
+    let rs = db.query_params(
+        "SELECT project_id, record_kind, record_id, owner_id, assigned_s FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2 ORDER BY assigned_s DESC, owner_id ASC LIMIT ?3 OFFSET ?4",
+        p.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows { out.push(std.json.encode(owner_from_row(r))) }
+    out
+}
+
+priv fn gdpr_page_custom_fields(
+    mut db: bsqlite.Database, proj: str, cid: str, lim: i64, off: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj), sql_text(cid), sql_int(lim), sql_int(off)]
+    let rs = db.query_params(
+        "SELECT key, value_text, field_type, updated_s FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2 ORDER BY key ASC LIMIT ?3 OFFSET ?4",
+        p.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for r in rs.rows {
+        out.push(std.json.encode(CrmFieldValue {
+            key: row_str(r, 0u64), value_text: row_str(r, 1u64), field_type: row_str(r, 2u64), updated_s: row_i64(r, 3u64),
+        }))
+    }
+    out
+}
+
+priv fn gdpr_sql_section_total(
+    mut db: bsqlite.Database, proj: str, cid: str, section: str,
+) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid.clone())]
+    match section {
+        "record_owners" => .Some(gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_record_owners WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?)
+        "custom_fields" => .Some(gdpr_count_sql(mut db, "SELECT COUNT(*) FROM fw_custom_field_values WHERE project_id = ?1 AND record_kind = 'contact' AND record_id = ?2", p.view_of())?)
+        _ => {
+            let tbl = gdpr_sql_paged_table(section)
+            if tbl.is_empty() { .None } else { .Some(gdpr_section_count_rows(mut db, tbl, proj, cid)?) }
+        }
+    }
+}
+
 priv fn gdpr_sql_paged_table(section: str) -> str {
     match section {
+        "consents" => "fw_consents"
         "messages" => "fw_messages"
         "timeline" => "fw_timeline"
+        "attributions" => "fw_attributions"
         "revenue_events" => "fw_revenue_events"
         "feedback" => "fw_feedback"
+        "account_links" => "fw_contact_accounts"
         "tickets" => "fw_tickets"
         "deals" => "fw_deals"
         _ => ""
     }
 }
 
-priv fn gdpr_sql_paged_slice(
+priv fn gdpr_sql_paged_rows(
     mut db: bsqlite.Database, proj: str, cid: str, section: str, lim: i64, off: i64,
-) -> Option<(u64, Vec<str>)> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let tbl = gdpr_sql_paged_table(section.clone())
-    if tbl.is_empty() { return .None }
-    let total = gdpr_section_count_rows(mut db, tbl, proj.clone(), cid.clone())?
-    let off_u = if off > 0i64 { off.to_u64() } else { 0u64 }
-    if off_u >= total { return .Some((total, [])) }
-    let rows = match section {
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    match section {
+        "consents" => gdpr_page_consents(mut db, proj, cid, lim, off)?
         "messages" => gdpr_page_messages(mut db, proj, cid, lim, off)?
         "timeline" => gdpr_page_timeline(mut db, proj, cid, lim, off)?
+        "attributions" => gdpr_page_attributions(mut db, proj, cid, lim, off)?
         "revenue_events" => gdpr_page_revenue(mut db, proj, cid, lim, off)?
         "feedback" => gdpr_page_feedback(mut db, proj, cid, lim, off)?
+        "account_links" => gdpr_page_account_links(mut db, proj, cid, lim, off)?
+        "record_owners" => gdpr_page_record_owners(mut db, proj, cid, lim, off)?
+        "custom_fields" => gdpr_page_custom_fields(mut db, proj, cid, lim, off)?
         "tickets" => gdpr_page_tickets(mut db, proj, cid, lim, off)?
         _ => gdpr_enc_all(export_contact_deals_page(mut db, proj, cid, lim, off)?)
     }
-    .Some((total, rows))
+}
+
+priv fn gdpr_sql_paged_slice(
+    mut db: bsqlite.Database, proj: str, cid: str, section: str, lim: i64, off: i64,
+) -> Option<(u64, Vec<str>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(total) = gdpr_sql_section_total(mut db, proj.clone(), cid.clone(), section.clone())? else { return .None }
+    let off_u = if off > 0i64 { off.to_u64() } else { 0u64 }
+    if off_u >= total { return .Some((total, [])) }
+    .Some((total, gdpr_sql_paged_rows(mut db, proj, cid, section, lim, off)?))
 }
 
 priv fn gdpr_small_items(mut db: bsqlite.Database, c: CrmContact, section: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let proj = c.project_id.clone()
-    let cid = c.id.clone()
     match section {
         "contact" => .Some([std.json.encode(c)])
-        "consents" => .Some(gdpr_enc_all(load_contact_consents(mut db, proj, cid)?))
-        "attributions" => .Some(gdpr_enc_all(load_contact_attrs_rev_fb(mut db, proj, cid)?.0))
-        "account_links" => .Some(gdpr_enc_all(export_contact_accounts(mut db, proj, cid)?.account_links))
-        "record_owners" => .Some(gdpr_enc_all(export_contact_accounts(mut db, proj, cid)?.record_owners))
-        "custom_fields" => .Some(gdpr_enc_all(load_field_values(mut db, proj, "contact", cid)?))
-        "deal_ticket_custom_fields" => .Some(gdpr_enc_all(export_contact_record_fields(mut db, proj, cid)?))
+        "deal_ticket_custom_fields" => .Some(gdpr_enc_all(export_contact_record_fields(mut db, c.project_id, c.id)?))
         _ => .None
     }
 }
@@ -293,7 +439,7 @@ pub fn export_contact_section_page(
             }
         }
     } catch { e => .Err(e) }
-    let _ = try db.exec("COMMIT")
+    if (try db.exec("COMMIT")) is .Err(_) { let _ = try db.exec("ROLLBACK") }
     let .Some((total, items, slice_start)) = got? else {
         fail crm_err("section must be one of: ${std.text.join(gdpr_page_sections(), ", ")}")
     }

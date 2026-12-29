@@ -66,6 +66,42 @@ pub struct BoardSearchResult {
     pub query_ms: i64
 }
 
+@derive(Eq, Show)
+pub enum BoardTaskStatus {
+    Open,
+    InProgress,
+    Blocked,
+    Done,
+}
+
+pub fn parse_board_task_status(raw: str) -> BoardTaskStatus fails { BoardError } {
+    match ascii_lower(raw.trim()) {
+        "open" => .Open
+        "in_progress" => .InProgress
+        "blocked" => .Blocked
+        "done" => .Done
+        _ => fail board_err("invalid task status: ${raw}")
+    }
+}
+
+pub fn board_task_status_str(s: BoardTaskStatus) -> str {
+    match s {
+        .Open => "open"
+        .InProgress => "in_progress"
+        .Blocked => "blocked"
+        .Done => "done"
+    }
+}
+
+pub fn can_transition_board_task(from: BoardTaskStatus, to: BoardTaskStatus) -> bool {
+    match from {
+        .Open => to == .InProgress || to == .Blocked || to == .Done
+        .InProgress => to == .Done || to == .Blocked || to == .Open
+        .Blocked => to == .Open || to == .Done
+        .Done => false
+    }
+}
+
 const TASK_COLS: str = "id, project_id, parent_id, title, owner, status, priority, tags_csv, surface, why, result, proof_sha, unchecked, decision_id, created_ms, updated_ms, closed_ms"
 
 priv fn board_err(msg: str) -> BoardError {
@@ -162,9 +198,10 @@ pub fn create_task_for_decision(
         sql_text(clean_dec.clone()), sql_int(now), sql_int(now),
     ]
     let _ = db_exec_board(mut db, sql, params.view_of())?
+    let open_s = board_task_status_str(.Open)
     BoardTask {
         id: id, project_id: project_id.clone(), parent_id: clean_parent, title: clean_title,
-        owner: clean_owner, status: "open", priority: priority, tags_csv: clean_tags,
+        owner: clean_owner, status: open_s, priority: priority, tags_csv: clean_tags,
         surface: clean_surface, why: clean_why, result: "", proof_sha: "", unchecked: "",
         decision_id: clean_dec, created_ms: now, updated_ms: now, closed_ms: 0i64,
     }
@@ -322,7 +359,10 @@ priv fn claim_task_in_tx(
     mut db: bsqlite.Database, task_id: str, clean_owner: str, lock_ttl_ms: i64, now: i64,
 ) -> BoardTask needs { std.sys.Fs } fails { BoardError } {
     let task = fetch_task_or_err(mut db, task_id)?
-    if task.status != "open" { fail board_err("task ${task_id} is not open (status=${task.status})") }
+    let cur_st = parse_board_task_status(task.status.clone())?
+    if cur_st != .Open || !can_transition_board_task(cur_st, .InProgress) {
+        fail board_err("task ${task_id} is not open (status=${task.status})")
+    }
     ensure_deps_done(mut db, task_id)?
     if !task.surface.is_empty() {
         let ttl = if lock_ttl_ms > 0i64 { lock_ttl_ms } else { 300_000i64 }
@@ -332,7 +372,7 @@ priv fn claim_task_in_tx(
     let changed = db_exec_board(mut db, "UPDATE fw_tasks SET status = 'in_progress', owner = ?1, updated_ms = ?2 WHERE id = ?3 AND status = 'open'", upd_params.view_of())?
     if changed != 1i64 { fail board_err("failed to claim task: ${task_id}") }
     let updated = task
-    updated.status = "in_progress"
+    updated.status = board_task_status_str(.InProgress)
     updated.owner = clean_owner.clone()
     updated.updated_ms = now
     updated
@@ -359,7 +399,8 @@ priv fn complete_task_in_tx(
     clean_sha: str, clean_result: str, clean_unchecked: str, now: i64,
 ) -> BoardTask needs { std.sys.Fs } fails { BoardError } {
     let task = fetch_task_or_err(mut db, task_id)?
-    if task.status == "done" { fail board_err("task already completed: ${task_id}") }
+    let cur_st = parse_board_task_status(task.status.clone())?
+    if !can_transition_board_task(cur_st, .Done) { fail board_err("task already completed: ${task_id}") }
     if !clean_owner.is_empty() && !task.owner.is_empty() && task.owner != clean_owner {
         fail board_err("task ${task_id} is owned by ${task.owner}")
     }
@@ -372,7 +413,7 @@ priv fn complete_task_in_tx(
     let lock_params: Vec<bsqlite.OwnedVal> = [sql_text(task_id.clone())]
     let _ = db_exec_board(mut db, "DELETE FROM fw_surface_locks WHERE task_id = ?1", lock_params.view_of())?
     let done = task
-    done.status = "done"
+    done.status = board_task_status_str(.Done)
     done.owner = final_owner
     done.proof_sha = clean_sha.clone()
     done.result = clean_result.clone()

@@ -460,7 +460,7 @@ pub fn upsert_account(
         .Ok(())
     } catch { e => .Err(e) }
     match res {
-        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
         .Err(e) => {
             let _ = try db.exec("ROLLBACK")
             if e is .Constraint { fail crm_err_code(409u16, "domain already belongs to another account") }
@@ -632,7 +632,7 @@ pub fn link_contact_account(
         .Ok(())
     } catch { e => .Err(e) }
     match res {
-        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
         .Err(e) => {
             let _ = try db.exec("ROLLBACK")
             if e is .Constraint { fail crm_err_code(409u16, "contact already has a primary account") }
@@ -660,7 +660,7 @@ pub fn unlink_contact_account(
     } catch { e => .Err(e) }
     match res {
         .Ok(n) => {
-            let _ = db.exec("COMMIT")?
+            gdpr_commit_or_rollback(mut db)?
             if n == 0i64 { fail crm_err_code(404u16, "contact is not linked to account") }
             true
         }
@@ -727,7 +727,7 @@ pub fn assign_record_owner(
         .Ok(())
     } catch { e => .Err(e) }
     match res {
-        .Ok(()) => { let _ = db.exec("COMMIT")? }
+        .Ok(()) => gdpr_commit_or_rollback(mut db)?
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
     CrmRecordOwner { project_id: proj, record_kind: k, record_id: rid, owner_id: owner, assigned_s: now_s }
@@ -752,7 +752,7 @@ pub fn unassign_record_owner(
         .Ok(n)
     } catch { e => .Err(e) }
     match res {
-        .Ok(n) => { let _ = db.exec("COMMIT")?; n > 0i64 }
+        .Ok(n) => { gdpr_commit_or_rollback(mut db)?; n > 0i64 }
         .Err(e) => { let _ = try db.exec("ROLLBACK"); fail e }
     }
 }

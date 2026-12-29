@@ -1,0 +1,361 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Phase 9 (n8n): Webhook URL SSRF Guard, Event Matching, HMAC & Payload Codec
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum WebhookDeliveryStatus {
+    Pending,
+    RetryWait,
+    Delivered,
+    DeadLetter,
+}
+
+pub fn parse_webhook_delivery_status(raw: str) -> WebhookDeliveryStatus fails { CrmError } {
+    match ascii_lower(raw.trim()) {
+        "pending" => .Pending
+        "retry_wait" => .RetryWait
+        "delivered" => .Delivered
+        "dead_letter" => .DeadLetter
+        _ => fail crm_err("invalid delivery status: ${raw} (expected pending|retry_wait|delivered|dead_letter)")
+    }
+}
+
+pub fn webhook_delivery_status_str(s: WebhookDeliveryStatus) -> str {
+    match s {
+        .Pending => "pending"
+        .RetryWait => "retry_wait"
+        .Delivered => "delivered"
+        .DeadLetter => "dead_letter"
+    }
+}
+
+pub fn can_transition_webhook_delivery(from: WebhookDeliveryStatus, to: WebhookDeliveryStatus) -> bool {
+    match from {
+        .Pending => to == .Delivered || to == .RetryWait || to == .DeadLetter
+        .RetryWait => to == .Delivered || to == .RetryWait || to == .DeadLetter || to == .Pending
+        .DeadLetter => to == .Pending
+        .Delivered => false
+    }
+}
+
+pub fn webhook_allow_local_env() -> bool needs { std.sys.Env } {
+    let raw = ascii_lower((std.sys.Env.var("FREEWILL_WEBHOOK_ALLOW_LOCAL") ?? "").trim())
+    raw == "1" || raw == "true" || raw == "yes"
+}
+
+priv fn webhook_host_has_ssrf_edge(host_raw: str) -> bool {
+    let h = ascii_lower(host_raw.trim())
+    if h.is_empty() || h.contains("..") || h.ends_with(".") || h.contains("[") || h.contains("]") { return true }
+    h == "metadata" || h.ends_with(".localdomain") || h.ends_with(".home.arpa")
+}
+
+pub fn validate_webhook_url_with(raw_url: str, allow_local: bool) -> str fails { CrmError } {
+    let u = raw_url.trim()
+    if u.is_empty() || u.len() > 2048u64 {
+        fail crm_err("webhook url must be 1..2048 characters")
+    }
+    let .Some(parsed_ng) = clot.lib.netguard.parse_url(u.clone()) else {
+        fail crm_err("invalid webhook url")
+    }
+    if parsed_ng.has_userinfo || webhook_host_has_ssrf_edge(parsed_ng.host.clone()) {
+        fail crm_err("webhook url blocked by SSRF policy")
+    }
+    if parsed_ng.scheme != "https" && !(allow_local && parsed_ng.scheme == "http") {
+        fail crm_err("webhook url must use https:// (or loopback http:// only when FREEWILL_WEBHOOK_ALLOW_LOCAL=1)")
+    }
+    if parsed_ng.scheme == "http" && !clot.lib.netguard.is_loopback_host(parsed_ng.host) {
+        fail crm_err("plain http:// webhook url is only allowed for loopback hosts when FREEWILL_WEBHOOK_ALLOW_LOCAL=1")
+    }
+    if !allow_local && !clot.lib.netguard.is_safe_http_url(u.clone()) {
+        fail crm_err("webhook url blocked by SSRF policy")
+    }
+    if bloodkit.http.parse_client_url_parts(u.clone(), allow_local) is .Err(msg) {
+        fail crm_err("webhook url blocked by SSRF policy: ${msg}")
+    }
+    u
+}
+
+priv fn is_valid_event_pattern(s: str) -> bool {
+    if s == "*" { return true }
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn push_event_pattern(mut out: Vec<str>, raw: str) fails { CrmError } {
+    let p = ascii_lower(raw.trim())
+    if p.is_empty() { return }
+    if !is_valid_event_pattern(p.clone()) {
+        fail crm_err("invalid webhook event_type: ${raw}")
+    }
+    if !out.contains(p.clone()) { out.push(p) }
+}
+
+pub fn normalize_webhook_events(raw_events: [str]) -> str fails { CrmError } {
+    let out: Vec<str> = []
+    for ev in raw_events { push_event_pattern(mut out, ev)? }
+    if out.is_empty() { return "[\"*\"]" }
+    std.json.encode(out)
+}
+
+pub fn webhook_events_match(event_types_json: str, event_type: str) -> bool {
+    if event_types_json == "[\"*\"]" || event_types_json.contains("\"*\"") { return true }
+    event_types_json.contains("\"${event_type}\"")
+}
+
+pub fn crm_webhook_sign_parts(secret: str, ts_s: i64, payload_json: str) -> (str, str) {
+    let mac = hmac_sha256_hex(secret, "${ts_s}.${payload_json}")
+    ("t=${ts_s},v1=${mac}", mac)
+}
+
+pub fn crm_webhook_verify_signature(secret: str, sig_header: str, payload_json: str) -> bool {
+    let raw = sig_header.trim()
+    if !raw.starts_with("t=") { return false }
+    let comma = try { raw.find(",v1=")? } catch { std.NotFound { .. } => return false }
+    let ts_str = raw[2u64..comma].clone()
+    let got_hex = raw[(comma + 4u64)..raw.len()].clone()
+    if ts_str.is_empty() || got_hex.len() != 64u64 { return false }
+    let ts_s = try { std.num.parse_i64(ts_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let expected = hmac_sha256_hex(secret, "${ts_s}.${payload_json}")
+    ct_eq(got_hex, expected)
+}
+
+priv fn generate_webhook_secret() -> str needs { std.sys.Clock, std.sys.Random } {
+    let raw = try {
+        let bs = std.sys.Random.bytes(32u64)?
+        bytes_to_hex(bs.view_of())
+    } catch {
+        std.os.Errno { .. } => sha256_hex("${std.sys.Clock.wall().ns}|whsec")
+    }
+    "whsec_${raw}"
+}
+
+pub fn validate_webhook_secret(raw: str) -> str needs { std.sys.Clock, std.sys.Random } fails { CrmError } {
+    let s = raw.trim()
+    if s.is_empty() { return generate_webhook_secret() }
+    if s.len() < 8u64 || s.len() > 256u64 {
+        fail crm_err("webhook secret must be 8..256 characters")
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b >= 127u8 { fail crm_err("webhook secret must contain printable non-space ASCII") }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// PII-Free Default Payload Builder & Secret Redaction
+// ---------------------------------------------------------------------------
+
+pub fn fast_clean_str(s: str, max_len: u64) -> str {
+    let n = s.len()
+    if n == 0u64 { return "" }
+    if n <= max_len {
+        let bs: [u8] = s
+        let clean = true
+        let i: u64 = 0u64
+        while i < n {
+            let b = bs[i]
+            if b < 32u8 || b >= 127u8 { clean = false; break }
+            i += 1u64
+        }
+        if clean && bs[0u64] > 32u8 && bs[n - 1u64] > 32u8 { return s.clone() }
+    }
+    crm_clean_text(s, max_len)
+}
+
+priv fn redact_webhook_text(s: str, include_pii: bool) -> str {
+    if s.is_empty() { return "" }
+    if include_pii {
+        if !clot.lib.redact.has_secret(s) { return s.clone() }
+        return clot.lib.redact.redact(s)
+    }
+    if !contains_sensitive_data(s) { return s.clone() }
+    bloodkit.vault.redact_secrets(clot.lib.redact.redact(s))
+}
+
+priv fn is_safe_webhook_meta_key(k: str) -> bool {
+    match k {
+        "deal_id" | "ticket_id" | "contact_id" | "stage" | "status" | "amount_cents"
+        | "currency" | "priority" | "category" | "from_stage" | "to_stage" | "breach_kind"
+        | "money_gated" | "account_id" | "owner_id" | "pipeline_id"
+        | "first_response_due_s" | "resolution_due_s" | "win_probability_pct" => true
+        _ => false
+    }
+}
+
+priv fn json_skip_ws(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < bs.len {
+        let b = bs[i]
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn json_scan_str_end(bs: [u8], open_quote: u64) -> Option<(u64, bool)> {
+    let i = open_quote + 1u64
+    let has_esc = false
+    while i < bs.len {
+        let b = bs[i]
+        if b == '\\' { has_esc = true; i += 2u64; continue }
+        if b == '"' { return .Some((i, has_esc)) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn json_scan_value_end(bs: [u8], start: u64) -> Option<u64> {
+    if start >= bs.len { return .None }
+    let first = bs[start]
+    if first == '"' {
+        let .Some((end_q, _)) = json_scan_str_end(bs, start) else { return .None }
+        return .Some(end_q + 1u64)
+    }
+    if first == '{' || first == '[' {
+        let depth: i64 = 0i64
+        let i = start
+        while i < bs.len {
+            let b = bs[i]
+            if b == '"' {
+                let .Some((end_q, _)) = json_scan_str_end(bs, i) else { return .None }
+                i = end_q + 1u64
+                continue
+            }
+            if b == '{' || b == '[' { depth += 1i64 }
+            else if b == '}' || b == ']' {
+                depth -= 1i64
+                if depth == 0i64 { return .Some(i + 1u64) }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let i = start
+    while i < bs.len {
+        let b = bs[i]
+        if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\t' || b == '\n' || b == '\r' { break }
+        i += 1u64
+    }
+    if i > start { .Some(i) } else { .None }
+}
+
+priv fn bytes_eq_lit(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s != lb.len { return false }
+    for i in 0u64..lb.len {
+        if bs[s + i] != lb[i] { return false }
+    }
+    true
+}
+
+priv fn parse_ascii_i64_slice(bs: [u8], s: u64, e: u64) -> Option<i64> {
+    if s >= e || e - s > 19u64 { return .None }
+    let neg = bs[s] == '-'
+    let i = if neg { s + 1u64 } else { s }
+    if i >= e { return .None }
+    let acc: i64 = 0i64
+    while i < e {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10i64 + (b - '0').to_i64()
+        i += 1u64
+    }
+    .Some(if neg { 0i64 - acc } else { acc })
+}
+
+priv fn is_clean_ascii_range(bs: [u8], s: u64, e: u64, max_len: u64) -> bool {
+    let n = e - s
+    if n == 0u64 { return true }
+    if n > max_len || bs[s] <= 32u8 || bs[e - 1u64] <= 32u8 { return false }
+    let i = s
+    while i < e {
+        let b = bs[i]
+        if b < 32u8 || b >= 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn emit_safe_meta_value(mut w: std.json.Writer, key: str, raw: str, bs: [u8], vs: u64, ve: u64) {
+    let first = bs[vs]
+    if first == '"' {
+        let .Some((end_q, has_esc)) = json_scan_str_end(bs, vs) else { return }
+        if !has_esc && is_clean_ascii_range(bs, vs + 1u64, end_q, 256u64) {
+            w.field_str(key, raw[(vs + 1u64)..end_q].clone())
+            return
+        }
+        let s = if !has_esc {
+            raw[(vs + 1u64)..end_q].clone()
+        } else {
+            let dec: Option<str> = try { .Some(std.json.Cursor.new(raw[vs..ve].clone()).as_str()?) } catch { std.json.Bad { .. } => .None }
+            let .Some(v) = dec else { return }
+            v
+        }
+        w.field_str(key, fast_clean_str(s, 256u64))
+        return
+    }
+    if bytes_eq_lit(bs, vs, ve, "true") { w.field_bool(key, true); return }
+    if bytes_eq_lit(bs, vs, ve, "false") { w.field_bool(key, false); return }
+    if parse_ascii_i64_slice(bs, vs, ve) is .Some(n) { w.field_i64(key, n) }
+}
+
+priv fn write_filtered_non_pii_meta(mut w: std.json.Writer, meta_json: str) {
+    w.begin_object()
+    let trimmed = meta_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" { w.end_object(); return }
+    let bs: [u8] = trimmed
+    if bs[0u64] != '{' { w.end_object(); return }
+    let pos = json_skip_ws(bs, 1u64)
+    while pos < bs.len && bs[pos] != '}' {
+        if bs[pos] != '"' { break }
+        let .Some((ke, k_esc)) = json_scan_str_end(bs, pos) else { break }
+        let colon = json_skip_ws(bs, ke + 1u64)
+        if colon >= bs.len || bs[colon] != ':' { break }
+        let vs = json_skip_ws(bs, colon + 1u64)
+        let .Some(ve) = json_scan_value_end(bs, vs) else { break }
+        if !k_esc {
+            let key = trimmed[(pos + 1u64)..ke].clone()
+            if is_safe_webhook_meta_key(key.clone()) { emit_safe_meta_value(mut w, key, trimmed, bs, vs, ve) }
+        }
+        pos = json_skip_ws(bs, ve)
+        if pos < bs.len && bs[pos] == ',' { pos = json_skip_ws(bs, pos + 1u64) } else { break }
+    }
+    w.end_object()
+}
+
+pub fn build_webhook_payload(
+    project_id: str,
+    event_type: str,
+    entity_id: str,
+    idempotency_key: str,
+    occurred_at: i64,
+    meta_json: str,
+    include_pii: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(meta_json.len() + 192u64)
+    w.begin_object()
+    w.field_str("event_type", event_type)
+    w.field_str("project_id", project_id)
+    w.field_str("entity_id", entity_id)
+    w.field_str("idempotency_key", idempotency_key)
+    w.field_i64("occurred_at", occurred_at)
+    if !include_pii {
+        w.key("meta")
+        write_filtered_non_pii_meta(mut w, meta_json)
+        w.end_object()
+        return redact_webhook_text(w.finish(), false)
+    }
+    w.end_object()
+    let head = w.finish()
+    let trimmed = meta_json.trim()
+    let safe_meta = if trimmed.is_empty() { "{}" } else { fast_clean_str(trimmed, 4096u64) }
+    redact_webhook_text("${head[0u64..(head.len() - 1u64)]},\"meta\":${safe_meta}}", true)
+}

@@ -96,12 +96,12 @@ priv fn write_round_robin_assignment(
 ) -> (bool, str, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let cp: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text(cid.clone()), sql_text(pool_key.clone())]
     let cur = db.query_params(
-        "SELECT COALESCE((SELECT 1 FROM fw_contacts WHERE project_id = ?1 AND id = ?2 LIMIT 1), 0), COALESCE((SELECT last_owner_id FROM fw_routing_cursors WHERE project_id = ?1 AND pool_key = ?3 LIMIT 1), ''), COALESCE((SELECT assigned_count FROM fw_routing_cursors WHERE project_id = ?1 AND pool_key = ?3 LIMIT 1), 0)",
+        "SELECT COALESCE(r.last_owner_id, ''), COALESCE(r.assigned_count, 0) FROM fw_contacts c LEFT JOIN fw_routing_cursors r ON r.project_id = c.project_id AND r.pool_key = ?3 WHERE c.project_id = ?1 AND c.id = ?2 LIMIT 1",
         cp.view_of(),
     )?
-    if cur.rows.is_empty() || row_i64(cur.rows[0u64], 0u64) == 0i64 { return (false, "", 0i64) }
-    let last_owner = row_str(cur.rows[0u64], 1u64)
-    let next_count = row_i64(cur.rows[0u64], 2u64) + 1i64
+    if cur.rows.is_empty() { return (false, "", 0i64) }
+    let last_owner = row_str(cur.rows[0u64], 0u64)
+    let next_count = row_i64(cur.rows[0u64], 1u64) + 1i64
     let chosen = pick_next_owner(owners, last_owner)
     let op: Vec<bsqlite.OwnedVal> = [sql_text(proj.clone()), sql_text("contact"), sql_text(cid), sql_text(chosen.clone()), sql_int(now_s)]
     let _ = db.exec_params(

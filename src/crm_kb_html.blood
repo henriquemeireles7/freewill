@@ -32,10 +32,21 @@ pub fn kb_html_escape(s: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-priv fn kb_url_is_safe(raw: str) -> bool {
+priv fn kb_url_has_bad_bytes(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 || b == '\\' { return true }
+    }
+    false
+}
+
+pub fn kb_url_is_safe(raw: str) -> bool {
     let u = ascii_lower(raw.trim())
-    if u.is_empty() { return false }
-    u.starts_with("https://") || u.starts_with("http://") || u.starts_with("/") || u.starts_with("#")
+    if u.is_empty() || u.len() > 2048u64 || kb_url_has_bad_bytes(u.clone()) { return false }
+    if u.starts_with("https://") || u.starts_with("http://") { return true }
+    if u.starts_with("#") { return true }
+    u.starts_with("/") && !u.starts_with("//")
 }
 
 priv fn kb_find_byte(s: str, from: u64, needle: u8) -> Option<u64> {

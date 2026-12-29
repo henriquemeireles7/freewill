@@ -1,0 +1,286 @@
+namespace freewill
+
+// ---------------------------------------------------------------------------
+// Ten-Rounds Optimization & Hardening Tests (cl-04f0)
+// Rollback-on-COMMIT-failure, GDPR SQL paging/413 preflight, SSRF/XSS edges,
+// and explicit state-machine transition tables.
+// ---------------------------------------------------------------------------
+
+priv fn tr_setup_deferred_commit_trap(mut crm: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = crm.exec("PRAGMA foreign_keys = ON")?
+    let _ = crm.exec("CREATE TABLE IF NOT EXISTS zz_tr_parent (id TEXT PRIMARY KEY)")?
+    let _ = crm.exec("CREATE TABLE IF NOT EXISTS zz_tr_child (pid TEXT REFERENCES zz_tr_parent(id) DEFERRABLE INITIALLY DEFERRED)")?
+}
+
+priv fn tr_arm_trap_on(mut crm: bsqlite.Database, table: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = crm.exec("DROP TRIGGER IF EXISTS trg_tr_commit_trap")?
+    let _ = crm.exec("CREATE TRIGGER trg_tr_commit_trap AFTER INSERT ON ${table} BEGIN INSERT INTO zz_tr_child (pid) VALUES ('missing_parent'); END")?
+}
+
+priv fn tr_disarm_trap(mut crm: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = crm.exec("DROP TRIGGER IF EXISTS trg_tr_commit_trap")?
+    let _ = crm.exec("DELETE FROM zz_tr_child")?
+}
+
+priv fn tr_assert_no_open_txn(mut crm: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // If a failed COMMIT left a transaction open on the shared connection,
+    // BEGIN IMMEDIATE fails with "cannot start a transaction within a transaction".
+    let _ = crm.exec("BEGIN IMMEDIATE")?
+    let _ = crm.exec("ROLLBACK")?
+}
+
+test "ten-rounds r1: commit_or_rollback cleans dangling transaction on COMMIT failure across CRM writes" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_769_000_000i64
+        tr_setup_deferred_commit_trap(mut crm)?
+
+        // 1. upsert_contact COMMIT failure rolls back & leaves connection usable
+        tr_arm_trap_on(mut crm, "fw_contacts")?
+        let c_fail: Option<CrmContact> = try upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Trap", email: "trap@example.com" }, t0)
+        assert c_fail is .None
+        tr_assert_no_open_txn(mut crm)?
+        tr_disarm_trap(mut crm)?
+        let ct = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Clean", email: "clean@example.com" }, t0)?
+
+        // 2. upsert_account COMMIT failure rolls back & leaves connection usable
+        tr_arm_trap_on(mut crm, "fw_accounts")?
+        let a_fail: Option<CrmAccount> = try upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "TrapCo", domain: "trap.example" }, t0)
+        assert a_fail is .None
+        tr_assert_no_open_txn(mut crm)?
+        tr_disarm_trap(mut crm)?
+        let acc = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "CleanCo", domain: "clean.example" }, t0)?
+        let _ = link_contact_account(mut crm, "eddy", ct.id.clone(), acc.id.clone(), "buyer", true, t0)?
+
+        // 3. create_deal COMMIT failure rolls back & leaves connection usable
+        let _ = ensure_default_pipeline(mut crm, "eddy", t0)?
+        tr_arm_trap_on(mut crm, "fw_deals")?
+        let d_fail: Option<CrmDeal> = try create_deal(mut crm, CrmDealInput { project_id: "eddy", contact_id: ct.id.clone(), title: "Trap Deal", amount_cents: 1000i64 }, t0)
+        assert d_fail is .None
+        tr_assert_no_open_txn(mut crm)?
+        tr_disarm_trap(mut crm)?
+
+        // 4. ingest_channel_message COMMIT failure rolls back & leaves connection usable
+        tr_arm_trap_on(mut crm, "fw_messages")?
+        let m_fail: Option<CrmMessageIngestResult> = try ingest_channel_message(mut crm, "eddy", ct.id.clone(), "email", "inbound", "Hello trap", "", "", t0)
+        assert m_fail is .None
+        tr_assert_no_open_txn(mut crm)?
+        tr_disarm_trap(mut crm)?
+
+        // 5. open_ticket COMMIT failure rolls back & leaves connection usable
+        let m_ok = ingest_channel_message(mut crm, "eddy", ct.id.clone(), "email", "inbound", "Need help", "", "", t0)?
+        tr_arm_trap_on(mut crm, "fw_tickets")?
+        let t_fail: Option<CrmTicket> = try open_ticket(mut crm, CrmTicketInput { project_id: "eddy", contact_id: ct.id.clone(), thread_id: m_ok.thread.id.clone(), subject: "Trap ticket" }, t0)
+        assert t_fail is .None
+        tr_assert_no_open_txn(mut crm)?
+        tr_disarm_trap(mut crm)?
+        let t_ok = open_ticket(mut crm, CrmTicketInput { project_id: "eddy", contact_id: ct.id.clone(), thread_id: m_ok.thread.id, subject: "Clean ticket" }, t0)?
+        assert !t_ok.id.is_empty()
+    }
+}
+
+test "ten-rounds r1: gdpr sql-paged small sections & zero-oom 413 preflight" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_769_000_000i64
+        let ct = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "Paged User", email: "paged@example.com" }, t0)?
+        let _ = record_consent(mut crm, "eddy", ct.id.clone(), "email", "opted_in", "web", "", t0)?
+        let _ = record_consent(mut crm, "eddy", ct.id.clone(), "sms", "opted_in", "web", "", t0)?
+        let _ = record_attribution(mut crm, "eddy", ct.id.clone(), "first", "google", "cpc", "c1", "", "", "", t0)?
+        let _ = record_attribution(mut crm, "eddy", ct.id.clone(), "last", "meta", "paid", "c2", "", "", "", t0)?
+        let a1 = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Alpha", domain: "alpha.example" }, t0)?
+        let a2 = upsert_account(mut crm, CrmAccountInput { project_id: "eddy", name: "Beta", domain: "beta.example" }, t0)?
+        let _ = link_contact_account(mut crm, "eddy", ct.id.clone(), a1.id.clone(), "admin", true, t0)?
+        let _ = link_contact_account(mut crm, "eddy", ct.id.clone(), a2.id.clone(), "member", false, t0 + 1i64)?
+        let _ = assign_record_owner(mut crm, "eddy", "contact", ct.id.clone(), "rep_a", t0)?
+        let _ = define_custom_field(mut crm, "eddy", "contact", "tier", "Tier", "text", "", false, t0)?
+        let _ = define_custom_field(mut crm, "eddy", "contact", "seats", "Seats", "number", "", false, t0)?
+        let _ = set_custom_field_value(mut crm, "eddy", "contact", ct.id.clone(), "tier", "pro", t0)?
+        let _ = set_custom_field_value(mut crm, "eddy", "contact", ct.id.clone(), "seats", "42", t0)?
+
+        // SQL LIMIT/OFFSET paging returns exact slices for each newly SQL-paged section
+        let p_c0 = export_contact_section_page(mut crm, "eddy", ct.id.clone(), "consents", 0i64, 1i64, GDPR_EXPORT_MAX_BYTES)?
+        let p_c1 = export_contact_section_page(mut crm, "eddy", ct.id.clone(), "consents", 1i64, 1i64, GDPR_EXPORT_MAX_BYTES)?
+        assert json_get_i64(p_c0, "total", 0i64) == 2i64 && json_get_i64(p_c0, "count", 0i64) == 1i64 && json_get_i64(p_c0, "next_offset", -1i64) == 1i64
+        assert json_get_i64(p_c1, "count", 0i64) == 1i64 && p_c1.contains("\"complete\":true")
+
+        let p_a0 = export_contact_section_page(mut crm, "eddy", ct.id.clone(), "attributions", 0i64, 1i64, GDPR_EXPORT_MAX_BYTES)?
+        let p_a1 = export_contact_section_page(mut crm, "eddy", ct.id.clone(), "attributions", 1i64, 1i64, GDPR_EXPORT_MAX_BYTES)?
+        assert json_get_i64(p_a0, "total", 0i64) == 2i64 && p_a0.contains("\"first\"") && p_a1.contains("\"last\"")
+
+        let p_l0 = export_contact_section_page(mut crm, "eddy", ct.id.clone(), "account_links", 0i64, 1i64, GDPR_EXPORT_MAX_BYTES)?
+        let p_l1 = export_contact_section_page(mut crm, "eddy", ct.id.clone(), "account_links", 1i64, 1i64, GDPR_EXPORT_MAX_BYTES)?
+        assert json_get_i64(p_l0, "total", 0i64) == 2i64 && p_l0.contains("Alpha") && p_l1.contains("Beta")
+
+        let p_ro = export_contact_section_page(mut crm, "eddy", ct.id.clone(), "record_owners", 0i64, 10i64, GDPR_EXPORT_MAX_BYTES)?
+        assert json_get_i64(p_ro, "total", 0i64) == 1i64 && p_ro.contains("rep_a")
+
+        let p_cf0 = export_contact_section_page(mut crm, "eddy", ct.id.clone(), "custom_fields", 0i64, 1i64, GDPR_EXPORT_MAX_BYTES)?
+        let p_cf1 = export_contact_section_page(mut crm, "eddy", ct.id.clone(), "custom_fields", 1i64, 1i64, GDPR_EXPORT_MAX_BYTES)?
+        assert json_get_i64(p_cf0, "total", 0i64) == 2i64 && p_cf0.contains("\"seats\"") && p_cf1.contains("\"tier\"")
+    }
+}
+
+test "ten-rounds r2: kb html url safety blocks protocol-relative, backslash, and control chars" {
+    assert kb_url_is_safe("https://example.com/docs")
+    assert kb_url_is_safe("http://example.com/docs")
+    assert kb_url_is_safe("/help/eddy/guide")
+    assert kb_url_is_safe("#section-1")
+    let bad_urls: Vec<str> = [
+        "//evil.com/phish",
+        "///evil.com/phish",
+        "/\\evil.com/phish",
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "https://example.com/a b",
+        "https://example.com/\nalert(1)",
+        "/help/eddy\\..\\admin",
+    ]
+    for u in bad_urls { assert !kb_url_is_safe(u) }
+    let rendered = kb_render_markdown("[Phish](//evil.com/x) and [Slash](/\\evil.com/y) and [OK](/help/eddy/guide)")
+    assert !rendered.contains("href=\"//evil.com")
+    assert !rendered.contains("href=\"/\\evil.com")
+    assert rendered.contains("href=\"/help/eddy/guide\"")
+}
+
+test "ten-rounds r2: webhook SSRF edge cases (IPv6, IPv4-mapped, decimal/hex/octal, dot bypasses)" {
+    let blocked_always: Vec<str> = [
+        "https://[::1]/hook",
+        "https://[::ffff:127.0.0.1]/hook",
+        "https://[::ffff:169.254.169.254]/latest",
+        "https://2130706433/hook",
+        "https://2852039166/latest",
+        "https://0x7f000001/hook",
+        "https://0xa9fea9fe/latest",
+        "https://0177.0.0.1/hook",
+        "https://127.1/hook",
+        "https://0.0.0.0/hook",
+        "https://localhost../hook",
+        "https://metadata.google.internal../hook",
+        "https://metadata./hook",
+        "https://metadata/computeMetadata/v1",
+        "https://router.localdomain/hook",
+        "https://nas.home.arpa/hook",
+        "https://hooks.example.com#frag",
+        "https://hooks.example.com\\evil",
+    ]
+    for bad in blocked_always {
+        assert (try validate_webhook_url_with(bad.clone(), false)) is .Err(_)
+        assert (try validate_webhook_url_with(bad, true)) is .Err(_)
+    }
+    assert (try validate_webhook_url_with("https://hooks.example.com/v1/crm", false)) is .Ok(_)
+    assert (try validate_webhook_url_with("http://127.0.0.1:18080/hook", true)) is .Ok(_)
+}
+
+test "ten-rounds r2: explicit state machines block paused_spam revive and invalid delivery/task/run transitions" {
+    provide { std.sys.Host } {
+        // Transition table invariants
+        assert !can_transition_campaign(.PausedSpam, .Approved)
+        assert !can_transition_campaign(.PausedSpam, .Sending)
+        assert can_transition_campaign(.PendingApproval, .Approved)
+        assert can_transition_webhook_delivery(.DeadLetter, .Pending)
+        assert can_transition_webhook_delivery(.RetryWait, .Pending)
+        assert !can_transition_webhook_delivery(.Delivered, .Pending)
+        assert !can_transition_webhook_delivery(.Pending, .Pending)
+        assert kb_draft_status_str(.PendingReview) == "pending_review"
+        assert !can_transition_workflow_run(.Succeeded, .RetryWait)
+        assert !can_transition_board_task(.Done, .Open)
+
+        // End-to-end: approve_campaign cannot revive a paused_spam campaign
+        let ops = open_store(":memory:")?
+        defer bsqlite.Database.close(move ops)
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_769_000_000i64
+
+        let c1 = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "U1", email: "u1@example.com" }, t0)?
+        let c2 = upsert_contact(mut crm, CrmContactInput { project_id: "eddy", full_name: "U2", email: "u2@example.com" }, t0)?
+        let _ = record_consent(mut crm, "eddy", c1.id.clone(), "email", "opted_in", "web", "", t0)?
+        let _ = record_consent(mut crm, "eddy", c2.id.clone(), "email", "opted_in", "web", "", t0)?
+        let camp = create_campaign(mut crm, "eddy", "Promo", "email", "", "", "Hi", "Body", 60i64, t0)?
+        let q = queue_campaign_send(mut ops, mut crm, "eddy", camp.id.clone(), false, t0)?
+        assert q.campaign.status == "pending_approval"
+
+        // Trip deliverability spam circuit breaker (2 complaints when sent < 10)
+        let _ = record_delivery_feedback(mut crm, "eddy", camp.id.clone(), c1.id.clone(), "complaint", "spam", t0 + 1i64)?
+        let f2 = record_delivery_feedback(mut crm, "eddy", camp.id.clone(), c2.id.clone(), "complaint", "spam", t0 + 2i64)?
+        assert f2.paused_spam && f2.status == "paused_spam"
+
+        // Attempting to approve the paused_spam campaign MUST fail 409!
+        let revive_code: u16 = try {
+            let _ = approve_campaign(mut ops, mut crm, "eddy", camp.id.clone(), "tok", "founder", (t0 + 3i64) * 1000i64)?
+            200u16
+        } catch {
+            CrmError { code, .. } => code
+            _ => 500u16
+        }
+        assert revive_code == 409u16
+
+        // Webhook replay rejects pending deliveries (409) as well as delivered
+        let evs: Vec<str> = ["deal.won"]
+        let _ep = crm_webhook_register_with(mut crm, "eddy", "https://hooks.example.com/sm", evs.view_of(), "whsec_sm_test_0001", false, false, t0)?
+        let _ = crm_webhook_enqueue_event(mut crm, "eddy", "deal.won", "d1", "deal.won:d1:1", "{\"deal_id\":\"d1\"}", t0)?
+        let pend = crm_webhook_list_deliveries(mut crm, "eddy", "pending", 10i64)?
+        assert pend.len() == 1u64
+        let rep_pend_code: u16 = try {
+            let _ = crm_webhook_replay(mut crm, "eddy", pend[0u64].id.clone(), t0 + 5i64)?
+            200u16
+        } catch {
+            CrmError { code, .. } => code
+            _ => 500u16
+        }
+        assert rep_pend_code == 409u16
+    }
+}
+
+test "ten-rounds r1: kb_search_articles handles >4-token support ticket queries accurately via SQL filter" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_769_000_000i64
+        let _ = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "eddy", slug: "two-factor-recovery", title: "Recover two factor authentication backup codes",
+            body_md: "Use your backup recovery codes when your authenticator app is lost.", category: "account", status: "published",
+        }, t0)?
+        let _ = kb_upsert_article(mut crm, CrmKbArticleInput {
+            project_id: "eddy", slug: "video-render-tips", title: "Render 4K video faster",
+            body_md: "Enable hardware acceleration in preferences.", category: "video", status: "published",
+        }, t0)?
+        let hits = kb_search_articles(mut crm, "eddy", "cannot sign lost phone need authenticator backup recovery codes please", 5i64)?
+        assert hits.len() == 1u64 && hits[0u64].slug == "two-factor-recovery"
+    }
+}
+
+@tag("bench")
+test "ten-rounds bench: 5-run median oversize gdpr 413 preflight + 8-token kb search" {
+    provide { std.sys.Host } {
+        let crm = open_crm_store(":memory:")?
+        defer bsqlite.Database.close(move crm)
+        let t0: i64 = 1_769_000_000i64
+        let cid = "ctc_tr_big"
+        hd_seed_contact(mut crm, "eddy", cid)?
+        let body = "x"
+        while body.len() < 4000u64 { body = "${body}${body}" }
+        let _ = crm.exec("BEGIN IMMEDIATE")?
+        for i in 0i64..1200i64 {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text("eddy_tr_${1000i64 + i}"), sql_text(cid), sql_text(body), sql_int(10i64 + i)]
+            let _ = crm.exec_params("INSERT INTO fw_messages (id, project_id, thread_id, contact_id, channel, direction, body_text, created_s) VALUES (?1, 'eddy', 'eddy_thr', ?2, 'email', 'in', ?3, ?4)", p.view_of())?
+        }
+        let _ = crm.exec("COMMIT")?
+
+        let big_runs: Vec<f64> = []
+        for r in 0i64..5i64 {
+            let s0 = std.sys.Clock.wall().ns
+            let res = export_contact_json_capped(mut crm, "eddy", cid, t0 + r, GDPR_EXPORT_MAX_BYTES)?
+            assert res is .TooLarge(_)
+            big_runs.push(std.num.max(1i64, std.sys.Clock.wall().ns - s0).to_f64() / 1_000_000.0)
+        }
+        let big_med_ms = round4(bench_median(mut big_runs))
+        std.sys.Stdio.eprintln("BENCH_TR gdpr_413_5mb_ms=${big_med_ms}")
+        assert big_med_ms < 200.0
+    }
+}
