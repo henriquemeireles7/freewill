@@ -47,7 +47,7 @@ pub fn webhook_allow_local_env() -> bool needs { std.sys.Env } {
 
 priv fn webhook_host_has_ssrf_edge(host_raw: str) -> bool {
     let h = ascii_lower(host_raw.trim())
-    if h.is_empty() || h.contains("..") || h.ends_with(".") || h.contains("[") || h.contains("]") { return true }
+    if h.is_empty() || h.contains("..") || h.ends_with(".") || h.contains("[") || h.contains("]") || h.contains(":") { return true }
     h == "metadata" || h.ends_with(".localdomain") || h.ends_with(".home.arpa")
 }
 
